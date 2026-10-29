@@ -2,10 +2,11 @@
 
 How to build and run:
 ```bash
-west twister -T usb/device_virtual -p native_sim/native/64 -v
-west twister -T usb/cdc_ncm_virtual -p native_sim/native/64 -v
-west twister -T usb/endpoint_virtual -p native_sim/native/64 -v
-west twister -T usb/power_virtual -p native_sim/native/64 -v
+west twister -c -T usb/device_virtual -p native_sim/native/64 -v
+west twister -c -T usb/cdc_ncm_virtual -p native_sim/native/64 -v
+west twister -c -T usb/endpoint_virtual -p native_sim/native/64 -v
+west twister -c -T usb/power_virtual -p native_sim/native/64 -v
+west twister -c -T bluetooth/battery_service -p native_sim/native/64 -v
 ```
 
 The USB test suites share their board files: each suite's `boards` folder is a symlink to `usb/common/boards`.
@@ -13,7 +14,7 @@ The USB test suites share their board files: each suite's `boards` folder is a s
 How to generate coverage:
 
 ```bash
-west twister -T usb/cdc_ncm_virtual -p native_sim/native/64 \
+west twister -c -T usb/cdc_ncm_virtual -p native_sim/native/64 \
 	-O build/coverage_ncm --coverage --coverage-basedir ../../../c2usb \
 	--gcov-tool "$(gcc -print-prog-name=gcov)"
 # run a HTTP server to view the output HTML

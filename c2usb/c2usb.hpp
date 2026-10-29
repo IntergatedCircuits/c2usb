@@ -196,4 +196,12 @@ template <typename To, RawMemoryStorage From>
     return reinterpret_cast<To>(ptr);
 }
 
+template <typename E>
+[[nodiscard]] constexpr bool enum_contains(E value, E flag)
+    requires(std::is_enum_v<E>)
+{
+    using ul_type = std::underlying_type_t<E>;
+    return (static_cast<ul_type>(value) & static_cast<ul_type>(flag)) == static_cast<ul_type>(flag);
+}
+
 } // namespace c2usb

@@ -102,8 +102,8 @@ ssize_t service::get_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, 
     auto* sess = self->get_session(conn);
     auto protocol = (sess != nullptr) ? sess->protocol() : hid::protocol::REPORT;
     LOG_DBG("get protocol: %u", static_cast<uint8_t>(protocol));
-    return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<uint8_t*>(&protocol), sizeof(protocol));
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, std_layout_cast<uint8_t*>(&protocol),
+                             sizeof(protocol));
 }
 
 ssize_t service::set_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void const* buf,
@@ -387,9 +387,9 @@ c2usb::result service::receive_report(session& sess, const std::span<uint8_t>& d
 }
 
 /// @brief Translates the GATT notification errors to the session contract.
-static c2usb::result notify_result(int err)
+static c2usb::result notify_result(c2usb::result res)
 {
-    switch (err)
+    switch (res.to_int())
     {
     case 0:
         return c2usb::result::ok;
@@ -402,7 +402,7 @@ static c2usb::result notify_result(int err)
     case -EAGAIN: // the stack isn't ready, or the client isn't change-aware yet
         return c2usb::result::device_or_resource_busy;
     default:
-        return c2usb::result(err);
+        return res;
     }
 }
 
@@ -529,7 +529,7 @@ ssize_t service::get_sci_information(::bt_conn* conn, const ::bt_gatt_attr* attr
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
     return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<const uint8_t*>(&sci_attributes_),
+                             std_layout_cast<const uint8_t*>(&sci_attributes_),
                              offsetof(decltype(sci_attributes_), groups) +
                                  sci_attributes_.num_groups * sizeof(sci_attributes_.groups[0]));
 }
@@ -545,7 +545,7 @@ ssize_t service::get_sci_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void*
         return bt_gatt_attr_read(conn, attr, buf, len, offset, &mode, sizeof(mode));
     }
     return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<const uint8_t*>(&it->active_sci_mode),
+                             std_layout_cast<const uint8_t*>(&it->active_sci_mode),
                              sizeof(it->active_sci_mode));
 }
 
@@ -632,7 +632,7 @@ void service::fetch_sci_attributes()
             attrs.num_groups = attrs.groups.size();
         }
         std::copy_n(data + header_size, attrs.num_groups * sizeof(sci_range),
-                    c2usb::std_layout_cast<uint8_t*>(attrs.groups.data()));
+                    std_layout_cast<uint8_t*>(attrs.groups.data()));
     }
     else
     {
@@ -690,9 +690,8 @@ void service::connection_rate_changed(const connection_rate_params* p)
     {
         it->active_sci_mode = new_mode;
         LOG_INF("Connection %p SCI mode changed to %u", p->conn, uint8_t(new_mode));
-        sci_mode_attr()->notify(
-            std::span<const uint8_t>(c2usb::std_layout_cast<const uint8_t*>(&new_mode),
-                                     sizeof(new_mode)),
+        [[maybe_unused]] auto result = sci_mode_attr()->notify(
+            std::span<const uint8_t>(std_layout_cast<const uint8_t*>(&new_mode), sizeof(new_mode)),
             p->conn);
     }
 }

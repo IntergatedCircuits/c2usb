@@ -102,8 +102,8 @@ ssize_t service::get_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, 
     auto* sess = self->get_session(conn);
     auto protocol = (sess != nullptr) ? sess->protocol() : hid::protocol::REPORT;
     LOG_DBG("get protocol: %u", static_cast<uint8_t>(protocol));
-    return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<uint8_t*>(&protocol), sizeof(protocol));
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, std_layout_cast<uint8_t*>(&protocol),
+                             sizeof(protocol));
 }
 
 ssize_t service::set_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void const* buf,
@@ -462,14 +462,16 @@ c2usb::result service::send_report(session& sess, const std::span<const uint8_t>
     }
 
     return notify_result(attr->notify(
-        payload,
-        [](::bt_conn* conn, void* user_data)
-        {
-            const auto* attr = static_cast<const gatt::attribute*>(user_data);
-            auto* self = static_cast<service*>(attr->user_data);
-            self->notify_callback(conn, attr);
-        },
-        attr, conn));
+                                 payload,
+                                 [](::bt_conn* conn, void* user_data)
+                                 {
+                                     const auto* attr =
+                                         static_cast<const gatt::attribute*>(user_data);
+                                     auto* self = static_cast<service*>(attr->user_data);
+                                     self->notify_callback(conn, attr);
+                                 },
+                                 attr, conn)
+                             .to_int());
 }
 
 void service::notify_callback(::bt_conn* conn, const gatt::attribute* attr)
@@ -529,7 +531,7 @@ ssize_t service::get_sci_information(::bt_conn* conn, const ::bt_gatt_attr* attr
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
     return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<const uint8_t*>(&sci_attributes_),
+                             std_layout_cast<const uint8_t*>(&sci_attributes_),
                              offsetof(decltype(sci_attributes_), groups) +
                                  sci_attributes_.num_groups * sizeof(sci_attributes_.groups[0]));
 }
@@ -690,9 +692,8 @@ void service::connection_rate_changed(const connection_rate_params* p)
     {
         it->active_sci_mode = new_mode;
         LOG_INF("Connection %p SCI mode changed to %u", p->conn, uint8_t(new_mode));
-        sci_mode_attr()->notify(
-            std::span<const uint8_t>(c2usb::std_layout_cast<const uint8_t*>(&new_mode),
-                                     sizeof(new_mode)),
+        [[maybe_unused]] auto result = sci_mode_attr()->notify(
+            std::span<const uint8_t>(std_layout_cast<const uint8_t*>(&new_mode), sizeof(new_mode)),
             p->conn);
     }
 }

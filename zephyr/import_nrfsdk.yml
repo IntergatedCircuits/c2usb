@@ -19,4 +19,5 @@ manifest:
           - nrfxlib
           - mbedtls
           - oberon-psa-crypto
+          - tf-psa-crypto
           - zcbor

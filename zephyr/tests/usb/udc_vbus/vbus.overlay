@@ -1,0 +1,7 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&zephyr_udc0 {
+	vbus-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+};

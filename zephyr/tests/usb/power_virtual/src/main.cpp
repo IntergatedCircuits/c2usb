@@ -573,18 +573,17 @@ ZTEST(c2usb_usb_power_virtual, test_suspend_resume_keeps_configuration)
     zassert_equal(l.at(0).size, 4);
 }
 
-ZTEST(c2usb_usb_power_virtual, test_send_refused_while_suspended)
+ZTEST(c2usb_usb_power_virtual, test_send_accepted_while_suspended)
 {
     bus_suspend();
     std::ignore = collect();
-    zassert_equal(test_function().send("asleep"), usb::result::network_down,
-                  "Send accepted on a suspended bus");
-    expect_size(collect(), 0);
+    // sending is not rejected in suspend, the transfer completes once the host reads it
+    zassert_equal(test_function().send("asleep"), usb::result::ok,
+                  "Send rejected on a suspended bus");
 
     bus_resume();
     std::ignore = collect();
-    zassert_equal(test_function().send("awake"), usb::result::ok);
-    host_read("awake");
+    host_read("asleep");
     auto l = collect();
     expect_size(l, 1);
     expect_kind(l, 0, kind::EP_IN);

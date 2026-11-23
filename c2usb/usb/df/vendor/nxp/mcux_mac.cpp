@@ -226,10 +226,6 @@ usb::result mcux_mac::ep_send(const transfer& xfer)
         // called from the cancellation callback of ep_close()
         return result::connection_reset;
     }
-    if (power_state() != power::state::L0_ON)
-    {
-        return result::network_down;
-    }
     if (busy_flags_.test_and_set(addr))
     {
         return usb::result::device_or_resource_busy;

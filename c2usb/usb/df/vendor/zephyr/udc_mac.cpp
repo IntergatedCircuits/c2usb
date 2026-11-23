@@ -1264,10 +1264,6 @@ usb::result udc_mac::ep_transfer(const transfer& xfer, usb::direction dir)
     }
     auto addr = endpoint::address(info.ep);
 
-    if ((dir == direction::IN) and (power_state() != power::state::L0_ON))
-    {
-        return result::network_down;
-    }
     if (busy_flags_.test_and_set(addr))
     {
         return result::device_or_resource_busy;

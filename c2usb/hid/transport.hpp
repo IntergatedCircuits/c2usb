@@ -95,6 +95,15 @@ class transport : public c2usb::interface
         slot.sess_ = reinterpret_cast<session*>(session_slot::STARTING);
         slot.sess_ = &app.start(params);
     }
+    /// @brief  Update the session's suspend state, and notify it if changed.
+    static void suspend(session* sess, bool suspended)
+    {
+        if ((sess != nullptr) and (sess->suspended_ != suspended))
+        {
+            sess->suspended_ = suspended;
+            sess->suspend_callback(suspended);
+        }
+    }
 
     /// @brief  Stops the current session: detaches it from the transport, so it can't reach it
     ///         anymore, and drops the receive buffers it provided.

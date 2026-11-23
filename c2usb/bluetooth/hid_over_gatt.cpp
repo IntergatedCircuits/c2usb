@@ -149,12 +149,8 @@ ssize_t service::control_point_request([[maybe_unused]] ::bt_conn* conn,
     {
     case uint8_t(event::SUSPEND):
     case uint8_t(event::EXIT_SUSPEND):
-#if CONFIG_C2USB_HOGP_POWER_EVENT
-        if (auto* self = static_cast<service*>(attr->user_data); self->power_event_delegate_)
-        {
-            self->power_event_delegate_(*self, static_cast<event>(cmd));
-        }
-#endif
+        transport::suspend(static_cast<service*>(attr->user_data)->get_session(conn),
+                           cmd == uint8_t(event::SUSPEND));
         return len;
 #ifdef CONFIG_C2USB_HOGP_SCI
     case uint8_t(sci_mode::DEFAULT):

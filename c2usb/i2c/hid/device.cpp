@@ -24,13 +24,15 @@ static uint16_t get_u16(const uint8_t* data)
 namespace i2c::hid
 {
 device::device(application& app, const product_info& pinfo, i2c::slave& slave, i2c::address address,
-               uint16_t hid_descriptor_reg_address)
+               uint16_t hid_descriptor_reg_address, const std::span<uint8_t>& buffer)
     : module(address),
       app_(app),
       pinfo_(pinfo),
       slave_(slave),
-      hid_descriptor_reg_(hid_descriptor_reg_address)
+      hid_descriptor_reg_(hid_descriptor_reg_address),
+      buffer_(buffer)
 {
+    assert(buffer_.size() >= buffer_size(app_.report_info()));
     slave_.register_module(*this);
 }
 
@@ -43,10 +45,6 @@ device::~device()
     slave().unregister_module(*this);
 
     transport::stop(app_, slot_);
-
-    // clear context
-    in_queue_.reset();
-    in_owner_.store(in_owner::NONE);
 }
 
 void device::link_reset()
@@ -54,14 +52,32 @@ void device::link_reset()
     // reset application
     transport::stop(app_, slot_);
 
-    // clear context
-    in_queue_.reset();
-    in_owner_.store(in_owner::NONE);
     // reset puts the device in ON power state
     powered_ = true;
 
-    // send 0 length input report
-    queue_input_report(std::span<const uint8_t>());
+    // TODO: with CONFIG_C2USB_I2C_HID_FULL_COMMAND_SUPPORT the session is only (re)started
+    // when the host reads the report descriptor (see process_reply_complete()), so a host
+    // that resets the device (e.g. on resume) without re-reading the descriptor loses HID
+
+    // this runs in the I2C ISR, and the application might own the input queue at the moment:
+    // in that case leave the queue to it, and flag the reset, so it completes it when releasing
+    // (anything but NONE and the ISR's own SENDING: RESETTING is only held within this function)
+    auto owner = in_owner_.load();
+    while (true)
+    {
+        if ((owner != in_owner::NONE) and (owner != in_owner::SENDING))
+        {
+            if (in_owner_.compare_exchange_weak(owner, with_reset_pending(owner)))
+            {
+                return;
+            }
+        }
+        else if (in_owner_.compare_exchange_weak(owner, in_owner::RESETTING))
+        {
+            break;
+        }
+    }
+    complete_reset();
 }
 
 c2usb::result device::receive_report(session& sess, const std::span<uint8_t>& data,
@@ -72,51 +88,71 @@ c2usb::result device::receive_report(session& sess, const std::span<uint8_t>& da
     {
         return c2usb::result::connection_reset;
     }
-    if (slot_.rx_buffers[type].empty() or (stage_ == 0))
-    {
-        // save the target buffer for when the transfer is made
-        slot_.rx_buffers[type] = data;
-        return c2usb::result::ok;
-    }
-    // the previously passed buffer is being used for receiving data
-    return c2usb::result::device_or_resource_busy;
+    // the host writes are received into the device's own buffer, the report is only copied
+    // into the application's buffer when the transfer completes, so it can be replaced anytime
+    slot_.rx_buffers[type] = data;
+    return c2usb::result::ok;
 }
 
 c2usb::result device::send_report(session& sess, const std::span<const uint8_t>& data)
 {
-    if (!slot_.accepts(sess))
+    // while claimed, the queue cannot be consumed by the I2C ISR
+    if (auto result = claim_app_input(sess, in_owner::QUEUEING,
+                                      c2usb::result::device_or_resource_busy);
+        result != c2usb::result::ok)
     {
+        return result;
+    }
+    if (in_queue_.has_value())
+    {
+        // a single report can be pending, it must be delivered or cancelled first
+        return release_app_claim(in_owner::QUEUEING) ? c2usb::result::device_or_resource_busy
+                                                      : c2usb::result::connection_reset;
+    }
+    in_queue_.emplace(data);
+    if (not release_app_claim(in_owner::QUEUEING))
+    {
+        // a host RESET arrived meanwhile, the report is replaced by the reset response
         return c2usb::result::connection_reset;
     }
-    return queue_input_report(data) ? c2usb::result::ok : c2usb::result::device_or_resource_busy;
+
+    // assert the interrupt line only after releasing the queue: if the host reads the input
+    // register while it's claimed, it gets an empty report, and the line is deasserted
+    slave().set_pin_interrupt(true);
+    return c2usb::result::ok;
 }
 
 void device::get_hid_descriptor(descriptor& desc) const
 {
-    // fill in the descriptors with the data from different sources
-    desc.reset();
-    desc.set_registers<registers>();
+    // the compile time constant fields are copied at once, instead of byte by byte
+    static constexpr auto constant_fields = descriptor().set_registers<registers>();
+    desc = constant_fields;
+    // fill in the rest with the data from different sources
     desc.set_protocol(app_.report_info());
     desc.set_product_info(pinfo_);
 }
 
-bool device::get_report(report::selector select)
+void device::send_with_length(const std::span<const uint8_t>& data)
 {
-    if (slot_.get() == nullptr)
+    // the length field includes its own size, an empty report is sent as 0 length
+    // (the reset response, or the reply to reading without a pending report)
+    auto& report_length = *get_buffer<le_uint16_t>();
+    report_length =
+        static_cast<uint16_t>(data.empty() ? 0 : (REPORT_LENGTH_SIZE + data.size()));
+
+    // send the length 2 bytes, followed by the report data
+    slave().send(&report_length, data);
+}
+
+bool device::get_report(session& sess, report::selector select)
+{
+    auto data = sess.get_report(select, buffer_.subspan(REPORT_LENGTH_SIZE));
+    if (data.empty())
     {
         return false;
     }
-    auto data = slot_.get()->get_report(select, std::span(buffer_).subspan(sizeof(le_uint16_t)));
-    if (!data.empty())
-    {
-        auto& report_length = *get_buffer<le_uint16_t>();
-        report_length = static_cast<uint16_t>(data.size());
-
-        // send the length 2 bytes, followed by the report data
-        slave().send(&report_length, data);
-        return true;
-    }
-    return false;
+    send_with_length(data);
+    return true;
 }
 
 bool device::get_command(const std::span<const uint8_t>& command_data)
@@ -130,6 +166,12 @@ bool device::get_command(const std::span<const uint8_t>& command_data)
         // invalid size or register
         return false;
     }
+    auto* sess = slot_.get();
+    if (sess == nullptr)
+    {
+        // all of these commands are served by the session
+        return false;
+    }
 
     switch (cmd.opcode())
     {
@@ -140,25 +182,17 @@ bool device::get_command(const std::span<const uint8_t>& command_data)
         {
             return false;
         }
-        return get_report(cmd.report_selector());
+        return get_report(*sess, cmd.report_selector());
     }
 
 #if CONFIG_C2USB_I2C_HID_FULL_COMMAND_SUPPORT
     case opcode::GET_IDLE:
-        if (slot_.get() != nullptr)
-        {
-            send_short_data(static_cast<uint16_t>(slot_.get()->get_idle(cmd.report_id())));
-            return true;
-        }
-        return false;
+        send_short_data(static_cast<uint16_t>(sess->get_idle(cmd.report_id())));
+        return true;
 
     case opcode::GET_PROTOCOL:
-        if (slot_.get() != nullptr)
-        {
-            send_short_data(static_cast<uint16_t>(slot_.get()->protocol()));
-            return true;
-        }
-        return false;
+        send_short_data(static_cast<uint16_t>(sess->protocol()));
+        return true;
 #endif
     default:
         return false;
@@ -180,66 +214,93 @@ bool device::reply_request(size_t data_length)
     const std::span<const uint8_t> data{buffer_.data(), data_length};
     uint16_t reg = get_u16(data.data());
 
-    if (data.size() == sizeof(reg))
+    if ((data.size() == sizeof(reg)) and (reg == hid_descriptor_reg_address()))
     {
-        if (reg == hid_descriptor_reg_address())
-        {
-            // HID descriptor tells the host the necessary parameters for communication
-            descriptor& desc = *get_buffer<descriptor>();
+        // HID descriptor tells the host the necessary parameters for communication
+        descriptor& desc = *get_buffer<descriptor>();
 
-            get_hid_descriptor(desc);
-            slave().send(&desc);
-            return true;
-        }
-        if (reg == registers::REPORT_DESCRIPTOR)
-        {
-            // Report descriptor lets the host interpret the raw report data
-            const auto& rdesc = app_.report_info().descriptor;
-
-            slave().send(rdesc.to_span());
-            return true;
-        }
-        // else
-        {
-            // invalid size or register
-            return false;
-        }
+        get_hid_descriptor(desc);
+        slave().send(&desc);
+        return true;
+    }
+    if ((data.size() == sizeof(reg)) and (reg == registers::REPORT_DESCRIPTOR))
+    {
+        // Report descriptor lets the host interpret the raw report data
+        slave().send(app_.report_info().descriptor.to_span());
+        return true;
     }
     if ((data.size() > sizeof(reg)) and (reg == registers::COMMAND))
     {
         return get_command(data.subspan(sizeof(reg)));
     }
-    // else
-    {
-        // invalid size or register
-        return false;
-    }
+    // invalid size or register
+    return false;
 }
 
-bool device::queue_input_report(const std::span<const uint8_t>& data)
+void device::complete_reset()
 {
-    in_queue_.emplace(data);
+    // the caller owns the input queue, and the session is already stopped:
+    // replace any pending report with the reset response (0 length input report)
+    in_queue_.emplace();
+    in_owner_.store(in_owner::NONE);
+
+    // assert the interrupt line only after releasing the queue
     slave().set_pin_interrupt(true);
-    return true;
+}
+
+/// @brief  Claims the input queue for the application, on behalf of the session.
+/// @param  busy: the result when the queue is owned by the host's read, or a reset
+/// @return ok if claimed, otherwise the error to return to the session
+c2usb::result device::claim_app_input(const session& sess, in_owner owner, c2usb::result busy)
+{
+    if (not slot_.accepts(sess))
+    {
+        return c2usb::result::connection_reset;
+    }
+    if (not claim_input(owner))
+    {
+        // the host is reading the queued report, or the device is being reset
+        return busy;
+    }
+    // check again while claimed: a host RESET may have replaced the session since the first check
+    if (not slot_.accepts(sess))
+    {
+        release_app_claim(owner);
+        return c2usb::result::connection_reset;
+    }
+    return c2usb::result::ok;
+}
+
+/// @brief  Releases the application's claim on the input queue.
+/// @return true if released, false if a host RESET arrived while the queue was claimed:
+///         the session is stopped, the queue changes are overwritten, and the reset is completed
+bool device::release_app_claim(in_owner owner)
+{
+    auto current = owner;
+    if (in_owner_.compare_exchange_strong(current, in_owner::NONE))
+    {
+        return true;
+    }
+    // the reset was deferred to the owner by link_reset()
+    assert(current == with_reset_pending(owner));
+    complete_reset();
+    return false;
 }
 
 c2usb::result device::cancel_report_send(session& sess)
 {
-    if (!slot_.accepts(sess))
-    {
-        return c2usb::result::connection_reset;
-    }
-    if (not claim_input(in_owner::CANCELLING))
-    {
-        // the host is reading the queued report
-        return c2usb::result::operation_in_progress;
-    }
     // while claimed, the queued report cannot be consumed by the I2C ISR
+    if (auto result =
+            claim_app_input(sess, in_owner::CANCELLING, c2usb::result::operation_in_progress);
+        result != c2usb::result::ok)
+    {
+        return result;
+    }
     if (not in_queue_.has_value() or in_queue_->empty())
     {
         // nothing to cancel (the reset response is not cancellable)
-        release_input(in_owner::CANCELLING);
-        return c2usb::result::ok;
+        return release_app_claim(in_owner::CANCELLING) ? c2usb::result::ok
+                                                        : c2usb::result::connection_reset;
     }
     auto select = report::selector(report::type::INPUT,
                                    app_.report_info().report_id_present ? in_queue_->front() : 0);
@@ -247,7 +308,11 @@ c2usb::result device::cancel_report_send(session& sess)
     // if the host still reads in response to an already observed interrupt,
     // it gets an empty report, which it ignores
     slave().set_pin_interrupt(false);
-    release_input(in_owner::CANCELLING);
+    if (not release_app_claim(in_owner::CANCELLING))
+    {
+        // a host RESET arrived meanwhile, the session is stopped, it gets no callback
+        return c2usb::result::connection_reset;
+    }
 
     sess.send_report_callback(select, c2usb::result::operation_canceled);
     return c2usb::result::ok;
@@ -256,26 +321,17 @@ c2usb::result device::cancel_report_send(session& sess)
 bool device::get_input()
 {
     // send the next report from the queue, unless it's being cancelled
-    bool sending = claim_input(in_owner::SENDING);
-    if (sending and in_queue_.has_value() and not in_queue_->empty())
+    std::span<const uint8_t> input_data{};
+    if (claim_input(in_owner::SENDING) and in_queue_.has_value())
     {
-        auto input_data = in_queue_.value();
-
-        auto& report_length = *c2usb::std_layout_cast<le_uint16_t*>(buffer_.data());
-        report_length = static_cast<uint16_t>(input_data.size());
-
-        slave().send(&report_length, input_data);
+        input_data = in_queue_.value();
     }
-    else
+    if (input_data.empty())
     {
-        release_input(in_owner::SENDING);
         // this is a reset, or the master is only checking our presence on the bus
-        // NOLINTNEXTLINE(*-type-reinterpret-cast)
-        auto& reset_sentinel = *c2usb::std_layout_cast<le_uint16_t*>(buffer_.data());
-        reset_sentinel = 0;
-
-        slave().send(&reset_sentinel);
+        release_input(in_owner::SENDING);
     }
+    send_with_length(input_data);
 
     // de-assert interrupt line now, as if it's only done at stop,
     // the host will try to read another report
@@ -286,8 +342,6 @@ bool device::get_input()
 
 bool device::on_start(i2c::direction dir, size_t data_length)
 {
-    bool success = false;
-
     if (stage_ == 0)
     {
         assert(data_length == 0);
@@ -296,23 +350,15 @@ bool device::on_start(i2c::direction dir, size_t data_length)
         {
             // when no register address is sent, the host is reading an input report
             // on the request of the interrupt pin
-            success = get_input();
+            return get_input();
         }
-        else
-        {
-            // first part of the transfer, receive register / command
-            stage_ = 1;
-            slave().receive(buffer_, slot_.rx_buffers.largest());
-            success = true;
-        }
+        // first part of the transfer, receive register / command
+        stage_ = 1;
+        slave().receive(buffer_);
+        return true;
     }
-    else if (dir == i2c::direction::READ)
-    {
-        // successive start, we must reply to received command
-        success = reply_request(data_length);
-    }
-
-    return success;
+    // successive start, we must reply to received command
+    return (dir == i2c::direction::READ) and reply_request(data_length);
 }
 
 void device::set_power(bool powered)
@@ -326,41 +372,31 @@ void device::set_power(bool powered)
 
 bool device::set_report(report::type type, const std::span<const uint8_t>& data)
 {
-    uint16_t length = get_u16(data.data());
-    size_t report_length = length - sizeof(length);
-    auto& output_buffer = slot_.rx_buffers[type];
-
-    // check length validity
-    if ((data.size() == length) and (report_length <= output_buffer.size()))
+    // the complete write is in buffer_, data starts with the report length field
+    if ((data.size() < REPORT_LENGTH_SIZE) or (get_u16(data.data()) != data.size()))
     {
-        // copy/move the output report into the requested buffer
-        size_t header_size = static_cast<size_t>(data.data() - buffer_.data()) + sizeof(length);
-        size_t offset = buffer_.size() - header_size;
-
-        // move the output buffer contents down by offset
-        if (offset < report_length)
-        {
-            std::move_backward(output_buffer.data(), output_buffer.data() + report_length - offset,
-                               output_buffer.data() + offset);
-        }
-
-        // copy first part from GP buffer into provided buffer
-        std::copy(data.begin() + sizeof(length), data.end(), output_buffer.begin());
-
-        auto report = output_buffer.subspan(0, report_length);
-
-        // clear the buffer before the callback, so it can set a new buffer
-        output_buffer = {};
-
-        // pass it to the app
-        if (slot_.get() != nullptr)
-        {
-            slot_.get()->set_report(type, report);
-
-            return true;
-        }
+        // invalid length
+        return false;
     }
-    return false;
+    auto report_data = data.subspan(REPORT_LENGTH_SIZE);
+    auto& target_buffer = slot_.rx_buffers[type];
+    auto* sess = slot_.get();
+    if ((sess == nullptr) or (report_data.size() > target_buffer.size()))
+    {
+        // no session, or no (sufficient) buffer was provided by the application for this type
+        return false;
+    }
+
+    // copy the report into the buffer provided for this report type
+    std::ranges::copy(report_data, target_buffer.begin());
+    auto report = target_buffer.first(report_data.size());
+
+    // clear the buffer before the callback, so it can set a new buffer
+    target_buffer = {};
+
+    // pass it to the app
+    sess->set_report(type, report);
+    return true;
 }
 
 bool device::set_command(const std::span<const uint8_t>& command_data)
@@ -372,23 +408,20 @@ bool device::set_command(const std::span<const uint8_t>& command_data)
     switch (cmd.opcode())
     {
     case opcode::RESET:
-        if (command_data.size() != cmd_size)
-        {
-            // invalid size
-            return false;
-        }
-
-        link_reset();
-        return true;
-
     case opcode::SET_POWER:
         if (command_data.size() != cmd_size)
         {
             // invalid size
             return false;
         }
-
-        set_power(!cmd.sleep());
+        if (cmd.opcode() == opcode::RESET)
+        {
+            link_reset();
+        }
+        else
+        {
+            set_power(!cmd.sleep());
+        }
         return true;
 
     case opcode::SET_REPORT:
@@ -455,6 +488,11 @@ bool device::set_command(const std::span<const uint8_t>& command_data)
 
 void device::process_write(size_t data_length)
 {
+    if (data_length < sizeof(uint16_t))
+    {
+        // too short to contain a register address
+        return;
+    }
     std::span<uint8_t> data{buffer_.data(), data_length};
     uint16_t reg = get_u16(data.data());
     data = data.subspan(sizeof(reg));
@@ -469,10 +507,7 @@ void device::process_write(size_t data_length)
         // set command received
         set_command(data);
     }
-    else
-    {
-        // invalid register
-    }
+    // else: invalid register
 }
 
 void device::process_input_complete(size_t data_length)

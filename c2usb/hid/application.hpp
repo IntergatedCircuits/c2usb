@@ -5,6 +5,13 @@
 #include <hid/report.hpp>
 #include <hid/report_protocol.hpp>
 
+// vendor headers (e.g. STM32 CMSIS) may define these as peripheral instance macros
+#pragma push_macro("I2C")
+#pragma push_macro("SPI")
+#pragma push_macro("USB")
+#undef I2C
+#undef SPI
+#undef USB
 namespace hid
 {
 enum class channel : uint8_t
@@ -16,12 +23,26 @@ enum class channel : uint8_t
     BT_GATT,
     APPLE_IAP2, // only makes sense when iAP2 itself is over UART
 };
+#pragma pop_macro("USB")
+#pragma pop_macro("SPI")
+#pragma pop_macro("I2C")
 
 class transport;
 
 /// @brief  The HID session is used to manage the state of a single HID session, and is owned by
 ///         the application. Each connection to a host is represented by a session, and the
 ///         application can manage multiple sessions if needed (e.g. for BLE).
+///
+///         Calling contexts:
+///         - The virtual callbacks ( @ref suspend_callback, @ref send_report_callback,
+///           @ref set_report, @ref get_report) are invoked from the transport's event context,
+///           the same one that calls @ref application::start and @ref application::stop.
+///           The exception is @ref send_report_callback with operation_canceled, which the
+///           transport may invoke from the context calling @ref cancel_report_send, before
+///           it returns (I2C, USB with the MCUX MAC), instead of later from its event context
+///           (USB with the Zephyr UDC MAC, unless called from that context).
+///         - The requests ( @ref send_report, @ref cancel_report_send, @ref receive_report)
+///           may be called from any context, including from within the callbacks.
 class session : public c2usb::polymorphic
 {
   public:
@@ -51,9 +72,11 @@ class session : public c2usb::polymorphic
     virtual void suspend_callback([[maybe_unused]] bool suspended) {}
 
     /// @brief  Send an INPUT report to the host. This is the only device-initiated data transfer.
+    ///         The report data must remain valid until @ref send_report_callback is invoked.
     /// @return ok: the report is accepted, @ref send_report_callback will follow,
     ///         connection_reset: the session is no longer connected to the host,
-    ///         device_or_resource_busy: the report can't be accepted now, retry later,
+    ///         device_or_resource_busy: a previous report is still pending, wait for its
+    ///         @ref send_report_callback, or withdraw it with @ref cancel_report_send,
     ///         invalid_argument: the data doesn't match any INPUT report,
     ///         not_connected: the host hasn't enabled receiving this report (yet),
     ///         permission_denied: the link doesn't have the required security level,
@@ -153,6 +176,23 @@ class session : public c2usb::polymorphic
 /// @brief  This class defines the kind of HID application being implemented by means of its report
 ///         descriptor. It creates and destroys sessions for each transport channel as they are
 ///         started and stopped.
+///
+///         Sessions are started and stopped, and their callbacks are invoked, from the transport's
+///         event context, which is transport specific, for example:
+///         - I2C: the I2C slave interrupt
+///         - USB: the USB device stack's context (thread or interrupt, depending on the port)
+///         - Bluetooth GATT: the Bluetooth host's thread
+///         These functions must not block.
+///
+///         Session lifecycle:
+///         - The session may be stopped at any time, as the host controls the link.
+///           The transport rejects the requests of a stopped session with connection_reset,
+///           and doesn't invoke its callbacks after @ref stop.
+///         - However, a request that is already being processed by the transport in another
+///           context when @ref stop is called may still access the session, and complete with
+///           its callback (e.g. the operation_canceled @ref session::send_report_callback).
+///           If the application issues requests from other contexts than the transport's,
+///           it must not destroy the session in @ref stop while such a request may be running.
 class application : public c2usb::polymorphic
 {
   public:

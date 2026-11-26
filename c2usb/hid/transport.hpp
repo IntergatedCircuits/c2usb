@@ -8,6 +8,10 @@
 namespace hid
 {
 /// @brief  Interface for different transport layers.
+///         The session calls ( @ref send_report, @ref receive_report, @ref cancel_report_send)
+///         may come from any context, and from sessions that are already stopped: those calls
+///         must be rejected with connection_reset. @ref start, @ref stop and the session callbacks
+///         are invoked from the transport's own event context, see @ref hid::application.
 class transport : public c2usb::interface
 {
   public:
@@ -67,8 +71,11 @@ class transport : public c2usb::interface
         ///         or the one being started (which may call the transport from its constructor).
         [[nodiscard]] bool accepts(const session& s) const
         {
+            // a stopped session is detached before the next one is started,
+            // so it's told apart from the one being started
             // NOLINTNEXTLINE(*-reinterpret-cast)
-            return (sess_ == &s) or (reinterpret_cast<std::uintptr_t>(sess_) == STARTING);
+            return (sess_ == &s) or ((reinterpret_cast<std::uintptr_t>(sess_) == STARTING) and
+                                     (s.tp_.load() != nullptr));
         }
 
       private:

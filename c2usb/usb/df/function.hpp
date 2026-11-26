@@ -83,9 +83,10 @@ class function : public polymorphic
     ///         @ref ep_callback() as cancelled. A new transfer may be started in that callback.
     /// @note   In the USB device's own context (e.g. in a callback) the cancellation is reported
     ///         before this returns, so the transfer's buffer can be released afterwards.
-    ///         From other threads the cancellation is only requested: it's reported later,
-    ///         in the device's context, or the completion is if the transfer finished first.
-    ///         The buffer must be kept until the callback.
+    ///         From other contexts it depends on the MAC: some report it before returning,
+    ///         in the calling context (e.g. MCUX), others only request it, and report it later,
+    ///         in the device's context, or the completion if the transfer finished first
+    ///         (e.g. Zephyr UDC). The buffer must be kept until the callback.
     result cancel_ep(ep_handle eph);
 
     [[nodiscard]] message* pending_message();

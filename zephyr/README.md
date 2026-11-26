@@ -58,6 +58,13 @@ A straightforward BLE HID keyboard. UART shell access is needed to complete BLE 
 Use the button on the board to trigger a caps lock press,
 and observe as the host changes the caps lock state on the board's LED.
 
+### i2c-hid-keyboard
+
+❌ ncs ✅ zephyr
+
+An HID over I2C keyboard, using the c2usb STM32 I2C target driver.
+The `minimal.conf` configuration demonstrates the minimal code size achievable.
+
 ## Getting started
 
 ### 1. Create the workspace

@@ -23,8 +23,8 @@ static uint16_t get_u16(const uint8_t* data)
 
 namespace i2c::hid
 {
-device::device(application& app, const product_info& pinfo, i2c::slave& slave, i2c::address address,
-               uint16_t hid_descriptor_reg_address, const std::span<uint8_t>& buffer)
+device::device(application& app, const product_info& pinfo, const std::span<uint8_t>& buffer,
+               i2c::slave& slave, i2c::address address, uint16_t hid_descriptor_reg_address)
     : module(address),
       app_(app),
       pinfo_(pinfo),

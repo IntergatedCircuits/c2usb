@@ -1,0 +1,54 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* The pinout is shared with nucleo_c071rb.
+ *
+ *  Bus        SDA                  SCL
+ *          Pin   Hdr            Pin   Hdr
+ *  i2c2    PB14  CN10-28        PB13  CN10-30   controller (Zephyr I2C driver, DMA)
+ *  i2c1    PB9   D14            PB8   D15       target (c2usb HAL I2C driver, DMA)
+ *
+ * Short Pin PB14 to PB9, and PB13 to PB8, for the test to pass.
+ * The internal pull-ups of the pins are enabled, external 4.7k pull-ups are recommended.
+ * The I2C HID interrupt line (PA8, D7) is read back by the test, it needs no wiring.
+ */
+
+/* the controller and target must use compatible bus timing */
+#define I2C_TEST_TIMINGS <80000000 I2C_BITRATE_STANDARD 0xF0621318>
+
+i2c_test_controller: &i2c2 {
+	pinctrl-0 = <&i2c2_scl_pb13 &i2c2_sda_pb14>;
+	pinctrl-names = "default";
+	clock-frequency = <I2C_BITRATE_STANDARD>;
+	timings = I2C_TEST_TIMINGS;
+	/* I2C2 requests: DMA1 channel 4 (TX) and 5 (RX), request 3 */
+	dmas = <&dma1 4 3 (STM32_DMA_PERIPH_TX | STM32_DMA_PRIORITY_HIGH)>,
+	       <&dma1 5 3 (STM32_DMA_PERIPH_RX | STM32_DMA_PRIORITY_HIGH)>;
+	dma-names = "tx", "rx";	status = "okay";
+};
+
+/* the SPI2 pins are used by i2c2 */
+&spi2 {
+	status = "disabled";
+};
+
+&i2c1 {
+	compatible = "c2usb,stm32-i2c-v2-target";
+	clock-frequency = <I2C_BITRATE_STANDARD>;
+	timings = I2C_TEST_TIMINGS;
+	/* I2C1 requests: DMA1 channel 6 (TX) and 7 (RX), request 3 */
+	dmas = <&dma1 6 3 (STM32_DMA_PERIPH_TX | STM32_DMA_PRIORITY_HIGH)>,
+	       <&dma1 7 3 (STM32_DMA_PERIPH_RX | STM32_DMA_PRIORITY_HIGH)>;
+	dma-names = "tx", "rx";
+	status = "okay";
+
+	i2c_hid: hid@2c {
+		compatible = "hid-over-i2c";
+		reg = <0x2c>;
+		hid-descr-addr = <0x0020>;
+		int-gpios = <&gpioa 8 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&dma1 {
+	status = "okay";
+};

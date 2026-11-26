@@ -1,0 +1,26 @@
+sample:
+  description: HID over I2C keyboard sample
+  name: I2C HID keyboard
+common:
+  integration_platforms:
+    - stm32f072b_disco
+    - stm32f4_disco
+    - nucleo_l476rg
+    - nucleo_c071rb
+  platform_allow:
+    - stm32f072b_disco
+    - stm32f4_disco
+    - nucleo_l476rg
+    - nucleo_c071rb
+  tags:
+    - stm32
+    - i2c
+    - hid
+  harness: build
+tests:
+  c2usb.i2c-hid-keyboard: {}
+  # minimal code size: no multithreading, logging, console or asserts
+  c2usb.i2c-hid-keyboard.minimal:
+    build_only: true
+    extra_args:
+      - EXTRA_CONF_FILE=minimal.conf

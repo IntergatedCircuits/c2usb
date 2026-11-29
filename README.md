@@ -23,7 +23,7 @@ accurate abstractions, encapsulation, type safety, polymorphism.
 
 The library integrates as a **west module** into the following platforms:
 * NXP MCUXpresso (see [mcux](mcux) directory)
-* Zephyr RTOS (see [zephyr](zephyr) directory)
+* Zephyr RTOS, both upstream and nRF Connect SDK (see [zephyr](zephyr) directory)
 
 ### Device classes
 

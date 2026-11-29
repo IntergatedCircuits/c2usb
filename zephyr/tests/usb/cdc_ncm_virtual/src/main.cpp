@@ -61,6 +61,10 @@ K_THREAD_STACK_DEFINE(udp_receiver_stack, 3072);
 struct k_thread udp_receiver_thread;
 bool udp_receiver_started{};
 int udp_socket_fd = -1;
+K_THREAD_STACK_DEFINE(udp_probe_stack, 3072);
+struct k_thread udp_probe_thread;
+bool udp_probe_started{};
+int udp_probe_socket_fd = -1;
 K_THREAD_STACK_DEFINE(blocked_tx_stack, 3072);
 struct k_thread blocked_tx_thread;
 bool blocked_tx_started{};
@@ -241,6 +245,35 @@ void connect_network(ncm_host_peer& peer)
                  "NCM function did not reach CONNECTED");
 }
 
+/// The host sends an ARP request to the device's @p target_ip, and waits for the reply,
+/// so the device learns the host's MAC address, and sends IP traffic without ARP resolution.
+void exchange_arp(ncm_host_peer& peer, const std::array<uint8_t, 4>& target_ip)
+{
+    auto arp_request = make_arp_request(target_ip);
+    zassert_true(peer.queue_datagram(arp_request), "Failed to queue host ARP request");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit host ARP request");
+
+    std::array<std::span<const uint8_t>, 16> received_datagrams{};
+    size_t received_count{};
+    bool received_arp_reply = false;
+    for (size_t attempt = 0; attempt < 4 and not received_arp_reply; ++attempt)
+    {
+        int err = peer.receive(received_datagrams, received_count, 2s);
+        zassert_equal(err, 0, "Failed to receive NCM response to ARP request: %d", err);
+        for (size_t i = 0; i < received_count; ++i)
+        {
+            auto frame = received_datagrams[i];
+            if ((frame.size() >= 42) and
+                (*std_layout_cast<const be_uint16_t*>(frame.data() + 12) == 0x0806) and
+                (*std_layout_cast<const be_uint16_t*>(frame.data() + 20) == 2))
+            {
+                received_arp_reply = true;
+            }
+        }
+    }
+    zassert_true(received_arp_reply, "Device did not return an ARP reply over NCM");
+}
+
 struct udp_sender_context
 {
     int socket{};
@@ -248,6 +281,7 @@ struct udp_sender_context
     struct k_sem done{};
     std::atomic<int> error{};
     std::atomic<size_t> sent{};
+    size_t count{TX_DATAGRAM_COUNT};
 };
 
 struct udp_receiver_context
@@ -273,7 +307,7 @@ void udp_sender(void* context_ptr, void*, void*)
 {
     auto& context = *static_cast<udp_sender_context*>(context_ptr);
     std::array<uint8_t, UDP_PAYLOAD_SIZE> payload{};
-    for (size_t i = 0; i < TX_DATAGRAM_COUNT; ++i)
+    for (size_t i = 0; i < context.count; ++i)
     {
         payload[0] = uint8_t(i >> 8);
         payload[1] = uint8_t(i);
@@ -434,6 +468,11 @@ static void reset_test_state()
         (void)zsock_close(udp_socket_fd);
         udp_socket_fd = -1;
     }
+    if (udp_probe_socket_fd >= 0)
+    {
+        (void)zsock_close(udp_probe_socket_fd);
+        udp_probe_socket_fd = -1;
+    }
     if (ncm_netif != nullptr)
     {
         auto local = as_net_ipv4(LOCAL_IP);
@@ -456,6 +495,14 @@ static void reset_test_state()
             k_thread_abort(&udp_receiver_thread);
         }
         udp_receiver_started = false;
+    }
+    if (udp_probe_started)
+    {
+        if (k_thread_join(&udp_probe_thread, K_SECONDS(1)) != 0)
+        {
+            k_thread_abort(&udp_probe_thread);
+        }
+        udp_probe_started = false;
     }
 }
 
@@ -1158,29 +1205,10 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_udp_rx_tx_and_backpressure)
         zassert_equal(payload[1], uint8_t(i), "UDP payload sequence low byte mismatch");
     }
 
-    auto arp_request = make_arp_request(SECONDARY_LOCAL_IP);
-    zassert_true(peer.queue_datagram(arp_request), "Failed to queue host ARP request");
-    zassert_equal(peer.transmit(), 0, "Failed to transmit host ARP request");
+    exchange_arp(peer, SECONDARY_LOCAL_IP);
 
     std::array<std::span<const uint8_t>, 16> received_datagrams{};
     size_t received_count{};
-    bool received_arp_reply = false;
-    for (size_t attempt = 0; attempt < 4 and not received_arp_reply; ++attempt)
-    {
-        int err = peer.receive(received_datagrams, received_count, 2s);
-        zassert_equal(err, 0, "Failed to receive NCM response to ARP request: %d", err);
-        for (size_t i = 0; i < received_count; ++i)
-        {
-            auto frame = received_datagrams[i];
-            if ((frame.size() >= 42) and
-                (*std_layout_cast<const be_uint16_t*>(frame.data() + 12) == 0x0806) and
-                (*std_layout_cast<const be_uint16_t*>(frame.data() + 20) == 2))
-            {
-                received_arp_reply = true;
-            }
-        }
-    }
-    zassert_true(received_arp_reply, "Device did not return an ARP reply over NCM");
 
     udp_sender_context sender{};
     sender.socket = socket_fd;
@@ -1253,6 +1281,89 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_udp_rx_tx_and_backpressure)
                  "NCM TX pressure test produced too few small NTBs: %u", ntb_count);
     zassert_equal(zsock_close(socket_fd), 0, "Failed to close UDP socket");
     udp_socket_fd = -1;
+}
+
+// Regression test: the adapter's send blocks while the host isn't reading the IN endpoint.
+// Other network stack senders must not get stuck behind it, e.g. IPv6 DAD or ARP work
+// on the system workqueue, which would stall every other user of the system workqueue.
+// That requires network TX to go through a TX thread (NET_TC_TX_COUNT > 0),
+// which C2USB_CDC_NCM_ETHERNET defaults to.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_backpressure_does_not_block_other_senders)
+{
+    constexpr size_t FILL_DATAGRAM_COUNT = 8;
+    constexpr uint16_t FILL_PORT = 5001;
+    constexpr uint16_t PROBE_PORT = 5002;
+
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    exchange_arp(peer, LOCAL_IP);
+
+    udp_socket_fd = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+    zassert_true(udp_socket_fd >= 0, "Failed to create UDP socket: %d", errno);
+    udp_probe_socket_fd = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+    zassert_true(udp_probe_socket_fd >= 0, "Failed to create probe UDP socket: %d", errno);
+
+    // send more than the device's IN NTBs can hold, while the host doesn't read them
+    udp_sender_context sender{};
+    sender.socket = udp_socket_fd;
+    sender.count = FILL_DATAGRAM_COUNT;
+    sender.destination.sin_family = NET_AF_INET;
+    sender.destination.sin_port = net_htons(FILL_PORT);
+    sender.destination.sin_addr = as_net_ipv4(HOST_IP);
+    k_sem_init(&sender.done, 0, 1);
+    k_thread_create(&udp_sender_thread, udp_sender_stack, K_THREAD_STACK_SIZEOF(udp_sender_stack),
+                    udp_sender, &sender, nullptr, nullptr, K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+    udp_sender_started = true;
+    this_thread::sleep_for(100ms);
+
+    // an independent sender must still get its datagram through the network stack
+    udp_sender_context probe{};
+    probe.socket = udp_probe_socket_fd;
+    probe.count = 1;
+    probe.destination.sin_family = NET_AF_INET;
+    probe.destination.sin_port = net_htons(PROBE_PORT);
+    probe.destination.sin_addr = as_net_ipv4(HOST_IP);
+    k_sem_init(&probe.done, 0, 1);
+    k_thread_create(&udp_probe_thread, udp_probe_stack, K_THREAD_STACK_SIZEOF(udp_probe_stack),
+                    udp_sender, &probe, nullptr, nullptr, K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+    udp_probe_started = true;
+    zassert_equal(k_sem_take(&probe.done, K_MSEC(100)), 0,
+                  "Network stack send was blocked behind NCM IN backpressure "
+                  "(CONFIG_NET_TC_TX_COUNT=%d)",
+                  CONFIG_NET_TC_TX_COUNT);
+    zassert_equal(probe.error.load(), 0, "Probe UDP send failed: %d", probe.error.load());
+
+    // once the host reads, everything is delivered
+    std::array<std::span<const uint8_t>, 16> received_datagrams{};
+    size_t received_count{};
+    size_t fill_received{};
+    size_t probe_received{};
+    while ((fill_received < FILL_DATAGRAM_COUNT) or (probe_received < 1))
+    {
+        zassert_equal(peer.receive(received_datagrams, received_count, 2s), 0,
+                      "Timed out draining device NCM IN traffic (%u + %u received)", fill_received,
+                      probe_received);
+        for (size_t i = 0; i < received_count; ++i)
+        {
+            auto frame = received_datagrams[i];
+            if ((frame.size() < 14 + 20 + 8) or
+                (*std_layout_cast<const be_uint16_t*>(frame.data() + 12) != 0x0800) or
+                (frame[14 + 9] != NET_IPPROTO_UDP))
+            {
+                continue;
+            }
+            const auto* udp = frame.data() + 14 + size_t(frame[14] & 0x0f) * 4;
+            const uint16_t port = *std_layout_cast<const be_uint16_t*>(udp + 2);
+            fill_received += port == FILL_PORT;
+            probe_received += port == PROBE_PORT;
+        }
+    }
+    zassert_equal(fill_received, FILL_DATAGRAM_COUNT, "Unexpected number of fill datagrams");
+    zassert_equal(probe_received, 1, "Unexpected number of probe datagrams");
+    zassert_equal(k_sem_take(&sender.done, K_SECONDS(2)), 0,
+                  "Fill sender remained blocked after the host drained NCM IN");
+    zassert_equal(sender.error.load(), 0, "Fill UDP send failed: %d", sender.error.load());
 }
 
 } // namespace

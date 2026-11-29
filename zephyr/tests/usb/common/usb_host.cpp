@@ -15,6 +15,12 @@ struct bulk_completion
 zephyr::binary_semaphore bulk_transfer_done{0};
 bulk_completion last_bulk_completion;
 
+// usbh_xfer_free() was removed in Zephyr 4.5, uhc_xfer_free() is available across versions
+void xfer_free(::usb_device* dev, uhc_transfer* xfer)
+{
+    uhc_xfer_free(static_cast<usbh_context*>(dev->ctx)->dev, xfer);
+}
+
 int bulk_transfer_callback(struct usb_device*, struct uhc_transfer* xfer)
 {
     last_bulk_completion.error = xfer->err;
@@ -35,7 +41,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
     auto* buf = usbh_xfer_buf_alloc(dev, length);
     if (buf == nullptr)
     {
-        usbh_xfer_free(dev, xfer);
+        xfer_free(dev, xfer);
         return -ENOMEM;
     }
     xfer->buf = buf;
@@ -52,7 +58,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
     if (err != 0)
     {
         usbh_xfer_buf_free(dev, buf);
-        usbh_xfer_free(dev, xfer);
+        xfer_free(dev, xfer);
         return err;
     }
     if (!bulk_transfer_done.try_acquire_for(timeout))
@@ -67,7 +73,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
         std::memcpy(data, buf->data, transferred);
     }
     usbh_xfer_buf_free(dev, buf);
-    usbh_xfer_free(dev, xfer);
+    xfer_free(dev, xfer);
     return err;
 }
 } // namespace

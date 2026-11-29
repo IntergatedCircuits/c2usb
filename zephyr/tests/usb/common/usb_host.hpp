@@ -187,7 +187,10 @@ struct host : ::usbh_context
         using namespace ::zephyr;
         for (auto start = tick_timer::now(); tick_timer::now() - start < timeout;)
         {
-            if (usb_device* udev = usbh_device_get_any(instance()); udev != nullptr)
+            // the host stack configures new devices itself after enumeration,
+            // using the device concurrently with that fails to lock it
+            if (usb_device* udev = usbh_device_get_any(instance());
+                (udev != nullptr) and (udev->state == USB_STATE_CONFIGURED))
             {
                 return static_cast<device*>(udev);
             }

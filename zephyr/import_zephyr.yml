@@ -11,6 +11,8 @@ manifest:
       import:
         name-allowlist:
           - cmsis_6
+          - hal_nordic
+          - hal_nxp
           - hal_stm32
           - mcuboot
           - zcbor

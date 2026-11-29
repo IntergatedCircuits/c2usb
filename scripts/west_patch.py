@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: MIT
 from west.commands import WestCommand
 from west import log
-import git
 from west.manifest import Manifest
 from pathlib import Path
+from subprocess import CalledProcessError
 from textwrap import dedent
+
+def git_output(project, *args):
+    '''Run a git command in the project's repository, and return its standard output.'''
+    result = project.git(list(args), capture_stdout=True)
+    return result.stdout.decode('utf-8', errors='replace').strip()
+
+def is_dirty(project):
+    '''Whether the project has any uncommitted changes, including untracked files.'''
+    return git_output(project, 'status', '--porcelain') != ''
 
 # https://github.com/zephyrproject-rtos/zephyr/issues/71137#issuecomment-2042447526
 class WestPatch(WestCommand):
@@ -50,9 +59,7 @@ class WestPatch(WestCommand):
         for project in self.manifest.projects:
             if project.name == 'manifest':
                 continue # Skip the manifest project itself
-            try:
-                project_repo = git.Repo(project.abspath)
-            except git.exc.NoSuchPathError as e:
+            if not Path(project.abspath).exists():
                 continue # Skip projects that aren't dependencies
             projects.append(project)
         return projects
@@ -66,11 +73,10 @@ class WestPatch(WestCommand):
             if patch_dir.exists():
                 for patch_file in sorted(patch_dir.glob('*.patch')):
                     try:
-                        project_repo = git.Repo(project.abspath)
-                        project_repo.git.am('--ignore-space-change', patch_file.as_posix())
+                        project.git(['am', '--ignore-space-change', patch_file.as_posix()])
                         log.inf(f'Applied {patch_file.name} to {project.name}')
-                    except git.exc.GitCommandError as e:
-                        project_repo.git.am('--abort')
+                    except CalledProcessError as e:
+                        project.git(['am', '--abort'], check=False)
                         log.die(f'Error applying {patch_file.name} to {project.name}: {e}')
 
     def list_patches(self):
@@ -87,8 +93,7 @@ class WestPatch(WestCommand):
 
     def show_diff(self):
         for project in self.get_git_projects():
-            project_repo = git.Repo(project.abspath)
-            diff = project_repo.git.diff()
+            diff = git_output(project, 'diff')
             if diff:
                 log.inf(f'Uncommitted changes in {project.name}:')
                 log.inf(diff)
@@ -97,25 +102,23 @@ class WestPatch(WestCommand):
 
     def commit_patches(self):
         for project in self.get_git_projects():
-            project_repo = git.Repo(project.abspath)
-            if project_repo.is_dirty(untracked_files=True):
+            if is_dirty(project):
                 try:
-                    project_repo.git.add(A=True)
-                except git.exc.GitCommandError as e:
+                    project.git(['add', '-A'])
+                except CalledProcessError as e:
                     log.wrn(f'{project.name} not active repo, skipping')
                     continue
                 commit_message = input(f'Enter commit message for {project.name}: ')
-                project_repo.git.commit('-m', commit_message)
+                project.git(['commit', '-m', commit_message])
                 patch_dir = self.get_patch_dir(project)
                 patch_dir.mkdir(exist_ok=True, parents=True)
-                ret = project_repo.git.format_patch('-1', '-o', patch_dir.as_posix())
+                ret = git_output(project, 'format-patch', '-1', '-o', patch_dir.as_posix())
                 log.inf(f'Committed changes and created patch {ret} for {project.name}')
             else:
                 log.inf(f'No changes to commit for {project.name}')
 
     def stash_changes(self):
         for project in self.get_git_projects():
-            project_repo = git.Repo(project.abspath)
-            if project_repo.is_dirty(untracked_files=True):
+            if is_dirty(project):
                 log.inf(f'Stashing changes for {project.name}')
-                project_repo.git.stash()
+                project.git(['stash'])

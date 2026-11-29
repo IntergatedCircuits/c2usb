@@ -10,12 +10,16 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  # Each SDK builds the samples and tests for its own platforms,
+  # as listed in zephyr/twister-<sdk>.args, and runs the native_sim and qemu tests.
+  # The hardware tests need fixtures (e.g. i2c_bus_short), so they are only built here.
+  twister:
+    name: twister (${{ matrix.sdk }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+        sdk: [nrfsdk, zephyr]
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -29,13 +33,13 @@ jobs:
         uses: zephyrproject-rtos/action-zephyr-setup@v1
         with:
           app-path: .
-          manifest-file-name: west4nrfsdk.yml
+          manifest-file-name: west4${{ matrix.sdk }}.yml
           toolchains: arm-zephyr-eabi
 
       - name: Workspace setup
         uses: ./.github/template/west-update
         with:
-          manifest: west4nrfsdk.yml
+          manifest: west4${{ matrix.sdk }}.yml
 
       - name: Generate HID usage tables
         run: |
@@ -47,9 +51,7 @@ jobs:
         working-directory: zephyr
         shell: bash
         run: |
-          west twister -T . -O build/twister-coverage \
-            -p native_sim/native/64 -p qemu_cortex_m3 \
-            -p nrf52840dk/nrf52840 -p nrf54lm20dk/nrf54lm20a/cpuapp \
+          west twister +twister-${{ matrix.sdk }}.args -T . -O build/twister \
             --coverage --coverage-platform native_sim/native/64 \
             --gcov-tool "$(gcc -print-prog-name=gcov)" \
             --coverage-basedir ../c2usb \
@@ -59,9 +61,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: zephyr-coverage
+          name: zephyr-coverage-${{ matrix.sdk }}
           path: |
-            zephyr/build/twister-coverage/coverage/
-            zephyr/build/twister-coverage/coverage.json
-            zephyr/build/twister-coverage/coverage_summary.json
+            zephyr/build/twister/coverage/
+            zephyr/build/twister/coverage.json
+            zephyr/build/twister/coverage_summary.json
           if-no-files-found: warn

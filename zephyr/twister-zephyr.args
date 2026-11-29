@@ -1,0 +1,10 @@
+--integration
+--platform=nrf52840dk/nrf52840
+--platform=nrf54lm20dk/nrf54lm20a/cpuapp
+--platform=frdm_mcxn236/mcxn236
+--platform=nucleo_c071rb
+--platform=nucleo_l476rg
+--platform=stm32f072b_disco
+--platform=stm32f4_disco
+--platform=native_sim/native/64
+--platform=qemu_cortex_m3

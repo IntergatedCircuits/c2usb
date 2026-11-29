@@ -4,9 +4,6 @@
 			"path": ".."
 		},
 		{
-			"path": "examples/ble-keyboard"
-		},
-		{
 			"path": "examples/usb-keyboard"
 		},
 		{
@@ -67,7 +64,7 @@
 			"editor.formatOnSave": true
 		},
 		"task.allowAutomaticTasks": "on",
-		"c2usb.startupSdk": "nrfsdk",
+		"c2usb.startupSdk": "zephyr",
 		"C_Cpp.inlayHints.parameterNames.enabled": true,
 		"C_Cpp.inlayHints.autoDeclarationTypes.showOnLeft": true,
 		"C_Cpp.inlayHints.referenceOperator.enabled": true,

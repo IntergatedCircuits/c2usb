@@ -464,22 +464,31 @@ class service : public hid::transport
     static constexpr size_t report_reference_offset() { return 2; }
     static constexpr size_t boot_mode_attribute_count(hid::boot::mode boot)
     {
-        if (boot ==
-            hid::boot::mode(uint8_t(hid::boot::mode::KEYBOARD) | uint8_t(hid::boot::mode::MOUSE)))
+        if (boot == hid::boot::mode::NONE)
         {
-            return 2 + boot_attribute_count(hid::report::type::INPUT) * 2 +
-                   boot_attribute_count(hid::report::type::OUTPUT) * 2;
-        }
-        switch (boot)
-        {
-        case hid::boot::mode::KEYBOARD:
-            return 2 + boot_attribute_count(hid::report::type::INPUT) +
-                   boot_attribute_count(hid::report::type::OUTPUT);
-        case hid::boot::mode::MOUSE:
-            return 2 + boot_attribute_count(hid::report::type::INPUT);
-        default:
             return 0;
         }
+        size_t count = 2; // protocol mode characteristic
+        if ((uint8_t(boot) & uint8_t(hid::boot::mode::KEYBOARD)) != 0)
+        {
+            count += boot_attribute_count(hid::report::type::INPUT) +
+                     boot_attribute_count(hid::report::type::OUTPUT);
+        }
+        if ((uint8_t(boot) & uint8_t(hid::boot::mode::MOUSE)) != 0)
+        {
+            count += boot_attribute_count(hid::report::type::INPUT);
+        }
+        return count;
+    }
+    // function bodies are a complete-class context, so the static members are usable here
+    static constexpr void check_boot_attribute_counts()
+    {
+        static_assert(boot_mode_attribute_count(hid::boot::mode::NONE) == 0);
+        static_assert(boot_mode_attribute_count(hid::boot::mode::KEYBOARD) == 7);
+        static_assert(boot_mode_attribute_count(hid::boot::mode::MOUSE) == 5);
+        static_assert(boot_mode_attribute_count(hid::boot::mode(
+                          uint8_t(hid::boot::mode::KEYBOARD) | uint8_t(hid::boot::mode::MOUSE))) ==
+                      10);
     }
     static constexpr size_t attribute_count(const ::hid::report_protocol_properties& props,
                                             auto boot = hid::boot::mode::NONE)
@@ -494,7 +503,9 @@ class service : public hid::transport
     static constexpr size_t ccc_count(const hid::report_protocol_properties& props,
                                       auto boot = hid::boot::mode::NONE)
     {
-        return props.input_report_count + (boot != hid::boot::mode::NONE);
+        return props.input_report_count +
+               ((uint8_t(boot) & uint8_t(hid::boot::mode::KEYBOARD)) != 0) +
+               ((uint8_t(boot) & uint8_t(hid::boot::mode::MOUSE)) != 0);
     }
 
   public:

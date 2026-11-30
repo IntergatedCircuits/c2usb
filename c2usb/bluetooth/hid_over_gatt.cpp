@@ -197,18 +197,25 @@ ssize_t service::set_report_data(conn_session& conns, hid::report::properties pr
     // the data must not exceed report size, nor the provided buffer's size
     auto size = std::min<uint16_t>(buffer.size(), props.size);
 
-    size_t report_offset = 0;
-    if (props.selector.id() != 0)
+    const size_t report_offset = (props.selector.id() != 0) ? sizeof(props.selector.id()) : 0;
+    // no receive buffer is registered (or it can't even hold the report ID)
+    if (buffer.empty() or (size <= report_offset))
+    {
+        return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
+    }
+    const size_t max_len = size - report_offset;
+    if (offset > max_len)
+    {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    if (len > (max_len - offset))
+    {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    if (report_offset != 0)
     {
         buffer[0] = props.selector.id();
-        report_offset = sizeof(props.selector.id());
     }
-    if (size < (report_offset + offset))
-    {
-        return offset ? BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED)
-                      : BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
-    }
-    len = std::min<uint16_t>(len, size - report_offset - offset);
     std::copy_n(buf, len, buffer.data() + report_offset + offset);
 
     // when size is reached, consider report data complete, pass to application
@@ -267,9 +274,20 @@ const gatt::attribute* service::input_boot_attr(hid::boot::mode bm) const
     {
         return nullptr;
     }
+    // boot section layout: protocol mode (2), [keyboard output (2), keyboard input (3)],
+    // [mouse input (3)]
     auto attrs = attributes();
-    auto* attr = &attrs[attrs.size() - boot_attribute_count(report::type::INPUT)];
-    return attr + 1;
+    size_t idx = attrs.size() - boot_mode_attribute_count(boot_mode()) + 2;
+    if ((uint8_t(boot_mode()) & uint8_t(hid::boot::mode::KEYBOARD)) != 0)
+    {
+        idx += boot_attribute_count(report::type::OUTPUT);
+        if (bm == hid::boot::mode::KEYBOARD)
+        {
+            return &attrs[idx + 1];
+        }
+        idx += boot_attribute_count(report::type::INPUT);
+    }
+    return &attrs[idx + 1];
 }
 #endif
 
@@ -417,8 +435,12 @@ bool service::set_sci_mode(::bt_conn* conn, sci_mode mode)
     if (it == sessions_.end())
     {
         // no session yet, use a slot for this connection, without a session
-        auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.conn == nullptr; });
-        assert((it != sessions_.end()) and "no free conn_session slots");
+        it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.conn == nullptr; });
+        if (it == sessions_.end())
+        {
+            LOG_ERR("no free conn_session slots");
+            return false;
+        }
         it->conn = conn;
     }
 

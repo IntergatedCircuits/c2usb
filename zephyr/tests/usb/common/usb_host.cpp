@@ -1,5 +1,6 @@
 #include "usb_host.hpp"
 #include <cstring>
+#include <tuple>
 #include <zephyr/semaphore.hpp>
 
 namespace usb::test
@@ -11,6 +12,25 @@ struct bulk_completion
     int error{};
     size_t length{};
 };
+
+// https://github.com/zephyrproject-rtos/zephyr/commit/b7b06c6740c4425fd15dc3226f3688dee453669d
+// replaced usbh_xfer_free() with uhc_xfer_unref() (Zephyr 4.5)
+template <typename TXfer>
+concept has_uhc_xfer_unref = requires(TXfer* xfer) { uhc_xfer_unref(xfer); };
+
+// the calls depend on TXfer, so only the one for the present API is looked up (by ADL)
+template <typename TXfer>
+void xfer_release([[maybe_unused]] device* dev, TXfer* xfer)
+{
+    if constexpr (has_uhc_xfer_unref<TXfer>)
+    {
+        std::ignore = uhc_xfer_unref(xfer);
+    }
+    else
+    {
+        std::ignore = usbh_xfer_free(dev, xfer);
+    }
+}
 
 zephyr::binary_semaphore bulk_transfer_done{0};
 bulk_completion last_bulk_completion;
@@ -35,7 +55,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
     auto* buf = usbh_xfer_buf_alloc(dev, length);
     if (buf == nullptr)
     {
-        usbh_xfer_free(dev, xfer);
+        xfer_release(dev, xfer);
         return -ENOMEM;
     }
     xfer->buf = buf;
@@ -52,7 +72,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
     if (err != 0)
     {
         usbh_xfer_buf_free(dev, buf);
-        usbh_xfer_free(dev, xfer);
+        xfer_release(dev, xfer);
         return err;
     }
     if (!bulk_transfer_done.try_acquire_for(timeout))
@@ -67,7 +87,7 @@ int transfer(device* dev, uint8_t endpoint, uint8_t* data, size_t length, size_t
         std::memcpy(data, buf->data, transferred);
     }
     usbh_xfer_buf_free(dev, buf);
-    usbh_xfer_free(dev, xfer);
+    xfer_release(dev, xfer);
     return err;
 }
 } // namespace

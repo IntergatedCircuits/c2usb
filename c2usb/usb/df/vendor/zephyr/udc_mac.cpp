@@ -381,6 +381,14 @@ void udc_mac::ctrl_stall(net_buf* buf, direction dir)
     }
 }
 
+bool udc_mac::is_in_control_buffer(const uint8_t* data, size_t size)
+{
+    auto begin = reinterpret_cast<uintptr_t>(control_buffer().data());
+    auto addr = reinterpret_cast<uintptr_t>(data);
+    return (addr >= begin) and ((addr - begin) <= control_buffer_capacity()) and
+           (size <= (control_buffer_capacity() - (addr - begin)));
+}
+
 net_buf* udc_mac::move_data_out(net_buf* buf, usb::df::transfer t)
 {
     while (buf)
@@ -389,7 +397,7 @@ net_buf* udc_mac::move_data_out(net_buf* buf, usb::df::transfer t)
         auto size = std::min(t.size(), buf->len);
         if (t.data() != buf->data) [[likely]]
         {
-            std::memcpy(t.data(), buf->data, t.size());
+            std::memcpy(t.data(), buf->data, size);
         }
         t = {t.data() + size, static_cast<decltype(t.size())>(t.size() - size)};
 
@@ -418,7 +426,14 @@ void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
         // when there's no effect, "ep 0x80 is not halted|disabled" will be logged
         udc_ep_dequeue(dev_, USB_CONTROL_EP_IN);
 
-        assert((info.ep == USB_CONTROL_EP_OUT) and (buf->len == sizeof(request())));
+        assert(info.ep == USB_CONTROL_EP_OUT);
+        if (buf->len != sizeof(request())) [[unlikely]]
+        {
+            // an invalid SETUP packet is delivered with a different length (e.g. 0),
+            // don't replay the previous request from stale data
+            LOG_ERR("invalid SETUP length %u, stalling EP", buf->len);
+            return ctrl_stall(buf, direction::IN);
+        }
 
         // new setup packet resets the stall status
         stall_flags_.clear(endpoint::address::control_out());
@@ -674,7 +689,14 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
 
     if (info.setup)
     {
-        assert((info.ep == USB_CONTROL_EP_OUT) and (buf->len == sizeof(request())));
+        assert(info.ep == USB_CONTROL_EP_OUT);
+        if (buf->len != sizeof(request())) [[unlikely]]
+        {
+            // an invalid SETUP packet is delivered with a different length (e.g. 0),
+            // don't replay the previous request from stale data
+            LOG_ERR("invalid SETUP length %u, stalling EP", buf->len);
+            return ctrl_stall(nullptr, direction::IN);
+        }
 
         // new setup packet resets the stall status
         stall_flags_.clear(endpoint::address::control_out());
@@ -702,7 +724,24 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
 
             if (request().direction() == direction::OUT)
             {
-                ctrl_buf_->size = ROUND_UP(transfer.size(), control_ep_max_packet_size(speed()));
+                // Zephyr's own stack always rounds the control OUT buffer up to bMaxPacketSize0,
+                // and DMA based UDC drivers rely on it, writing whole packets to the buffer.
+                // When the target isn't sized to whole packets, receive into the control buffer
+                // and copy the bounded length out when the DATA stage completes.
+                size_t rx_size = ROUND_UP(transfer.size(), control_ep_max_packet_size(speed()));
+                if (rx_size != transfer.size() and
+                    not is_in_control_buffer(transfer.data(), rx_size))
+                {
+                    if (rx_size > control_buffer_capacity()) [[unlikely]]
+                    {
+                        LOG_ERR("Control OUT data %u doesn't fit control buffer, stalling EP",
+                                transfer.size());
+                        return ctrl_stall(nullptr, direction::OUT);
+                    }
+                    ctrl_buf_->data = control_buffer().data();
+                    ctrl_buf_->__buf = ctrl_buf_->data;
+                }
+                ctrl_buf_->size = rx_size;
                 ctrl_buf_->len = 0;
                 data_info.ep = endpoint::address::control_out();
                 data_info.zlp = false;
@@ -735,16 +774,24 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
     }
     else if (info.data)
     {
-        bool ok = control_ep_data(dir, {buf->data, buf->len});
-
         if (request().direction() == direction::OUT)
         {
+            // the received length is bounded by the target, not by the (rounded up) buffer size
+            auto target = control_ep_transfer();
+            auto len = std::min<size_t>(buf->len, target.size());
+            if (buf->data != target.data())
+            {
+                std::memcpy(target.data(), buf->data, len);
+            }
+            bool ok = control_ep_data(
+                dir, {target.data(), static_cast<usb::df::transfer::size_type>(len)});
             return ok ? ctrl_status(direction::IN) // initiate STATUS IN stage / stall
                       : ctrl_stall(nullptr, direction::IN);
         }
         else
         {
             // status OUT was provided early
+            [[maybe_unused]] bool ok = control_ep_data(dir, {buf->data, buf->len});
             assert(ok and "DATA IN stage rejected");
         }
     }

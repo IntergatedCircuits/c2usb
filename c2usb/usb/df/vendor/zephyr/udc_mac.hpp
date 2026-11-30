@@ -67,6 +67,7 @@ class udc_mac : public df::mac
     usb::speed speed() const override;
     uint16_t control_ep_max_packet_size(usb::speed speed) const override;
 
+    bool is_in_control_buffer(const uint8_t* data, size_t size);
     static ::net_buf* move_data_out(::net_buf* buf, usb::df::transfer t);
     void process_ctrl_ep_event(::net_buf* buf, const ::udc_buf_info& info);
     void process_ctrl_ep(::net_buf* buf, const ::udc_buf_info& info);

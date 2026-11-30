@@ -113,6 +113,9 @@ class mac : public polymorphic
     [[nodiscard]] auto control_stage() const { return ctrl_msg_.stage(); }
     [[nodiscard]] transfer control_ep_setup();
     [[nodiscard]] bool control_ep_data(direction ep_dir, const transfer& t);
+    /// @brief  The transfer of the ongoing control DATA stage, as provided by the function.
+    ///         Valid between @ref control_ep_setup() and @ref control_ep_data().
+    [[nodiscard]] const transfer& control_ep_transfer() { return ctrl_msg_.data(); }
     void ep_transfer_complete(endpoint::address addr, const transfer& t) const;
     virtual void init([[maybe_unused]] const usb::speeds& speeds) {}
     virtual void deinit() {}

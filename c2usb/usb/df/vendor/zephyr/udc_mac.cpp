@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/udc_mac.hpp"
 #include <atomic>
+#include <utility>
 #include "compatibility_helper.hpp"
-#include <magic_enum.hpp>
+#include <zephyr/event_group.hpp>
 #include <zephyr/logging/log.h>
-#include <zephyr/message_queue.hpp>
 extern "C"
 {
 #include <zephyr/drivers/usb/udc.h>
 }
 
 LOG_MODULE_REGISTER(c2usb, CONFIG_C2USB_UDC_MAC_LOG_LEVEL);
-
-static constexpr ::udc_event_type UDC_MAC_TASK = (udc_event_type)-1;
 
 // keeping compatibility with multiple Zephyr versions
 #define UDC_CAPS_FLAG(tret, name, defvalue)                                                        \
@@ -38,6 +36,18 @@ UDC_CAPS_FLAG(int, mps0, 3)
 
 namespace usb::df::zephyr
 {
+// All MACs share the c2usb thread, and its event group, in which each MAC has a slot:
+// a group of bits, see udc_mac::evt.
+constexpr size_t MAX_SLOTS = 2; // increase if more UDC instances are used at once
+
+K_EVENT_DEFINE(udc_mac_events);
+static auto& events()
+{
+    return *reinterpret_cast<::zephyr::event_group*>(&udc_mac_events);
+}
+
+static std::array<std::atomic<udc_mac*>, MAX_SLOTS> mac_slots;
+
 constexpr bool udc_init_has_ctx = c2usb::function_arg_count(udc_init) == 3;
 template <typename T>
 udc_mac* get_event_ctx(T* dev)
@@ -45,12 +55,11 @@ udc_mac* get_event_ctx(T* dev)
 {
     return static_cast<udc_mac*>(const_cast<void*>(udc_get_event_ctx(dev)));
 }
-[[maybe_unused]] static std::array<std::atomic<udc_mac*>, 2> mac_ptrs;
 template <typename T>
 udc_mac* get_event_ctx(T* dev)
     requires(!udc_init_has_ctx)
 {
-    for (auto& mac : mac_ptrs)
+    for (auto& mac : mac_slots)
     {
         udc_mac* mac_raw = mac.load();
         if (mac_raw and (mac_raw->driver_device() == dev))
@@ -71,18 +80,29 @@ extern "C"
     bool udc_ep_queue_is_empty(const ::device* dev, const uint8_t ep) __attribute__((weak));
 }
 
+static k_thread udc_mac_thread;
+
+static bool in_usb_thread()
+{
+    return k_current_get() == &udc_mac_thread;
+}
+
 static int udc_mac_preinit()
 {
     static K_THREAD_STACK_DEFINE(stack, CONFIG_C2USB_UDC_MAC_THREAD_STACK_SIZE);
-    static k_thread thread_data;
 
-    k_thread_create(&thread_data, stack, K_THREAD_STACK_SIZEOF(stack), &udc_mac::worker, nullptr,
+    k_thread_create(&udc_mac_thread, stack, K_THREAD_STACK_SIZEOF(stack), &udc_mac::worker, nullptr,
                     nullptr, nullptr, K_PRIO_COOP(8), 0, K_NO_WAIT);
-    k_thread_name_set(&thread_data, "c2usb");
+    k_thread_name_set(&udc_mac_thread, "c2usb");
     return 0;
 }
 
 SYS_INIT(udc_mac_preinit, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEVICE);
+
+static ::net_buf* to_buf(::zephyr::slist::node* node)
+{
+    return CONTAINER_OF(node, ::net_buf, node);
+}
 
 static void set_ctrl_stage(::net_buf* buf, control::stage stage)
 {
@@ -90,16 +110,6 @@ static void set_ctrl_stage(::net_buf* buf, control::stage stage)
     info.setup = (stage == control::stage::SETUP);
     info.data = (stage == control::stage::DATA);
     info.status = (stage == control::stage::STATUS);
-}
-
-static int udc_buf_enqueue(const ::device* dev, ::net_buf* buf)
-{
-    auto ret = udc_ep_enqueue(dev, buf);
-    if (ret != 0)
-    {
-        LOG_ERR("Failed to enqueue ep 0x%02x: %d", udc_get_buf_info(buf)->ep, ret);
-    }
-    return ret;
 }
 
 /// @brief Whether the power state follows the Vbus events of the UDC driver.
@@ -142,24 +152,37 @@ udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state
     }
     set_control_buffer(std::span<uint8_t>(ctrl_buf_->data, ctrl_buf_->size));
 
-    set_driver_ctx();
+    register_slot(power_state);
 }
 
-void udc_mac::set_driver_ctx()
+void udc_mac::register_slot(usb::power::state power_state)
 {
-    if constexpr (udc_init_has_ctx)
-    {
-        return;
-    }
-    for (auto& mac : mac_ptrs)
+    for (uint8_t slot = 0; slot < mac_slots.size(); ++slot)
     {
         udc_mac* expected = nullptr;
-        if (mac.compare_exchange_strong(expected, this))
+        if (mac_slots[slot].compare_exchange_strong(expected, this))
         {
+            slot_ = slot;
+            // the bus is suspended until it's reset or resumed, and without VBUS detection
+            // VBUS is assumed to be present
+            uint32_t levels = evt::SUSPENDED;
+            if (power_state != power::state::L3_OFF)
+            {
+                levels |= evt::VBUS;
+            }
+            post_bus_levels(levels, evt::LEVELS | evt::EDGES, false);
             return;
         }
     }
-    assert(false); // increase mac_ptrs size if this really ever occurs
+    assert(false); // increase MAX_SLOTS if this really ever occurs
+}
+
+void udc_mac::unregister_slot()
+{
+    events().clear((evt::LEVELS | evt::EDGES) << slot_shift());
+    udc_mac* expected = this;
+    [[maybe_unused]] bool removed = mac_slots[slot_].compare_exchange_strong(expected, nullptr);
+    assert(removed);
 }
 
 udc_mac::~udc_mac()
@@ -174,79 +197,316 @@ udc_mac::~udc_mac()
     ctrl_buf_->ref = 1;
     ctrl_buf_->__buf = control_buffer().data();
     udc_ep_buf_free(dev_, ctrl_buf_);
-    if constexpr (udc_init_has_ctx)
+    unregister_slot();
+}
+
+void udc_mac::post_bus_levels(uint32_t levels, uint32_t mask, bool notify)
+{
+    const uint32_t edge = notify ? evt::BUS : 0;
+    std::ignore = events().modify((levels | edge) << slot_shift(), (mask | edge) << slot_shift());
+}
+
+void udc_mac::mark_reset(uint8_t kind)
+{
     {
-        return;
+        // Any number of resets since the last processing is one for the device: everything
+        // queued before the last one belongs to the previous bus session.
+        const ::zephyr::critical_section cs{fifo_lock_};
+        ep_fifo_.remove(reset_marker_);
+        ep_fifo_.push_back(reset_marker_);
+        pending_resets_ |= kind;
     }
-    for (auto& mac : mac_ptrs)
+    std::ignore = events().set(evt::EP << slot_shift());
+}
+
+int udc_mac::push_ep_event(::net_buf* buf)
+{
+    bool linked;
     {
-        udc_mac* expected = this;
-        if (mac.compare_exchange_strong(expected, nullptr))
+        const ::zephyr::critical_section cs{fifo_lock_};
+        // The FIFO links the buffers through net_buf::node, linking one twice would corrupt it.
+        linked = ep_fifo_.contains(buf->node);
+        if (not linked) [[likely]]
         {
+            ep_fifo_.push_back(buf->node);
+        }
+    }
+#ifndef NDEBUG
+    if (linked) [[unlikely]]
+    {
+        LOG_ERR("EP %x buf %p completed again before processing", udc_get_buf_info(buf)->ep,
+                (void*)buf);
+        assert(false);
+        return -EALREADY;
+    }
+#endif
+    std::ignore = events().set(evt::EP << slot_shift());
+    return 0;
+}
+
+::net_buf* udc_mac::pop_ep_event(uint8_t& resets)
+{
+    const ::zephyr::critical_section cs{fifo_lock_};
+    auto* node = ep_fifo_.pop_front();
+    if (node == &reset_marker_)
+    {
+        resets = std::exchange(pending_resets_, 0);
+        return nullptr;
+    }
+    return (node != nullptr) ? to_buf(node) : nullptr;
+}
+
+size_t udc_mac::take_ep_events(endpoint::address addr, ::zephyr::slist& dest)
+{
+    const ::zephyr::critical_section cs{fifo_lock_};
+    return ep_fifo_.splice_if(
+        dest, [this, addr](::zephyr::slist::node& node)
+        { return (&node != &reset_marker_) and (udc_get_buf_info(to_buf(&node))->ep == addr); });
+}
+
+bool udc_mac::is_ep_event_pending(::net_buf* buf)
+{
+    const ::zephyr::critical_section cs{fifo_lock_};
+    return ep_fifo_.contains(buf->node);
+}
+
+void udc_mac::discard_ep_event(::net_buf* buf)
+{
+    // control buffers are allocated by the driver, or the frozen ones of c2usb,
+    // other endpoints' buffers are kept for the next transfer
+    if constexpr (udc_managed_ctrl)
+    {
+        if (endpoint::address(udc_get_buf_info(buf)->ep).number() == 0)
+        {
+            net_buf_unref(buf);
+        }
+    }
+}
+
+void udc_mac::discard_ep_events()
+{
+    while (true)
+    {
+        uint8_t resets = 0;
+        auto* buf = pop_ep_event(resets);
+        if (buf != nullptr)
+        {
+            discard_ep_event(buf);
+        }
+        else if (resets != 0)
+        {
+            // a reset event
+        }
+        else
+        {
+            // event list is empty
             return;
         }
     }
-    assert(false);
 }
 
-K_MSGQ_DEFINE(udc_mac_msgq, sizeof(udc_event), CONFIG_C2USB_UDC_MAC_MSGQ_SIZE, sizeof(uint32_t));
-static auto& message_queue()
+int udc_mac::dispatch_event(const ::device* dev, const ::udc_event* event)
 {
-    return *reinterpret_cast<::zephyr::message_queue<udc_event>*>(&udc_mac_msgq);
+    auto* mac = get_event_ctx(dev);
+    if (mac == nullptr) [[unlikely]]
+    {
+        return -ENODEV;
+    }
+    return mac->post_event(*event);
+}
+
+int udc_mac::post_event(const ::udc_event& event)
+{
+    switch (event.type)
+    {
+    case UDC_EVT_EP_REQUEST:
+        // aborted transfers are also reported
+        return push_ep_event(event.buf);
+    case UDC_EVT_VBUS_READY:
+        post_bus_levels(evt::VBUS, evt::VBUS);
+        return 0;
+    case UDC_EVT_VBUS_REMOVED:
+        // The power loss is processed at its place in the transfer FIFO, the level is only
+        // recorded here. A detached device is also suspended.
+        post_bus_levels(evt::SUSPENDED, evt::LEVELS, false);
+        mark_reset(reset_kind::POWER_LOSS);
+        return 0;
+    case UDC_EVT_RESET:
+        // the reset ends suspend, it's processed at its place in the transfer FIFO
+        post_bus_levels(0, evt::SUSPENDED, false);
+        mark_reset(reset_kind::BUS);
+        return 0;
+    case UDC_EVT_SUSPEND:
+        post_bus_levels(evt::SUSPENDED, evt::SUSPENDED);
+        return 0;
+    case UDC_EVT_RESUME:
+        post_bus_levels(0, evt::SUSPENDED);
+        return 0;
+    case UDC_EVT_SOF:
+        std::ignore = events().set(evt::SOF << slot_shift());
+        return 0;
+    case UDC_EVT_ERROR:
+    default:
+        // there's nothing to do about them
+        return 0;
+    }
 }
 
 void udc_mac::worker(void*, void*, void*)
 {
+    static_assert(slot_shift(MAX_SLOTS) <= 32, "the event group is too small for MAX_SLOTS");
+    constexpr uint32_t all_edges = []
+    {
+        uint32_t mask = 0;
+        for (size_t slot = 0; slot < MAX_SLOTS; ++slot)
+        {
+            mask |= evt::EDGES << slot_shift(slot);
+        }
+        return mask;
+    }();
+
     while (true)
     {
-        udc_event event = message_queue().get();
-        event_callback(event);
+        const auto all_events = events().wait_any(all_edges);
+        for (size_t slot = 0; slot < mac_slots.size(); ++slot)
+        {
+            const uint32_t slot_events = (all_events >> slot_shift(slot)) & evt::EDGES;
+            if (slot_events == 0)
+            {
+                continue;
+            }
+            if (auto* mac = mac_slots[slot].load(); mac != nullptr)
+            {
+                mac->process_events(slot_events);
+            }
+        }
     }
 }
 
-usb::result udc_mac::post_event(const udc_event& event)
+void udc_mac::process_events(uint32_t events)
 {
-    message_queue().post(event);
-    return usb::result::ok;
+    if (not initialized()) [[unlikely]]
+    {
+        discard_ep_events();
+        return;
+    }
+    if ((events & evt::BUS) != 0)
+    {
+        apply_bus_levels();
+    }
+    // The SOF has no order with the levels, it might predate a suspend that is applied already.
+    if (((events & evt::SOF) != 0) and (power_state() == power::state::L0_ON) and
+        udc_is_enabled(dev_))
+    {
+        sof_trigger();
+    }
+    // the FIFO is checked anyway, as the last pass might have left entries
+    if (process_ordered_events())
+    {
+        // The levels were applied before the reset was reached in the FIFO, and might be newer:
+        // after a power loss VBUS might be back already (to attach again), and the bus reset
+        // sets L0 while the bus might be suspended since.
+        apply_bus_levels();
+    }
 }
 
-static int udc_mac_event_dispatch(const ::device*, const udc_event* event)
+void udc_mac::apply_bus_levels()
 {
-    static bool last_full = false;
-    if (message_queue().full() and last_full)
+    const uint32_t levels = events().get() >> slot_shift();
+    if (power_state() == power::state::L3_OFF)
     {
-        // if the queue is full, there's nothing we can do
-        return -ENOMEM;
+        // powering off is done by the power loss, in order with the transfers
+        if ((levels & evt::VBUS) != 0)
+        {
+            set_power_state(power::state::L2_SUSPEND);
+            set_attached(active());
+        }
+        return;
     }
-    last_full = !message_queue().try_post(*event);
-    if (last_full)
+    // a detached device is suspended
+    const bool suspended = ((levels & evt::SUSPENDED) != 0) or not udc_is_enabled(dev_);
+    set_power_state(suspended ? power::state::L2_SUSPEND : power::state::L0_ON);
+}
+
+void udc_mac::process_resets(uint8_t resets)
+{
+    if ((resets & reset_kind::POWER_LOSS) != 0)
     {
-        __ASSERT_PRINT("udc_mac_msgq full\n");
-        __ASSERT_POST_ACTION();
+        // supersedes the bus reset, the device returns to its default state when powered off
+        if (udc_is_enabled(dev_))
+        {
+            // not set_attached(), as there is no suspend before power off
+            disable();
+        }
+        set_power_state(power::state::L3_OFF);
     }
-#if CONFIG_C2USB_UDC_MAC_LOG_LEVEL >= LOG_LEVEL_DBG
-    static auto min_free_msgq_space = message_queue().free_space();
-    if (auto free_space = message_queue().free_space(); free_space < min_free_msgq_space)
+    else if ((power_state() != power::state::L3_OFF) and udc_is_enabled(dev_))
     {
-        min_free_msgq_space = free_space;
-        LOG_DBG("udc_mac_msgq free %u", free_space);
+        bus_reset();
+        if (auto ret = udc_set_address(dev_, 0); ret != 0)
+        {
+            assert(ret == 0);
+        }
+        // control endpoints are opened in udc_init
+
+        if constexpr (udc_managed_ctrl)
+        {
+            // clear leftover pending ctrl data
+            std::ignore = udc_ep_dequeue(dev_, USB_CONTROL_EP_IN);
+        }
     }
-#endif
-#if 0
-    if (k_can_yield())
+}
+
+bool udc_mac::process_ordered_events()
+{
+    bool reset = false;
+    while (true)
     {
-        // when possible (i.e. sent from coop thread context), try to continue processing
-        // the event immediately in the higher level thread
-        k_yield();
+        uint8_t resets = 0;
+        auto* buf = pop_ep_event(resets);
+        if (resets != 0)
+        {
+            process_resets(resets);
+            reset = true;
+            continue;
+        }
+        if (buf == nullptr)
+        {
+            return reset;
+        }
+        if (power_state() == power::state::L3_OFF) [[unlikely]]
+        {
+            LOG_DBG("EP %x event while bus off", udc_get_buf_info(buf)->ep);
+            discard_ep_event(buf);
+            continue;
+        }
+        process_ep_event(buf);
     }
-#endif
-    return last_full ? -ENOMSG : 0;
-};
+}
+
+int udc_mac::enqueue(::net_buf* buf)
+{
+    // The FIFO links the buffers through net_buf::node, as the driver's queues do,
+    // so a buffer must not be enqueued again until its completion is processed.
+    if (is_ep_event_pending(buf)) [[unlikely]]
+    {
+        LOG_ERR("EP %x buf %p enqueued while its completion is pending", udc_get_buf_info(buf)->ep,
+                (void*)buf);
+        assert(false);
+        return -EBUSY;
+    }
+    auto ret = udc_ep_enqueue(dev_, buf);
+    if ((ret != 0) and (endpoint::address(udc_get_buf_info(buf)->ep).number() == 0))
+    {
+        LOG_ERR("Failed to enqueue ep 0x%02x: %d", udc_get_buf_info(buf)->ep, ret);
+    }
+    return ret;
+}
 
 void udc_mac::init(const usb::speeds& speeds)
 {
     assert(control_ep_max_packet_size(speeds.max) <= control_buffer_capacity());
-    [[maybe_unused]] auto ret = invoke_function(udc_init, dev_, udc_mac_event_dispatch, this);
+    [[maybe_unused]] auto ret = invoke_function(udc_init, dev_, &udc_mac::dispatch_event, this);
     assert(ret == 0 and "Failed to initialize UDC");
 }
 
@@ -254,6 +514,9 @@ void udc_mac::deinit()
 {
     [[maybe_unused]] auto ret = udc_shutdown(dev_);
     assert(ret == 0 and "Failed to shutdown UDC");
+
+    // the driver doesn't report anymore, the reported transfers are obsolete
+    discard_ep_events();
 
     if constexpr (not udc_managed_ctrl)
     {
@@ -268,6 +531,7 @@ void udc_mac::deinit()
     {
         // Vbus changes are not reported while the driver is shut down,
         // the next udc_init() reports Vbus if it is present by then
+        post_bus_levels(evt::SUSPENDED, evt::LEVELS, false);
         set_power_state(power::state::L3_OFF);
     }
 }
@@ -288,7 +552,7 @@ bool udc_mac::set_attached(bool attached)
     {
         if (power_state() == power::state::L3_OFF)
         {
-            // attached by the VBUS_READY event, as the device is active()
+            // attached when VBUS is reported, as the device is active()
             return false;
         }
         if constexpr (not udc_managed_ctrl)
@@ -314,14 +578,8 @@ bool udc_mac::set_attached(bool attached)
         disable();
 
         // Without the pull-up the host sees a disconnect, and the controller is off, so no
-        // bus event reports it. A detached device is suspended: report it after the
-        // driver events that are already queued.
-        udc_event event{.type = UDC_EVT_SUSPEND, .dev = dev_};
-        if (not message_queue().try_post(event))
-        {
-            assert(false and "Failed to queue suspend event");
-            set_power_state(power::state::L2_SUSPEND);
-        }
+        // bus event reports it. A detached device is suspended, the c2usb thread applies it.
+        post_bus_levels(evt::SUSPENDED, evt::SUSPENDED);
     }
     return udc_is_enabled(dev_);
 }
@@ -520,7 +778,7 @@ void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
             }
         }
 
-        udc_buf_enqueue(dev_, buf);
+        enqueue(buf);
     }
     else if (info.status and (info.err == 0))
     {
@@ -550,108 +808,10 @@ void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
                 info.setup * 0 + info.data * 1 + info.status * 2, info.err);
     }
 }
-
-usb::result udc_mac::queue_task(etl::delegate<void()> task)
-{
-    udc_event event{.type = UDC_MAC_TASK};
-    static_assert(offsetof(udc_event, type) == 0 and
-                  sizeof(task) <= (sizeof(event) - offsetof(udc_event, value)));
-    std::memcpy(&event.value, &task, sizeof(task));
-    return post_event(event);
-}
-
-void udc_mac::event_callback(const udc_event& event)
-{
-    if (event.type == UDC_MAC_TASK) [[unlikely]]
-    {
-        auto& task = reinterpret_cast<const etl::delegate<void()>&>(event.value);
-        task();
-        return;
-    }
-    auto* mac = get_event_ctx(event.dev);
-    assert(mac != nullptr);
-    if (mac->initialized())
-    {
-        mac->process_event(event);
-    }
-}
-
-void udc_mac::process_event(const udc_event& event)
-{
-    if (power_state() == power::state::L3_OFF) [[unlikely]]
-    {
-        // this event is also handled in the other states below
-        if (event.type == UDC_EVT_VBUS_READY)
-        {
-            set_power_state(power::state::L2_SUSPEND);
-            set_attached(active());
-        }
-        else
-        {
-            LOG_DBG_RATELIMIT("%s event while bus off", magic_enum::enum_name(event.type).data());
-        }
-        return;
-    }
-    switch (event.type)
-    {
-    case UDC_EVT_EP_REQUEST:
-        // aborted completions also delivered
-        process_ep_event(event.buf);
-        return;
-    case UDC_EVT_SUSPEND:
-        set_power_state(power::state::L2_SUSPEND);
-        return;
-    case UDC_EVT_VBUS_REMOVED:
-        if (udc_is_enabled(dev_))
-        {
-            // not set_attached(), as there is no suspend before power off
-            disable();
-        }
-        set_power_state(power::state::L3_OFF);
-        return;
-    case UDC_EVT_ERROR:
-    default: // the rest are handled only when enabled
-        break;
-    }
-    if (not udc_is_enabled(dev_)) [[unlikely]]
-    {
-        LOG_DBG_RATELIMIT("%s event while not enabled", magic_enum::enum_name(event.type).data());
-        return;
-    }
-    switch (event.type)
-    {
-    case UDC_EVT_RESET:
-        bus_reset();
-        if (auto ret = udc_set_address(dev_, 0); ret != 0)
-        {
-            assert(ret == 0);
-        }
-        // control endpoints are opened in udc_init
-
-        if constexpr (udc_managed_ctrl)
-        {
-            // clear leftover pending ctrl data
-            std::ignore = udc_ep_dequeue(dev_, USB_CONTROL_EP_IN);
-        }
-        return;
-    case UDC_EVT_RESUME:
-        set_power_state(power::state::L0_ON);
-        return;
-    case UDC_EVT_VBUS_READY:
-        set_attached(active());
-        return;
-    case UDC_EVT_SOF:
-        sof_trigger();
-        return;
-    default:
-        return;
-    }
-}
-
 void udc_mac::ctrl_setup()
 {
     net_buf_reset(setup_buf_);
-    udc_buf_enqueue(dev_, setup_buf_);
+    enqueue(setup_buf_);
 }
 
 void udc_mac::ctrl_status(usb::direction dir)
@@ -664,7 +824,7 @@ void udc_mac::ctrl_status(usb::direction dir)
     {
         // auto acknowledge status OUT
     }
-    else if (udc_buf_enqueue(dev_, status_buf_) != 0)
+    else if (enqueue(status_buf_) != 0)
     {
         return ctrl_stall(nullptr, dir);
     }
@@ -746,7 +906,7 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
                 data_info.ep = endpoint::address::control_out();
                 data_info.zlp = false;
 
-                udc_buf_enqueue(dev_, ctrl_buf_);
+                enqueue(ctrl_buf_);
             }
             else // direction::IN
             {
@@ -755,7 +915,7 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
                 data_info.ep = endpoint::address::control_in();
                 data_info.zlp = control_in_zlp(transfer);
 
-                udc_buf_enqueue(dev_, ctrl_buf_) == 0
+                enqueue(ctrl_buf_) == 0
                     ? ctrl_status(direction::OUT) // status OUT must be provided early
                     : ctrl_stall(nullptr, direction::IN);
             }
@@ -836,25 +996,42 @@ void udc_mac::process_ep_event(net_buf* buf)
     }
     else
     {
+        auto eph = ep_buf_to_handle(buf);
+        if (not eph.valid()) [[unlikely]]
+        {
+            assert(ep_bufs_.size() == 0); // a net_buf was issued out of c2usb scope
+            return;
+        }
+        if (info.owner == nullptr) [[unlikely]]
+        {
+            // closing the endpoint delivered the cancellation already
+            LOG_WRN("EP %x completion reported after closing", info.ep);
+            return;
+        }
         busy_flags_.clear(addr);
 
-        if (info.err != 0)
+        if (info.err == -ECONNABORTED)
+        {
+            // dequeued by a stall, or by a cancellation from another thread
+            LOG_DBG("EP %x transfer aborted", info.ep);
+        }
+        else if (info.err != 0)
         {
             LOG_ERR("EP %x error:%d", info.ep, info.err);
         }
-        for (uint8_t i = 0; i < ep_bufs_.size(); ++i)
-        {
-            if (ep_bufs_[i] == buf)
-            {
-                auto eph = create_ep_handle(i + 1);
-                return ep_transfer_complete(
-                    addr, addr.direction() == direction::OUT
-                              ? transfer(buf->data, buf->len, info.err == 0, eph)
-                              : transfer(buf->__buf, buf->size, info.err == 0, eph));
-            }
-        }
-        assert(ep_bufs_.size() == 0); // a net_buf was issued out of c2usb scope
+        complete_ep_transfer(
+            buf, eph, info.err == 0 ? transfer::outcome::SUCCESS : transfer::outcome::CANCELLED);
     }
+}
+
+void udc_mac::complete_ep_transfer(const ::net_buf* buf, usb::df::ep_handle eph,
+                                   usb::df::transfer::outcome result) const
+{
+    endpoint::address addr{udc_get_buf_info(buf)->ep};
+    // the received length of OUT, the requested length of IN transfers
+    ep_transfer_complete(addr, addr.direction() == direction::OUT
+                                   ? transfer(buf->data, buf->len, result, eph)
+                                   : transfer(buf->__buf, buf->size, result, eph));
 }
 
 void udc_mac::allocate_endpoints(config::active_endpoint_view config,
@@ -869,6 +1046,14 @@ void udc_mac::allocate_endpoints(config::active_endpoint_view config,
     for (auto it = ep_bufs_.rbegin(); it != ep_bufs_.rend(); ++it)
     {
         auto* buf = *it;
+#ifndef NDEBUG
+        {
+            // closing the endpoints took their transfers, this is only a safety net
+            const ::zephyr::critical_section cs{fifo_lock_};
+            [[maybe_unused]] bool linked = ep_fifo_.remove(buf->node);
+            assert(not linked);
+        }
+#endif
         if (buf == ep_bufs_.front())
         {
             // restore allocated pointer so it can be freed
@@ -940,6 +1125,18 @@ usb::endpoint::address udc_mac::ep_handle_to_address(ep_handle eph) const
     return endpoint::address(udc_get_buf_info(ep_handle_to_buf(eph))->ep);
 }
 
+usb::df::ep_handle udc_mac::ep_buf_to_handle(const ::net_buf* buf) const
+{
+    for (uint8_t i = 0; i < ep_bufs_.size(); ++i)
+    {
+        if (ep_bufs_[i] == buf)
+        {
+            return create_ep_handle(i + 1);
+        }
+    }
+    return {};
+}
+
 usb::df::ep_handle udc_mac::ep_open(const usb::df::config::endpoint& ep)
 {
     auto ret = udc_ep_enable(dev_, ep.address(), std::bit_cast<uint8_t>(ep.bmAttributes),
@@ -960,8 +1157,13 @@ usb::df::ep_handle udc_mac::ep_open(const usb::df::config::endpoint& ep)
 usb::result udc_mac::ep_transfer(const transfer& xfer, usb::direction dir)
 {
     auto* buf = ep_handle_to_buf(xfer.endpoint());
+    assert(buf != nullptr);
     auto& info = *udc_get_buf_info(buf);
-    assert((buf != nullptr) and (info.owner != nullptr));
+    if (info.owner == nullptr)
+    {
+        // the endpoint is closed, or closing: called from its cancellation callback
+        return result::connection_reset;
+    }
     auto addr = endpoint::address(info.ep);
 
     if ((dir == direction::IN) and (power_state() != power::state::L0_ON))
@@ -977,7 +1179,7 @@ usb::result udc_mac::ep_transfer(const transfer& xfer, usb::direction dir)
     buf->__buf = buf->data;
     buf->size = xfer.size();
     buf->len = dir == direction::OUT ? 0 : xfer.size();
-    auto ret = udc_ep_enqueue(dev_, buf);
+    auto ret = enqueue(buf);
     if (ret != 0)
     {
         busy_flags_.clear(addr);
@@ -995,31 +1197,86 @@ usb::result udc_mac::ep_receive(const usb::df::transfer& xfer)
     return ep_transfer(xfer, direction::OUT);
 }
 
+usb::result udc_mac::abort_ep_transfers(endpoint::address addr)
+{
+    // Only the c2usb thread consumes the FIFO, so no transfer of this endpoint is in flight
+    // between the FIFO and its callback.
+    assert(in_usb_thread());
+    const bool busy = busy_flags_.test(addr);
+
+    // udc_ep_dequeue() reports the aborted transfers before it returns
+    auto result = usb::result(udc_ep_dequeue(dev_, addr));
+    ::zephyr::slist cancelled;
+    take_ep_events(addr, cancelled);
+    if (cancelled.empty())
+    {
+        // The endpoint is idle, or its transfer is still pending when the dequeue failed.
+        // A driver that doesn't report the aborted transfer leaves nothing that can be done
+        // safely: the buffer might still be in its queue, or its report might come later.
+        if (busy and (result == usb::result::ok)) [[unlikely]]
+        {
+            LOG_ERR("EP %x aborted transfer wasn't reported by the driver", uint8_t(addr));
+            assert(false);
+        }
+        return result;
+    }
+
+    // The endpoint is free for a new transfer, also in the cancellation callbacks
+    // (unless it's being closed).
+    busy_flags_.clear(addr);
+    while (auto* node = cancelled.pop_front())
+    {
+        auto* buf = to_buf(node);
+        // TODO: a transfer whose completion was queued before the cancellation is reported
+        // as cancelled as well, even if it succeeded. Reconsider reporting its actual result.
+        complete_ep_transfer(buf, ep_buf_to_handle(buf), transfer::outcome::CANCELLED);
+    }
+    return result;
+}
+
 usb::result udc_mac::ep_close(usb::df::ep_handle& eph)
 {
+    // the cancellation callbacks must run in the c2usb thread
+    assert(in_usb_thread());
     auto& info = *udc_get_buf_info(ep_handle_to_buf(eph));
-    auto addr = endpoint::address(info.ep);
-    assert(info.owner != nullptr);
-    info.owner = nullptr;
-    auto ret = udc_ep_disable(dev_, addr);
-    eph = {};
-    if (ret == 0)
+    if (info.owner == nullptr)
     {
-        ret = udc_ep_dequeue(dev_, addr);
+        // called again from the cancellation callback
+        return usb::result::ok;
     }
-    k_yield();
-    return usb::result(ret);
+    auto addr = endpoint::address(info.ep);
+
+    // no new transfer can be started from here on, not even in the cancellation callbacks
+    info.owner = nullptr;
+    auto result = c2usb::result(udc_ep_disable(dev_, addr));
+    // Dequeue even when disabling failed, the driver must give the buffer back before it is
+    // freed. The cancellations are delivered while the handle is still valid, so the function
+    // can tell which endpoint they belong to.
+    auto dequeue_result = abort_ep_transfers(addr);
+    if (result == usb::result::ok)
+    {
+        result = dequeue_result;
+    }
+
+    // the endpoint is gone, even if the driver didn't report its transfer
+    busy_flags_.clear(addr);
+    eph = {};
+    return result;
 }
 
 usb::result udc_mac::ep_cancel(usb::df::ep_handle eph)
 {
     auto addr = ep_handle_to_address(eph);
-    auto ret = udc_ep_dequeue(dev_, addr);
-    if (ret == 0)
+    if (not in_usb_thread())
     {
-        busy_flags_.clear(addr);
+        // The c2usb thread might be processing a completion of this endpoint, popped from the
+        // FIFO and not delivered yet, and the callbacks must run in that thread. So another
+        // thread only aborts the transfer: the driver reports it in the FIFO, and the c2usb
+        // thread delivers the cancellation, or the completion if the transfer finished first.
+        return usb::result(udc_ep_dequeue(dev_, addr));
     }
-    return usb::result(ret);
+    // in the c2usb thread the cancellation is delivered before returning
+    return abort_ep_transfers(addr);
 }
 
 usb::result udc_mac::ep_set_stall(endpoint::address addr)

@@ -79,6 +79,13 @@ class function : public polymorphic
     result send_ep(ep_handle eph, const std::span<const uint8_t>& data);
     result receive_ep(ep_handle eph, const std::span<uint8_t>& data);
     result stall_ep(ep_handle eph, bool stall);
+    /// @brief  Cancels the pending transfer of the endpoint, which is reported to
+    ///         @ref ep_callback() as cancelled. A new transfer may be started in that callback.
+    /// @note   In the USB device's own context (e.g. in a callback) the cancellation is reported
+    ///         before this returns, so the transfer's buffer can be released afterwards.
+    ///         From other threads the cancellation is only requested: it's reported later,
+    ///         in the device's context, or the completion is if the transfer finished first.
+    ///         The buffer must be kept until the callback.
     result cancel_ep(ep_handle eph);
 
     [[nodiscard]] message* pending_message();

@@ -167,9 +167,7 @@ Useful properties:
 - [cdc_ncm_ethernet.c](../c2usb/usb/df/vendor/zephyr/cdc_ncm_ethernet.c) instantiates the devices with the Zephyr macros. These macros are only maintained and tested as C, so they stay in a C translation unit.
 - The C++ class privately inherits the C struct, is constructed with placement `new` into `dev->data`, and `static_assert`s that its size and alignment still match the C wrapper ([cdc_ncm_ethernet.hpp:119-123](../c2usb/usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp#L119-L123)).
 
-The same guard is used wherever c2usb reinterprets a Zephyr type:
-- `queue_task()` stores an `etl::delegate` inside a `udc_event`, after checking that `type` is the first member and that the delegate fits in the rest ([udc_mac.cpp:557-558](../c2usb/usb/df/vendor/zephyr/udc_mac.cpp#L557-L558)).
-- `rx_datagram()` views a C `{ptr, len}` pair as a `std::span` after checking size and alignment ([cdc_ncm_ethernet.hpp:106-111](../c2usb/usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp#L106-L111)).
+The same guard is used wherever c2usb reinterprets a Zephyr type, e.g. `rx_datagram()` views a C `{ptr, len}` pair as a `std::span` after checking size and alignment ([cdc_ncm_ethernet.hpp:106-111](../c2usb/usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp#L106-L111)).
 
 If an upstream change breaks one of these assumptions, the build stops at the `static_assert`. Without the assert, the memory would be corrupted at runtime.
 

@@ -41,10 +41,10 @@ class mac : public polymorphic
     }
     [[nodiscard]] message* get_pending_message([[maybe_unused]] const function* caller = nullptr)
     {
-        assert((caller == nullptr) or
-               (configured() and
-                (request().recipient() == control::request::recipient::INTERFACE) and
-                (&(active_config().interfaces()[request().wIndex].function()) == caller)));
+        assert(
+            (caller == nullptr) or
+            (configured() and (request().recipient() == control::request::recipient::INTERFACE) and
+             (&(active_config().interfaces()[request().wIndex.low_byte()].function()) == caller)));
         return ctrl_msg_.pending_ ? &ctrl_msg_ : nullptr;
     }
 
@@ -81,7 +81,7 @@ class mac : public polymorphic
     void set_remote_wakeup(bool enabled) { std_status_.remote_wakeup = enabled; }
     void set_power_source(usb::power::source src)
     {
-        std_status_.self_powered = (src == usb::power::source::BUS);
+        std_status_.self_powered = (src == usb::power::source::DEVICE);
     }
 
     [[nodiscard]] virtual const config::endpoint&

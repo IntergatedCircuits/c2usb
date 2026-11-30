@@ -161,8 +161,8 @@ class device : public polymorphic
 
     const usb::speeds speeds_;
     const uint8_t max_config_count_;
-    const uint8_t istr_config_base_{static_cast<uint8_t>(
-        ISTR_GLOBAL_BASE - (max_config_count_ * speeds_.count()))};
+    const uint8_t istr_config_base_{
+        static_cast<uint8_t>(ISTR_GLOBAL_BASE - (max_config_count_ * speeds_.count()))};
 };
 
 /// @brief  The device_instance class is the high level controller of the USB link on the device
@@ -191,8 +191,8 @@ class device_instance : public device
         : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, ext)
     {}
 
-    /// @brief  Sets the configuration list for a given bus speed. The device performs soft-detach
-    ///         to force re-enumeration, so the host can interrogate the new configuration list.
+    /// @brief  Sets the configuration list for a given bus speed.
+    ///         The device shall be in detached (closed) state when calling this method.
     /// @param  configs: configuration list to use
     /// @param  speed: bus speed for which the configuration list is intended
     void set_configs_for_speed(const config::view_list& configs, usb::speed speed)

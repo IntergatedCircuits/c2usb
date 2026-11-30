@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <cassert>
+#include <limits>
 #include "usb/df/class/cdc.hpp"
 
 namespace usb::cdc::ncm
@@ -32,14 +33,16 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
     const size_t max_dg_count = ntb.size() / usb::cdc::ncm::DATAGRAM_MIN_LENGTH;
 
     size_t dg_count = 0;
-    uint16_t ndp_idx = hdr->NdpIndex;
+    // NTB32 indices are 32 bit wide, so bounds are checked by subtraction to avoid wrap-around
+    uint32_t ndp_idx = hdr->NdpIndex;
     auto* dpt = std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(ntb.data() + ndp_idx);
 
     // verify all tables
-    while ((ndp_idx >= sizeof(*hdr)) and ((ndp_idx + sizeof(*dpt)) < ntb.size()) and
+    while ((ndp_idx >= sizeof(*hdr)) and (ndp_idx < ntb.size()) and
+           ((ntb.size() - ndp_idx) > sizeof(*dpt)) and
            dpt->is_signature_valid() and
            (dpt->Length >= (sizeof(*dpt) + sizeof(ntb::datagram_ptr<BIT_SIZE>))) and
-           ((ndp_idx + dpt->Length) <= ntb.size()))
+           (dpt->Length <= (ntb.size() - ndp_idx)))
     {
         // verify all datagram pointers in the table
         size_t dg_idx = 0;
@@ -50,7 +53,8 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
             dg_count++;
             // datagram bounds check
             if ((dg.DatagramIndex < sizeof(*hdr)) or
-                ((dg.DatagramIndex + dg.DatagramLength) > ntb.size()) or
+                (dg.DatagramIndex > ntb.size()) or
+                (dg.DatagramLength > (ntb.size() - dg.DatagramIndex)) or
                 (dg.DatagramLength < DATAGRAM_MIN_LENGTH))
             {
                 return false;
@@ -110,7 +114,9 @@ struct ntb_ctx
 
     [[nodiscard]] constexpr bool buffer_valid() const
     {
-        return max_datagram_size() >= int(DATAGRAM_MIN_LENGTH);
+        // each NTB must fit the size fields of the NTB format (e.g. 65535 bytes for NTB16)
+        return (uint64_t(size()) <= std::numeric_limits<size_type>::max()) and
+               (max_datagram_size() >= int(DATAGRAM_MIN_LENGTH));
     }
 
     [[nodiscard]] uint8_t* data(page_type side) const
@@ -453,7 +459,8 @@ struct ntb_rx_ctx : public ntb_ctx<BIT_SIZE>
         {
             return {};
         }
-        return std::span<const uint8_t>(std_layout_cast<const uint8_t*>(this->data(this->page)) +
+        // datagram indexes are relative to the start of the NTB they belong to
+        return std::span<const uint8_t>(std_layout_cast<const uint8_t*>(hdr) +
                                             dpt->Datagram[table_index].DatagramIndex,
                                         dpt->Datagram[table_index].DatagramLength);
     }
@@ -488,6 +495,8 @@ struct ntb_rx_ctx : public ntb_ctx<BIT_SIZE>
             is_valid_ntb<BIT_SIZE>(std::span<const uint8_t>(next_hdr, size_t(rem_len))))
         {
             set_header(next_hdr);
+            // the validated NTB has at least one datagram in its first table
+            table_index = 0;
             return true;
         }
         return false;

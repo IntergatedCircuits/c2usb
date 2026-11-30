@@ -42,8 +42,6 @@ class function : public polymorphic
                                     [[maybe_unused]] bool remote_wake)
     {}
 
-    [[nodiscard]] virtual std::string_view ms_compatible_id() const { return {}; }
-
     virtual void ep_callback([[maybe_unused]] const transfer& xfer) {}
     virtual void sof_callback([[maybe_unused]] const config::interface& iface) {}
 
@@ -87,11 +85,14 @@ class function : public polymorphic
 
     virtual void control_setup_request(message& msg, const config::interface& iface);
     virtual void control_data_complete(message& msg, const config::interface& iface);
+    /// @brief  Called when the host requests an endpoint HALT state change.
+    ///         The MAC must reset the endpoint's data toggle when the halt is cleared.
+    /// @return true to accept the change, false to STALL the request
     virtual bool control_endpoint_state([[maybe_unused]] ep_handle eph,
                                         // NOLINTNEXTLINE(performance-unnecessary-value-param)
                                         [[maybe_unused]] standard::endpoint::status new_state)
     {
-        return false;
+        return true;
     }
 
     virtual void send_string(uint8_t rel_index, string_message& smsg);

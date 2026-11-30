@@ -227,7 +227,7 @@ struct endpoint : public usb::descriptor<endpoint>
     [[nodiscard]] C2USB_STATIC_CONSTEXPR static endpoint
     interrupt(usb::endpoint::address addr, usb::speed speed, uint8_t interval)
     {
-        return {addr, usb::endpoint::packet_size_limit(usb::endpoint::type::BULK, speed),
+        return {addr, usb::endpoint::packet_size_limit(usb::endpoint::type::INTERRUPT, speed),
                 usb::endpoint::type::INTERRUPT, interval};
     }
 

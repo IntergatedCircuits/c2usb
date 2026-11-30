@@ -127,7 +127,12 @@ class bos_capability_set
 
         [[nodiscard]] bool operator==(const iterator& rhs) const
         {
-            return remaining_count_ == rhs.remaining_count_ and iterator_ == rhs.iterator_;
+            // an exhausted count means "end", regardless of where the data cursor is
+            if (remaining_count_ == 0 or rhs.remaining_count_ == 0)
+            {
+                return remaining_count_ == rhs.remaining_count_;
+            }
+            return iterator_ == rhs.iterator_;
         }
 
         [[nodiscard]] bool valid() const
@@ -181,14 +186,17 @@ class bos_capability_set
         {
             return false;
         }
+        size_t consumed = 0;
         for (auto it = begin(); it != end(); ++it)
         {
             if (not it.valid())
             {
                 return false;
             }
+            consumed += it.header()->bLength;
         }
-        return true;
+        // the declared count must account for all capability data
+        return consumed == capabilities_.size();
     }
 
   private:

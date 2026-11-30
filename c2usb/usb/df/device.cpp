@@ -108,6 +108,18 @@ void device::interface_control(message& msg,
 void device::endpoint_setup_request(message& msg)
 {
     endpoint::address addr{msg.request().wIndex.low_byte()};
+
+    if (addr.number() == 0)
+    {
+        // EP0 is not part of any configuration, so no function owns it
+        if (msg.request() == standard::endpoint::GET_STATUS)
+        {
+            // the control endpoint is never reported as halted
+            return msg.send_value(standard::endpoint::status{});
+        }
+        return msg.reject();
+    }
+
     const auto& ep = mac_.ep_address_to_config(addr);
     if (ep.valid())
     {

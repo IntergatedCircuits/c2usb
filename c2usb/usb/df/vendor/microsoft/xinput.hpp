@@ -37,14 +37,12 @@ class xfunction : public df::hid::app_base_function
     ///         with HID report protocol (due to using report ID 0)
     constexpr static auto PROTOCOL = static_cast<::hid::boot::mode>('X');
 
+    void get_msos2_subset(const config::interface& iface, uint8_t iface_index,
+                          df::buffer& buffer) const override;
+
   private:
     void describe_config(const config::interface& iface, uint8_t if_index,
                          df::buffer& buffer) const override;
-
-    [[nodiscard]] std::string_view ms_compatible_id() const override
-    {
-        return usb::microsoft::xusb::COMPATIBLE_ID;
-    }
 
     void enable(const config::interface& iface, uint8_t alt_sel) override;
 };

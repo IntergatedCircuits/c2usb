@@ -138,7 +138,10 @@ bool mac::control_ep_data(direction ep_dir, const transfer& t)
 void mac::ep_transfer_complete(endpoint::address addr, const transfer& t) const
 {
     assert(configured());
-    ep_address_to_config(addr).interface().function().ep_callback(t);
+    if (const auto& ep = ep_address_to_config(addr); ep.valid())
+    {
+        ep.interface().function().ep_callback(t);
+    }
 }
 
 void mac::sof_trigger() const

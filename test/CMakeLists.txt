@@ -11,6 +11,7 @@ target_sources(${PROJECT_NAME}-test
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/class/cdc_ncm_ntb.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/config.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/speeds.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/standard/descriptor_set.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/version.test.cpp
 )
 target_include_directories(${PROJECT_NAME}-test

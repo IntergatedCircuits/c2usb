@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/microsoft/xinput.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/vendor/microsoft/os_extension.hpp"
 
 using namespace ::hid;
 using namespace usb::microsoft;
@@ -8,6 +9,12 @@ using namespace usb;
 
 namespace usb::df::microsoft
 {
+void xfunction::get_msos2_subset([[maybe_unused]] const config::interface& iface,
+                                 uint8_t iface_index, df::buffer& buffer) const
+{
+    descriptors::msos2_function_compatible_id(xusb::COMPATIBLE_ID, iface_index, buffer);
+}
+
 void xfunction::describe_config(const config::interface& iface, uint8_t if_index,
                                 df::buffer& buffer) const
 {

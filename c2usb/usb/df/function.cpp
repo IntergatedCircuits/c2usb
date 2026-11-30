@@ -44,10 +44,7 @@ void function::handle_control_setup(message& msg, const config::interface& iface
         if (uint8_t alt_selector = msg.request().wValue.low_byte();
             alt_selector < iface.alt_setting_count())
         {
-            if (alt_selector != get_alt_setting(iface))
-            {
-                restart(iface, alt_selector);
-            }
+            restart(iface, alt_selector);
             return msg.confirm();
         }
         return msg.reject();

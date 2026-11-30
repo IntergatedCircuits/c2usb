@@ -4,6 +4,9 @@
 #include "usb/standard/descriptors.hpp"
 #include "usb/standard/requests.hpp"
 
+#include <algorithm>
+#include <limits>
+
 namespace usb::df
 {
 uint8_t* buffer::allocate(size_type size)
@@ -32,6 +35,13 @@ void string_message::set_pending(const transfer& data)
 void string_message::set_reply(const transfer& t)
 {
     assert(pending_);
+    // An OUT data stage carries exactly wLength bytes, which can't be shortened.
+    // An empty transfer would also skip the data stage entirely.
+    if ((request().direction() == direction::OUT) and (stage_ == control::stage::SETUP) and
+        (t.size() < request().wLength)) [[unlikely]]
+    {
+        return reject();
+    }
     pending_ = false;
     data_ = transfer(t.data(), std::min(transfer::size_type(request().wLength), t.size()));
 }
@@ -57,10 +67,14 @@ usb::standard::descriptor::string* string_message::safe_allocate(size_t& size, s
 {
     // convert the ratio to byte size
     char_ratio *= sizeof(char16_t);
-    auto max_size = (buffer_.max_size() - sizeof(usb::standard::descriptor::string)) / char_ratio;
+    // bLength is a single byte, so the descriptor cannot exceed 255 bytes
+    constexpr size_t max_descriptor_size = std::numeric_limits<uint8_t>::max();
+    auto max_size = (std::min<size_t>(buffer_.max_size(), max_descriptor_size) -
+                     sizeof(usb::standard::descriptor::string)) /
+                    char_ratio;
     if (size > max_size)
     {
-        // need to increase CONTROL_BUFFER_SIZE
+        // either the string is too long for bLength, or CONTROL_BUFFER_SIZE needs to be increased
         assert(false);
         size = max_size;
     }

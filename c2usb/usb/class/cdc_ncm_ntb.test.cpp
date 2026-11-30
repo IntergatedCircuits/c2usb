@@ -781,6 +781,39 @@ SUITE(cdc_ncm_ntb)
         CHECK(ctx.pop_datagram().empty());
     };
 
+    // A single OUT transfer may carry several NTBs back to back.
+    TEMPLATE_TEST_CASE("ntb_rx_ctx: two concatenated NTBs, distinct content", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto ntb0 = make_ntb_ndp_in_middle<BIT_SIZE>();
+        auto ntb1 = make_ntb_ndp_at_front<BIT_SIZE>();
+        // tag each datagram's first byte, at its NTB-relative offset
+        using T = ntb_traits<BIT_SIZE>;
+        const size_t ntb0_dg1_off = c2usb::aligned_size<uint32_t>(
+            T::header_size + DG_SIZE + T::ndp_datagram_offset + (3 * T::datagram_ptr_size));
+        const size_t ntb1_dg_off = c2usb::aligned_size<uint32_t>(
+            T::header_size + T::ndp_datagram_offset + (2 * T::datagram_ptr_size));
+        ntb0[T::header_size] = 0xA0;
+        ntb0[ntb0_dg1_off] = 0xA1;
+        ntb1[ntb1_dg_off] = 0xB0;
+
+        std::vector<uint8_t> both(ntb0);
+        both.insert(both.end(), ntb1.begin(), ntb1.end());
+        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(both);
+
+        auto dgs = drain_rx(ctx);
+        CHECK(dgs.size() == 3);
+        if (dgs.size() == 3)
+        {
+            CHECK(dgs[0].size() == DG_SIZE);
+            CHECK(dgs[0][0] == 0xA0);
+            CHECK(dgs[1].size() == DG_SIZE);
+            CHECK(dgs[1][0] == 0xA1);
+            CHECK(dgs[2].size() == DG_SIZE);
+            CHECK(dgs[2][0] == 0xB0);
+        }
+    };
+
     // =======================================================================
     // ntb_tx_ctx - construct NTBs and verify output
     // =======================================================================

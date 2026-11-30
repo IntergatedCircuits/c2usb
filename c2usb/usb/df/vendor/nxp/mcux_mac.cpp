@@ -229,7 +229,12 @@ usb::result mcux_mac::ep_send(const transfer& xfer)
     {
         return usb::result::device_or_resource_busy;
     }
-    return to_result(driver_.deviceSend(handle(), addr, xfer.data(), xfer.size()));
+    auto result = to_result(driver_.deviceSend(handle(), addr, xfer.data(), xfer.size()));
+    if (result != c2usb::result::ok)
+    {
+        busy_flags_.clear(addr);
+    }
+    return result;
 }
 
 usb::result mcux_mac::ep_receive(const transfer& xfer)
@@ -239,7 +244,12 @@ usb::result mcux_mac::ep_receive(const transfer& xfer)
     {
         return usb::result::device_or_resource_busy;
     }
-    return to_result(driver_.deviceRecv(handle(), addr, xfer.data(), xfer.size()));
+    auto result = to_result(driver_.deviceRecv(handle(), addr, xfer.data(), xfer.size()));
+    if (result != c2usb::result::ok)
+    {
+        busy_flags_.clear(addr);
+    }
+    return result;
 }
 
 usb::result mcux_mac::ep_cancel(ep_handle eph)

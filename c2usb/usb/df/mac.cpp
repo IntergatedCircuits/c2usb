@@ -22,27 +22,27 @@ void mac::deinit([[maybe_unused]] device& dev_if)
 
 void mac::start()
 {
-    if (!active())
+    // the intent is published first, so that a VBUS event processed meanwhile attaches
+    if (not active_.exchange(true))
     {
         set_attached(true);
-        active_ = true;
     }
 }
 
 void mac::stop()
 {
-    if (active())
+    // the intent is published first, so that a VBUS event processed meanwhile doesn't attach
+    if (active_.exchange(false))
     {
         set_attached(false);
-        active_ = false;
         // the host forgets the device on detach, a new connection starts without remote wakeup
-        std_status_.remote_wakeup = false;
+        set_remote_wakeup(false);
     }
 }
 
 void mac::bus_reset()
 {
-    std_status_.remote_wakeup = false;
+    set_remote_wakeup(false);
     bool power_change = power_state() != power::state::L0_ON;
     power_state_.store(power::state::L0_ON);
     assert(dev_if_ != nullptr);
@@ -59,7 +59,7 @@ void mac::set_power_state(power::state new_state)
     if (new_state == power::state::L3_OFF)
     {
         // the host forgets the device on power loss, as on detach
-        std_status_.remote_wakeup = false;
+        set_remote_wakeup(false);
     }
     power_state_.store(new_state);
     assert(dev_if_ != nullptr);

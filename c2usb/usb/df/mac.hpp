@@ -67,9 +67,12 @@ class mac : public polymorphic
     void deinit(device& dev_if);
     void start();
     void stop();
-    [[nodiscard]] bool active() const { return active_; }
+    [[nodiscard]] bool active() const { return active_.load(); }
 
-    [[nodiscard]] standard::device::status std_status() const { return std_status_; }
+    [[nodiscard]] standard::device::status std_status() const
+    {
+        return to_std_status(std_status_.load());
+    }
 
     // used as bmAttributes in USB 2p0 extension descriptor (LPM)
     [[nodiscard]] virtual lpm_support_flags lpm_support() { return {}; }
@@ -78,10 +81,10 @@ class mac : public polymorphic
     [[nodiscard]] uint32_t granted_bus_current_uA() const;
     result remote_wakeup();
 
-    void set_remote_wakeup(bool enabled) { std_status_.remote_wakeup = enabled; }
+    void set_remote_wakeup(bool enabled) { set_std_status_bit(REMOTE_WAKEUP, enabled); }
     void set_power_source(usb::power::source src)
     {
-        std_status_.self_powered = (src == usb::power::source::DEVICE);
+        set_std_status_bit(SELF_POWERED, src == usb::power::source::DEVICE);
     }
 
     [[nodiscard]] virtual const config::endpoint&
@@ -154,6 +157,31 @@ class mac : public polymorphic
     {}
 
   private:
+    using status_t = standard::device::status;
+    static status_t to_std_status(uint16_t raw)
+    {
+        status_t status;
+        static_cast<le_uint16_t&>(status) = raw;
+        return status;
+    }
+    // the standard status bits that are changed at runtime
+    static constexpr uint16_t SELF_POWERED = 1U << decltype(status_t::self_powered)::offset();
+    static constexpr uint16_t REMOTE_WAKEUP = 1U << decltype(status_t::remote_wakeup)::offset();
+
+    /// @brief  Sets or clears a bit of the standard status atomically, as the application
+    ///         and the USB thread both modify it.
+    void set_std_status_bit(uint16_t bit, bool value)
+    {
+        if (value)
+        {
+            std_status_.fetch_or(bit);
+        }
+        else
+        {
+            std_status_.fetch_and(static_cast<uint16_t>(~bit));
+        }
+    }
+
     class message_control : public message
     {
       public:
@@ -161,9 +189,11 @@ class mac : public polymorphic
         using message::message;
     };
     message_control ctrl_msg_{};
-    standard::device::status std_status_{};
+    // the raw standard::device::status, which isn't trivially copyable
+    std::atomic<uint16_t> std_status_{};
     std::atomic<power::state> power_state_;
-    bool active_{};
+    // the application's intent, set before acting on it, so the USB thread follows it
+    std::atomic<bool> active_{};
     config::view active_config_;
     device* dev_if_{};
 };

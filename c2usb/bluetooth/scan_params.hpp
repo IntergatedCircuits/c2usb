@@ -88,10 +88,12 @@ class service
     }
     // only use either static_service() or dynamic_service(), not both
 #if CONFIG_BT_GATT_DYNAMIC_DB
-    // can be enabled or disabled at runtime, but preferably started before bt_enable()
-    [[nodiscard]] constexpr auto dynamic_service() const
+    // can be enabled or disabled at runtime, but preferably started before bt_enable();
+    // the returned object must be stored (e.g. static auto svc = x.dynamic_service();),
+    // as it unregisters the service when destroyed
+    [[nodiscard]] constexpr auto dynamic_service()
     {
-        return bluetooth::gatt::optional_service{attributes()};
+        return bluetooth::gatt::optional_service{attributes_};
     }
 #endif
 };

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <algorithm>
 #include "bluetooth/gatt.hpp"
 #include "bluetooth/hid_over_gatt_sci.hpp"
 #include "hid/transport.hpp"
@@ -82,7 +83,7 @@ class service : public hid::transport
             static_cast<void*>(const_cast<std::remove_const_t<T>*>(data)));
     }
 
-    gatt::permissions access() const { return access_; }
+    gatt::permissions access() const { return gatt::readwriteable_at(security_level_); }
     gatt::permissions read_access() const
     {
         using namespace bluetooth::gatt;
@@ -204,6 +205,8 @@ class service : public hid::transport
                                          void const* buf, uint16_t len, uint16_t offset,
                                          uint8_t flags);
 
+    static ssize_t get_hid_info(::bt_conn* conn, const gatt::attribute* attr, uint8_t* buf,
+                                uint16_t len, uint16_t offset);
     static ssize_t get_sci_information(::bt_conn* conn, const ::bt_gatt_attr* attr, void* buf,
                                        uint16_t len, uint16_t offset);
     static ssize_t get_sci_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void* buf,
@@ -239,7 +242,7 @@ class service : public hid::transport
             .characteristic(input_report_info(), read_access(), &service::get_report, nullptr, this)
             .descriptor(uuid16<BT_UUID_HIDS_REPORT_REF_VAL>(), read_access(),
                         &gatt::attribute::read_value<hid::report::selector>, nullptr,
-                        std::bit_cast<void*>(props))
+                        gatt::value_to_pointer(props))
             .ccc_descriptor(*ccc, access());
     }
     gatt::attribute::builder add_output_report(gatt::attribute::builder attr_tail,
@@ -250,7 +253,7 @@ class service : public hid::transport
                             &service::set_report, this)
             .descriptor(uuid16<BT_UUID_HIDS_REPORT_REF_VAL>(), read_access(),
                         &gatt::attribute::read_value<hid::report::selector>, nullptr,
-                        std::bit_cast<void*>(props));
+                        gatt::value_to_pointer(props));
     }
     gatt::attribute::builder add_feature_report(gatt::attribute::builder attr_tail,
                                                 hid::report::properties props)
@@ -260,9 +263,29 @@ class service : public hid::transport
                             &service::set_report, this)
             .descriptor(uuid16<BT_UUID_HIDS_REPORT_REF_VAL>(), read_access(),
                         &gatt::attribute::read_value<hid::report::selector>, nullptr,
-                        std::bit_cast<void*>(props));
+                        gatt::value_to_pointer(props));
     }
 
+    /// @brief Finds the first input report characteristic declaration matching the predicate.
+    template <typename TPred>
+    const gatt::attribute* find_input_report(TPred&& pred) const
+    {
+        // input reports are placed first in the report section, and are identified by their CCC
+        // (the attribute after the report reference); stop at the end of the attribute array
+        constexpr size_t count = report_attribute_count(hid::report::type::INPUT);
+        auto attrs = attributes();
+        for (size_t i = base_attribute_count();
+             ((i + count) <= attrs.size()) and
+             (attrs[i + report_reference_offset() + 1].uuid == &uuid16<BT_UUID_GATT_CCC_VAL>());
+             i += count)
+        {
+            if (pred(&attrs[i]))
+            {
+                return &attrs[i];
+            }
+        }
+        return nullptr;
+    }
     const gatt::attribute* input_report_attr(::hid::report::id::type id) const;
     const gatt::attribute* input_boot_attr(hid::boot::mode bm) const;
 
@@ -284,7 +307,11 @@ class service : public hid::transport
         sci_mode active_sci_mode_{};
 #endif
     };
+    /// @brief Starts a session in the given protocol, or switches the existing one to it.
     conn_session& make_session(::bt_conn* conn, hid::protocol prot);
+    /// @brief Returns the existing session (in its current protocol), or starts one in Report mode.
+    conn_session& ensure_session(::bt_conn* conn);
+    void restore_session(::bt_conn* conn);
     void disconnected(::bt_conn* conn);
 
     ssize_t get_report_data(hid::session& sess, hid::report::properties props, uint8_t* buf,
@@ -294,11 +321,12 @@ class service : public hid::transport
 
     hid::application& app_;
     std::array<conn_session, CONFIG_BT_MAX_CONN> sessions_{};
+    conn_session* starting_{}; // slot whose session is being started by make_session()
     gatt::optional_service gatt_service_;
 #if CONFIG_C2USB_HOGP_POWER_EVENT
     power_event_delegate power_event_delegate_{};
 #endif
-    const gatt::permissions access_;
+    const security security_level_;
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     const hid::boot::mode boot_mode_;
     auto boot_mode() const { return boot_mode_; }
@@ -340,7 +368,13 @@ class service : public hid::transport
                 .characteristic(report_map_info(), read_access(), &service::get_report_map, nullptr,
                                 this)
 #endif
+#if CONFIG_C2USB_HOGP_SCI
+                // the SCI flags depend on the controller's support, which is known at runtime
+                .characteristic(hid_info(), read_access(), &service::get_hid_info, nullptr,
+                                gatt::value_to_pointer(desc))
+#else
                 .characteristic(hid_info(), read_access(), desc)
+#endif
                 .characteristic(control_point_info(), write_access(), nullptr,
                                 &service::control_point_request, this)
 
@@ -355,7 +389,9 @@ class service : public hid::transport
 
         assert(attr_tail.data() == (attrs.data() + base_attribute_count()));
 
-        // report protocol attributes
+        // report protocol attributes, input reports must come first (see find_input_report())
+        assert(std::ranges::is_partitioned(report_table, [](const hid::report::properties& p)
+                                           { return p.selector.type() == hid::report::type::INPUT; }));
         for (auto props : report_table)
         {
             switch (props.selector.type())
@@ -427,7 +463,7 @@ class service : public hid::transport
                       [[maybe_unused]] auto boot_mode = hid::boot::mode::NONE)
         : app_(app),
           gatt_service_(attrs),
-          access_(gatt::readwriteable_at(level))
+          security_level_(level)
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
           ,
           boot_mode_(boot_mode)
@@ -509,6 +545,15 @@ class service : public hid::transport
     }
 
   public:
+#if CONFIG_BT_GATT_DYNAMIC_DB
+    /// @brief Registers the service at runtime (instead of using static_service()),
+    ///        preferably before bt_enable().
+    bool start() { return gatt_service_.start(); }
+    /// @brief Unregisters the service.
+    bool stop() { return gatt_service_.stop(); }
+    bool active() const { return gatt_service_.active(); }
+#endif
+
     ::bt_conn* get_session_conn(const hid::session& sess) const
     {
         auto it = std::ranges::find_if(sessions_,
@@ -527,8 +572,13 @@ class service : public hid::transport
                                      [](const conn_session& s) { return s.session != nullptr; });
     }
 
-#if CONFIG_C2USB_HOGP_SCI
     static void connect_callback(bt_conn* conn, uint8_t err);
+#if defined(CONFIG_BT_SMP)
+    static void security_changed_callback(::bt_conn* conn, bt_security_t level,
+                                          bt_security_err err);
+#endif
+#if CONFIG_C2USB_HOGP_SCI
+    static void fetch_sci_attributes();
     static void connection_rate_callback(::bt_conn* conn, uint8_t status,
                                          const ::bt_conn_le_conn_rate_changed* params);
 #endif
@@ -599,14 +649,7 @@ class service_instance : public service
         return ::bt_gatt_service_static{.attrs = attributes_.data(),
                                         .attr_count = attributes_.size()};
     }
-    // only use either static_service() or dynamic_service(), not both
-#if CONFIG_BT_GATT_DYNAMIC_DB
-    // can be enabled or disabled at runtime, but preferably started before bt_enable()
-    [[nodiscard]] constexpr auto dynamic_service() const
-    {
-        return bluetooth::gatt::optional_service{attributes()};
-    }
-#endif
+    // only use either static_service() or the dynamic registration (service::start()), not both
 };
 
 } // namespace bluetooth::hid_over_gatt

@@ -44,6 +44,14 @@ class session : public c2usb::polymorphic
     [[nodiscard]] hid::channel channel() const { return channel_; }
 
     /// @brief  Send an INPUT report to the host. This is the only device-initiated data transfer.
+    /// @return ok: the report is accepted, @ref send_report_callback will follow,
+    ///         connection_reset: the session is no longer connected to the host,
+    ///         device_or_resource_busy: the report can't be accepted now, retry later,
+    ///         invalid_argument: the data doesn't match any INPUT report,
+    ///         not_connected: the host hasn't enabled receiving this report (yet),
+    ///         permission_denied: the link doesn't have the required security level,
+    ///         message_size: the report doesn't fit in a single transfer,
+    ///         or another transport-specific error code
     c2usb::result send_report(const std::span<const uint8_t>& data);
 
     template <report::Data T>

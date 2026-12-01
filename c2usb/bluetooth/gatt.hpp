@@ -203,6 +203,41 @@ class char_decl : public ::bt_gatt_chrc
     {}
 };
 
+/// @brief Values that can be stored by value in a pointer-sized context
+///        (e.g. an opaque @c void* user data field).
+template <typename T>
+concept PointerStorable = std::is_trivially_copyable_v<T> and (not std::is_pointer_v<T>) and
+                          (sizeof(T) <= sizeof(std::uintptr_t)) and
+                          requires { typename sized_unsigned_t<sizeof(T)>; };
+
+/// @brief Stores a small value inside a pointer, instead of pointing to it.
+///        The value is zero-extended to pointer size, so it can be narrowed back to any
+///        smaller type with @ref pointer_to_value, independently of the platform's pointer size.
+/// @tparam TPtr the pointer type to store the value in
+/// @param value the value to store
+/// @return pointer holding the value (not dereferenceable)
+template <typename TPtr = void*, PointerStorable T>
+    requires std::is_pointer_v<TPtr>
+[[nodiscard]] constexpr TPtr value_to_pointer(T value) noexcept
+{
+    static_assert(sizeof(TPtr) == sizeof(std::uintptr_t));
+    return std::bit_cast<TPtr>(
+        static_cast<std::uintptr_t>(std::bit_cast<sized_unsigned_t<sizeof(T)>>(value)));
+}
+
+/// @brief Retrieves a value stored by @ref value_to_pointer.
+/// @tparam T the stored value's type
+/// @param ptr pointer holding the value
+/// @return the stored value
+template <PointerStorable T, typename TPtr>
+    requires std::is_pointer_v<TPtr>
+[[nodiscard]] constexpr T pointer_to_value(TPtr ptr) noexcept
+{
+    static_assert(sizeof(TPtr) == sizeof(std::uintptr_t));
+    return std::bit_cast<T>(
+        static_cast<sized_unsigned_t<sizeof(T)>>(std::bit_cast<std::uintptr_t>(ptr)));
+}
+
 /// @brief This class encapsulates the generic GATT attribute functionality.
 struct attribute : ::bt_gatt_attr
 {
@@ -239,13 +274,11 @@ struct attribute : ::bt_gatt_attr
 
     template <typename T>
     constexpr attribute(const bluetooth::uuid& uuid, gatt::permissions perm, T user_value)
-        requires(!std::is_pointer_v<T>)
+        requires PointerStorable<T>
         : bt_gatt_attr{.uuid = &uuid,
                        .read = &attribute::read_value<T>,
                        .write = nullptr,
-                       .user_data =
-                           std::bit_cast<void*>(static_cast<sized_unsigned_t<sizeof(void*)>>(
-                               std::bit_cast<sized_unsigned_t<sizeof(T)>>(user_value))),
+                       .user_data = value_to_pointer(user_value),
                        .handle = 0,
                        .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm)}
     {}
@@ -262,8 +295,7 @@ struct attribute : ::bt_gatt_attr
     template <typename T>
     T user_value() const
     {
-        return std::bit_cast<T>(
-            static_cast<sized_unsigned_t<sizeof(T)>>(reinterpret_cast<std::uintptr_t>(user_data)));
+        return pointer_to_value<T>(user_data);
     }
 
     template <typename T>
@@ -436,6 +468,11 @@ class optional_service : public ::bt_gatt_service
     constexpr optional_service(const std::span<gatt::attribute>& attrs)
         : bt_gatt_service{.attrs = attrs.data(), .attr_count = attrs.size()}
     {}
+    // the stack links the registered object into its service list, so it must stay in place
+    optional_service(const optional_service&) = delete;
+    optional_service& operator=(const optional_service&) = delete;
+    optional_service(optional_service&&) = delete;
+    optional_service& operator=(optional_service&&) = delete;
 #if CONFIG_BT_GATT_DYNAMIC_DB
     bool active() const { return registered_; }
     bool start()

@@ -221,6 +221,11 @@ usb::df::ep_handle mcux_mac::ep_open(const config::endpoint& ep)
 usb::result mcux_mac::ep_send(const transfer& xfer)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
+    if (closing_flags_.test(addr))
+    {
+        // called from the cancellation callback of ep_close()
+        return result::connection_reset;
+    }
     if (power_state() != power::state::L0_ON)
     {
         return result::network_down;
@@ -240,6 +245,11 @@ usb::result mcux_mac::ep_send(const transfer& xfer)
 usb::result mcux_mac::ep_receive(const transfer& xfer)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
+    if (closing_flags_.test(addr))
+    {
+        // called from the cancellation callback of ep_close()
+        return result::connection_reset;
+    }
     if (busy_flags_.test_and_set(addr))
     {
         return usb::result::device_or_resource_busy;
@@ -261,10 +271,18 @@ usb::result mcux_mac::ep_cancel(ep_handle eph)
 usb::result mcux_mac::ep_close(ep_handle& eph)
 {
     auto addr = ep_handle_to_address(eph);
-    eph = {};
+    if (closing_flags_.test_and_set(addr))
+    {
+        // called again from the cancellation callback
+        return usb::result::ok;
+    }
+    // The deinit cancels the pending transfer, and reports it synchronously (also clearing the
+    // busy flag). No new transfer can be started in the callback, and the handle is cleared
+    // only after it, so the function can tell which endpoint the cancellation belongs to.
     auto result =
         to_result(driver_.device_control(handle(), kUSB_DeviceControlEndpointDeinit, &addr));
-    // busy flag is cleared in cancel callback
+    eph = {};
+    closing_flags_.clear(addr);
     return result;
 }
 

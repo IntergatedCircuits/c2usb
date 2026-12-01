@@ -59,6 +59,7 @@ class mcux_mac : public df::address_handle_mac
     const controller_interface& driver_;
     int index_; // usb_controller_index_t
     ep_flags busy_flags_{};
+    ep_flags closing_flags_{};
 
     void* handle() const { return handle_; }
 

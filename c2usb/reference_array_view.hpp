@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <iterator>
 #include <ostream>
 #include <type_traits>
 
@@ -34,21 +35,10 @@ constexpr auto make_reference_array(Args&&... args)
         (&array_to_ref_decay_t<Args>(std::forward<Args>(args)))..., nullptr};
 }
 
-class reference_array_view_base
-{
-  protected:
-    static std::nullptr_t const* nullptr_ptr()
-    {
-        static const std::nullptr_t ptr{};
-        return &ptr;
-    }
-    constexpr reference_array_view_base() = default;
-};
-
 /// @brief Creates an iterable view of a nullptr terminated array.
 /// @tparam T: the referenced type
 template <typename T, typename TView = T*>
-class reference_array_view : public reference_array_view_base
+class reference_array_view
 {
   public:
     class iterator
@@ -58,12 +48,10 @@ class reference_array_view : public reference_array_view_base
         using difference_type = std::ptrdiff_t;
         using value_type = TView;
         using reference = TView;
-        using pointer = T*;
-        using const_pointer = const T*;
-        using const_reference = const T&;
+        using pointer = void; // no operator->, the elements are produced by value
 
         constexpr iterator() = default;
-        constexpr iterator(pointer const* data)
+        constexpr iterator(T* const* data)
             : ptr_(data)
         {}
         constexpr iterator& operator++()
@@ -78,11 +66,7 @@ class reference_array_view : public reference_array_view_base
             return retval;
         }
         constexpr TView operator*() const { return (*ptr_ != nullptr) ? TView(*ptr_) : TView{}; }
-        constexpr auto operator->() { return &(const TView&)(*ptr_); }
-        constexpr bool operator==([[maybe_unused]] std::nullptr_t const* rhs) const
-        {
-            return (*ptr_ == nullptr);
-        }
+        constexpr bool operator==(std::default_sentinel_t) const { return (*ptr_ == nullptr); }
         constexpr bool operator==([[maybe_unused]] const iterator& rhs) const = default;
 
         friend std::ostream& operator<<(std::ostream& os, const iterator& it)
@@ -92,7 +76,7 @@ class reference_array_view : public reference_array_view_base
         }
 
       private:
-        pointer const* ptr_{};
+        T* const* ptr_{};
     };
 
     using const_pointer = const T*;
@@ -105,10 +89,10 @@ class reference_array_view : public reference_array_view_base
         : data_(arr.data())
     {}
     constexpr reference_array_view()
-        : data_((decltype(data_))(nullptr_ptr()))
+        : data_(empty_)
     {}
     [[nodiscard]] constexpr iterator begin() const { return data_; }
-    [[nodiscard]] constexpr auto end() const { return nullptr_ptr(); }
+    [[nodiscard]] constexpr std::default_sentinel_t end() const { return std::default_sentinel; }
     [[nodiscard]] constexpr std::size_t size() const
     {
         pointer const* ptr = data_;
@@ -128,6 +112,7 @@ class reference_array_view : public reference_array_view_base
     }
 
   private:
+    static constexpr T* const empty_[1]{nullptr}; // the terminator of the empty view
     pointer const* data_;
 };
 } // namespace c2usb

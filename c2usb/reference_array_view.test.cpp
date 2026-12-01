@@ -13,7 +13,8 @@ SUITE(reference_array_view)
         static constexpr auto arr = c2usb::make_reference_array<int>();
         static_assert(std::is_same_v<std::remove_cv_t<decltype(arr)>, std::array<int*, 1>>);
         constexpr auto view = c2usb::reference_array_view<int>(arr);
-        CHECK(view.begin() == view.end());
+        const bool empty = (view.begin() == view.end());
+        CHECK(empty);
         CHECK(view.size() == 0);
         CHECK(*view.begin() == nullptr);
         CHECK(view[0] == nullptr);
@@ -53,7 +54,8 @@ SUITE(reference_array_view)
         CHECK(view[4] == ""sv);
 
         auto it = std::ranges::find(view, "array"sv);
-        CHECK(it != view.end());
+        const bool not_end = (it != view.end());
+        CHECK(not_end);
         CHECK(std::distance(view.begin(), it) == 2);
     };
 };

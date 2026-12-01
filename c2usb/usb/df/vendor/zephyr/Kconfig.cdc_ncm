@@ -3,6 +3,7 @@ menuconfig C2USB_CDC_NCM_ETHERNET
     bool "c2usb CDC NCM Ethernet adapter"
     depends on NET_L2_ETHERNET
     select C2USB_DF
+    select EVENTS
     help
         Build the Zephyr Ethernet adapter for c2usb CDC NCM functions.
 

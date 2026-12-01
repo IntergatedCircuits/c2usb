@@ -3,6 +3,7 @@ menuconfig C2USB_MCUMGR_SMP_CONSOLE
     depends on MCUMGR
     depends on BASE64
     depends on CRC
+    select C2USB_DF
     select MCUMGR_TRANSPORT_SERIAL_HAS_SMP_OVER_CONSOLE
     help
       Enables a dedicated CDC ACM function for MCUmgr SMP serial transport.

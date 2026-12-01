@@ -2,6 +2,7 @@
 menuconfig C2USB_SHELL_BACKEND
     bool "c2usb shell backend"
     depends on SHELL
+    select C2USB_DF
     help
       Build c2usb shell backend.
 

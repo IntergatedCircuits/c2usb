@@ -20,4 +20,4 @@ choice STD_CPP
 endchoice
 
 configdefault SHELL_STACK_SIZE
-    default 1280 if SHELL_BACKEND_C2USB
+    default 1280 if C2USB_SHELL_BACKEND

@@ -115,6 +115,8 @@ class session : public c2usb::polymorphic
     }
 
   private:
+    friend class transport; // detaches the session when it's stopped
+
     std::atomic<transport*> tp_;
     hid::channel channel_;
     hid::boot::mode boot_mode_;

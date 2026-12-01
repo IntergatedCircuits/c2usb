@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <cassert>
+#include <cstdint>
 #include <span>
 #include "hid/application.hpp"
 
@@ -42,27 +43,71 @@ class transport : public c2usb::interface
     virtual c2usb::result receive_report(session& sess, const std::span<uint8_t>& data,
                                          report::type type = report::type::OUTPUT) = 0;
 
-  protected: // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-    void start(application& app, session*& sess, const session::params& params)
+  protected:
+    /// @brief  The session of a single host connection, together with its receive buffers.
+    ///         The session is only changed through @ref start and @ref stop.
+    class session_slot
+    {
+      public:
+        reports_receiver rx_buffers{}; // NOLINT(*-non-private-member-variables-in-classes)
+
+        /// @brief  The current session, nullptr while there's none, or while it's being started.
+        [[nodiscard]] session* get() const
+        {
+            // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr)
+            return reinterpret_cast<session*>(reinterpret_cast<std::uintptr_t>(sess_) & ~STARTING);
+        }
+
+        /// @brief  Checks whether the calling session is the current one,
+        ///         or the one being started (which may call the transport from its constructor).
+        [[nodiscard]] bool accepts(const session& s) const
+        {
+            // NOLINTNEXTLINE(*-reinterpret-cast)
+            return (sess_ == &s) or (reinterpret_cast<std::uintptr_t>(sess_) == STARTING);
+        }
+
+      private:
+        friend class transport; // start() and stop() are the only writers
+
+        // tag value of sess_ while app.start() runs, never a valid session address
+        static constexpr std::uintptr_t STARTING = 1;
+        static_assert(alignof(session) > STARTING);
+
+        session* sess_{};
+    };
+
+    /// @brief  Starts a session with the given parameters, or replaces the current one
+    ///         if its boot protocol differs.
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    void start(application& app, session_slot& slot, const session::params& params)
     {
         assert(params.transport == this);
-        if (sess != nullptr)
+        if (auto* sess = slot.get(); sess != nullptr)
         {
             if (sess->boot_protocol() == params.boot_protocol)
             {
                 return;
             }
-            app.stop(*sess);
+            stop(app, slot);
         }
-        sess = &app.start(params);
+        slot.rx_buffers = {};
+        // NOLINTNEXTLINE(*-reinterpret-cast, performance-no-int-to-ptr)
+        slot.sess_ = reinterpret_cast<session*>(session_slot::STARTING);
+        slot.sess_ = &app.start(params);
     }
-    static void stop(application& app, session*& sess)
+
+    /// @brief  Stops the current session: detaches it from the transport, so it can't reach it
+    ///         anymore, and drops the receive buffers it provided.
+    static void stop(application& app, session_slot& slot)
     {
+        auto* sess = slot.get();
+        slot.sess_ = nullptr;
         if (sess != nullptr)
         {
+            sess->tp_.store(nullptr);
             app.stop(*sess);
-            sess = nullptr;
         }
+        slot.rx_buffers = {};
     }
 };
 

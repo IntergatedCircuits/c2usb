@@ -36,8 +36,7 @@ class app_base_function : public df::named_function, public ::hid::transport
 
     // NOLINTBEGIN(*-non-private-member-variables-in-classes)
     ::hid::application& app_;
-    ::hid::session* session_{};
-    reports_receiver rx_buffers_;
+    session_slot slot_;
     std::array<ep_handle, 2> ephs_{};
     // NOLINTEND(*-non-private-member-variables-in-classes)
 };

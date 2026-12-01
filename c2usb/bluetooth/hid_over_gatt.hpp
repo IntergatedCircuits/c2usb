@@ -300,8 +300,7 @@ class service : public hid::transport
     struct conn_session
     {
         ::bt_conn* conn{};
-        hid::session* session{};
-        hid::transport::reports_receiver rx_buffers_{};
+        session_slot slot{}; // the session can be missing, when only the SCI mode is set
 #if CONFIG_C2USB_HOGP_SCI
         sci_mode pending_sci_mode_{};
         sci_mode active_sci_mode_{};
@@ -321,7 +320,6 @@ class service : public hid::transport
 
     hid::application& app_;
     std::array<conn_session, CONFIG_BT_MAX_CONN> sessions_{};
-    conn_session* starting_{}; // slot whose session is being started by make_session()
     gatt::optional_service gatt_service_;
 #if CONFIG_C2USB_HOGP_POWER_EVENT
     power_event_delegate power_event_delegate_{};
@@ -557,19 +555,19 @@ class service : public hid::transport
     ::bt_conn* get_session_conn(const hid::session& sess) const
     {
         auto it = std::ranges::find_if(sessions_,
-                                       [&](const conn_session& s) { return s.session == &sess; });
+                                       [&](const conn_session& s) { return s.slot.get() == &sess; });
         return (it != sessions_.end()) ? it->conn : nullptr;
     }
     hid::session* get_session(::bt_conn* conn) const
     {
         auto it =
             std::ranges::find_if(sessions_, [&](const conn_session& s) { return s.conn == conn; });
-        return (it != sessions_.end()) ? it->session : nullptr;
+        return (it != sessions_.end()) ? it->slot.get() : nullptr;
     }
     auto session_count() const
     {
         return std::ranges::count_if(sessions_,
-                                     [](const conn_session& s) { return s.session != nullptr; });
+                                     [](const conn_session& s) { return s.slot.get() != nullptr; });
     }
 
     static void connect_callback(bt_conn* conn, uint8_t err);

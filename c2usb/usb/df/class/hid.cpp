@@ -18,26 +18,34 @@ void app_base_function::start(const config::interface& iface, ::hid::boot::mode 
     assert(ep_in_handle().valid());
 
     // start application
-    transport::start(app_, session_,
+    transport::start(app_, slot_,
                      {.transport = this, .channel = channel::USB, .boot_protocol = prot});
 }
 
 void app_base_function::disable([[maybe_unused]] const config::interface& iface)
 {
-    transport::stop(app_, session_);
+    transport::stop(app_, slot_);
     close_eps(ephs_);
 }
 
-c2usb::result app_base_function::send_report([[maybe_unused]] ::hid::session& sess,
+c2usb::result app_base_function::send_report(::hid::session& sess,
                                              const std::span<const uint8_t>& data)
 {
+    if (!slot_.accepts(sess))
+    {
+        return result::connection_reset;
+    }
     return send_ep(ep_in_handle(), data);
 }
 
-c2usb::result app_base_function::receive_report([[maybe_unused]] ::hid::session& sess,
+c2usb::result app_base_function::receive_report(::hid::session& sess,
                                                 const std::span<uint8_t>& data,
                                                 ::hid::report::type type)
 {
+    if (!slot_.accepts(sess))
+    {
+        return result::connection_reset;
+    }
     if ((type == report::type::OUTPUT) and ep_out_handle().valid())
     {
         // if has out ep, try to start receiving
@@ -45,14 +53,14 @@ c2usb::result app_base_function::receive_report([[maybe_unused]] ::hid::session&
     }
     {
         // otherwise save the buffer for control transfer
-        rx_buffers_[type] = data;
+        slot_.rx_buffers[type] = data;
         return result::ok;
     }
 }
 
 void app_base_function::ep_callback(const transfer& xfer)
 {
-    if (session_ == nullptr)
+    if (slot_.get() == nullptr)
     {
         return;
     }
@@ -61,11 +69,11 @@ void app_base_function::ep_callback(const transfer& xfer)
     {
         auto selector = report::selector(report::type::INPUT,
                                          app_.report_info().report_id_present ? *xfer.data() : 0);
-        session_->send_report_callback(selector, xfer.get_result());
+        slot_.get()->send_report_callback(selector, xfer.get_result());
     }
     else if (xfer.endpoint() == ep_out_handle())
     {
-        session_->set_report(report::type::OUTPUT,
+        slot_.get()->set_report(report::type::OUTPUT,
                              std::span<const uint8_t>(xfer.data(), xfer.transferred_size()));
     }
 }
@@ -121,7 +129,7 @@ void function::control_setup_request(message& msg, const config::interface& ifac
     using namespace hid::control;
     static constexpr uint8_t idle_rate_ms_multiplier = 4;
 
-    if ((session_ == nullptr) and (msg.request() != SET_PROTOCOL) and
+    if ((slot_.get() == nullptr) and (msg.request() != SET_PROTOCOL) and
         (msg.request() != GET_PROTOCOL))
     {
         /* All tested hosts send at least one of these requests at the beginning:
@@ -143,7 +151,7 @@ void function::control_setup_request(message& msg, const config::interface& ifac
         if (auto sel = report::selector(msg.request().wValue);
             magic_enum::enum_contains<report::type>(sel.type()))
         {
-            if (auto data = session_->get_report(
+            if (auto data = slot_.get()->get_report(
                     sel, std::span<uint8_t>(msg.buffer().begin(), msg.buffer().max_size()));
                 !data.empty())
             {
@@ -161,7 +169,7 @@ void function::control_setup_request(message& msg, const config::interface& ifac
                 (type == report::type::FEATURE) or (not ep_out_handle().valid());
 
             // the application provided buffer is preferred
-            if (auto& buffer = rx_buffers_[type];
+            if (auto& buffer = slot_.rx_buffers[type];
                 allow_app_buffer and (buffer.size() >= msg.request().wLength))
             {
                 return msg.receive_data(buffer);
@@ -176,19 +184,19 @@ void function::control_setup_request(message& msg, const config::interface& ifac
 
     case GET_PROTOCOL:
         return msg.send_value(
-            protocol((session_ != nullptr) ? session_->protocol() : protocol::REPORT));
+            protocol((slot_.get() != nullptr) ? slot_.get()->protocol() : protocol::REPORT));
 
     case SET_PROTOCOL:
         return set_protocol(msg, iface);
 
     case GET_IDLE:
-        assert(session_ != nullptr);
+        assert(slot_.get() != nullptr);
         return msg.send_value( // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
-            static_cast<uint8_t>(session_->get_idle(value_lb, idle_rate_ms_multiplier)));
+            static_cast<uint8_t>(slot_.get()->get_idle(value_lb, idle_rate_ms_multiplier)));
 
     case SET_IDLE:
-        assert(session_ != nullptr); // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
-        return msg.set_reply(session_->set_idle(value_lb, msg.request().wValue.high_byte(),
+        assert(slot_.get() != nullptr); // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
+        return msg.set_reply(slot_.get()->set_idle(value_lb, msg.request().wValue.high_byte(),
                                                 idle_rate_ms_multiplier));
 
     default:
@@ -205,7 +213,7 @@ void function::set_protocol(message& msg, const config::interface& iface)
     {
         auto boot_prot =
             (prot == ::hid::protocol::BOOT) ? protocol_mode() : ::hid::boot::mode::NONE;
-        if ((session_ == nullptr) or (session_->boot_protocol() != boot_prot))
+        if ((slot_.get() == nullptr) or (slot_.get()->boot_protocol() != boot_prot))
         {
             app_base_function::start(iface, boot_prot);
         }
@@ -226,11 +234,16 @@ void function::control_data_complete(message& msg, [[maybe_unused]] const config
     {
         auto type = static_cast<report::type>(msg.request().wValue.high_byte());
         auto data = msg.data().to_span();
-        if (data.data() == rx_buffers_[type].data())
+        if (data.data() == slot_.rx_buffers[type].data())
         {
-            rx_buffers_[type] = {};
+            slot_.rx_buffers[type] = {};
         }
-        session_->set_report(type, msg.data().to_span());
+        if (slot_.get() == nullptr)
+        {
+            // the session was stopped during the data stage
+            return msg.reject();
+        }
+        slot_.get()->set_report(type, msg.data().to_span());
         break;
     }
     default:

@@ -48,22 +48,14 @@ service::conn_session& service::make_session(::bt_conn* conn, hid::protocol prot
                                 (prot == hid::protocol::BOOT) ? boot_mode() : hid::boot::mode::NONE,
                                 conn};
     it->conn = conn;
-    if ((it->session == nullptr) or (it->session->boot_protocol() != params.boot_protocol))
-    {
-        // a new session is started, the receive buffers of the previous one are invalid
-        it->rx_buffers_ = {};
-    }
-    // the application may call receive_report() before start() assigns it->session
-    starting_ = &*it;
-    transport::start(app_, it->session, params);
-    starting_ = nullptr;
+    transport::start(app_, it->slot, params);
     return *it;
 }
 
 service::conn_session& service::ensure_session(::bt_conn* conn)
 {
     auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.conn == conn; });
-    if ((it != sessions_.end()) and (it->session != nullptr))
+    if ((it != sessions_.end()) and (it->slot.get() != nullptr))
     {
         // keep the current protocol, only a Protocol Mode write may change it
         return *it;
@@ -189,7 +181,7 @@ ssize_t service::get_report(::bt_conn* conn, const gatt::attribute* attr, uint8_
     LOG_DBG("get report %x, size:%u, offset:%u", std::bit_cast<uint16_t>(props.selector), len,
             offset);
     auto* self = static_cast<service*>(attr->user_data);
-    auto& sess = *self->ensure_session(conn).session;
+    auto& sess = *self->ensure_session(conn).slot.get();
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     // give an empty report if report protocol isn't active
     if (sess.protocol() != hid::protocol::REPORT)
@@ -234,7 +226,7 @@ ssize_t service::set_report(::bt_conn* conn, const gatt::attribute* attr, const 
     auto& conns = self->ensure_session(conn);
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     // report characteristics are only writable in Report Protocol Mode
-    if (conns.session->protocol() != hid::protocol::REPORT)
+    if (conns.slot.get()->protocol() != hid::protocol::REPORT)
     {
         return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
     }
@@ -245,7 +237,7 @@ ssize_t service::set_report(::bt_conn* conn, const gatt::attribute* attr, const 
 ssize_t service::set_report_data(conn_session& conns, hid::report::properties props,
                                  const uint8_t* buf, uint16_t len, uint16_t offset)
 {
-    auto buffer = conns.rx_buffers_[props.selector.type()];
+    auto buffer = conns.slot.rx_buffers[props.selector.type()];
 
     // the data must not exceed report size, nor the provided buffer's size
     auto size = std::min<uint16_t>(buffer.size(), props.size);
@@ -274,8 +266,8 @@ ssize_t service::set_report_data(conn_session& conns, hid::report::properties pr
     // when size is reached, consider report data complete, pass to application
     if ((report_offset + offset + len) >= size)
     {
-        conns.rx_buffers_[props.selector.type()] = {};
-        conns.session->set_report(props.selector.type(), buffer);
+        conns.slot.rx_buffers[props.selector.type()] = {};
+        conns.slot.get()->set_report(props.selector.type(), buffer);
     }
     return static_cast<ssize_t>(len);
 }
@@ -312,8 +304,8 @@ ssize_t service::set_boot_report(::bt_conn* conn, const gatt::attribute* attr, c
     auto it = std::ranges::find_if(self->sessions_, [&](const auto& s) { return s.conn == conn; });
 
     // reject write if boot protocol isn't active
-    if ((it == self->sessions_.end()) or (it->session == nullptr) or
-        (it->session->protocol() != hid::protocol::BOOT))
+    if ((it == self->sessions_.end()) or (it->slot.get() == nullptr) or
+        (it->slot.get()->protocol() != hid::protocol::BOOT))
     {
         return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
     }
@@ -355,19 +347,13 @@ const gatt::attribute* service::input_report_attr(hid::report::id::type id) cons
 c2usb::result service::receive_report(session& sess, const std::span<uint8_t>& data,
                                       report::type type)
 {
-    auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.session == &sess; });
-    conn_session* conns = (it != sessions_.end()) ? &*it : nullptr;
-    if (conns == nullptr)
-    {
-        // race condition at make_session():
-        // session constructor can call before it is added to the sessions_ array
-        conns = starting_;
-    }
-    if (conns == nullptr)
+    // the session being started can call this before it's assigned to its slot
+    auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.slot.accepts(sess); });
+    if (it == sessions_.end())
     {
         return c2usb::result::connection_reset;
     }
-    conns->rx_buffers_[type] = data;
+    it->slot.rx_buffers[type] = data;
     return c2usb::result::ok;
 }
 
@@ -415,7 +401,7 @@ c2usb::result service::send_report(session& sess, const std::span<const uint8_t>
         return c2usb::result::invalid_argument;
     }
 
-    auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.session == &sess; });
+    auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.slot.accepts(sess); });
     if (it == sessions_.end())
     {
         return c2usb::result::connection_reset;
@@ -462,9 +448,9 @@ void service::notify_callback(::bt_conn* conn, const gatt::attribute* attr)
     LOG_DBG("input report %x sent", std::bit_cast<uint16_t>(selector));
 
     if (auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.conn == conn; });
-        (it != sessions_.end()) and (it->session != nullptr))
+        (it != sessions_.end()) and (it->slot.get() != nullptr))
     {
-        it->session->send_report_callback(selector, c2usb::result::ok);
+        it->slot.get()->send_report_callback(selector, c2usb::result::ok);
     }
 }
 
@@ -725,7 +711,7 @@ void service::disconnected(::bt_conn* conn)
     auto it = std::ranges::find_if(sessions_, [&](const auto& s) { return s.conn == conn; });
     if (it != sessions_.end())
     {
-        transport::stop(app_, it->session);
+        transport::stop(app_, it->slot);
         *it = {}; // reset conn_session, setting session and conn to nullptr
     }
 }

@@ -99,10 +99,9 @@ class device : public i2c::slave::module, public ::hid::transport
     i2c::slave& slave() { return slave_; }
 
     ::hid::application& app_;
-    ::hid::session* session_{};
+    session_slot slot_;
     const hid::product_info& pinfo_;
     power_event_delegate power_event_delegate_;
-    reports_receiver rx_buffers_;
     i2c::slave& slave_;
     uint16_t hid_descriptor_reg_;
     uint8_t stage_{};

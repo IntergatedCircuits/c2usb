@@ -30,43 +30,48 @@ device::~device()
     // disable I2C
     slave().unregister_module(*this);
 
-    transport::stop(app_, session_);
+    transport::stop(app_, slot_);
 
     // clear context
     in_queue_.reset();
-    rx_buffers_ = {};
 }
 
 void device::link_reset()
 {
     // reset application
-    transport::stop(app_, session_);
+    transport::stop(app_, slot_);
 
     // clear context
     in_queue_.reset();
-    rx_buffers_ = {};
 
     // send 0 length input report
     queue_input_report(std::span<const uint8_t>());
 }
 
-c2usb::result device::receive_report([[maybe_unused]] session& sess, const std::span<uint8_t>& data,
+c2usb::result device::receive_report(session& sess, const std::span<uint8_t>& data,
                                      report::type type)
 {
     assert(type != report::type::INPUT);
-    if ((rx_buffers_[type].empty()) or (stage_ == 0))
+    if (!slot_.accepts(sess))
+    {
+        return c2usb::result::connection_reset;
+    }
+    if ((slot_.rx_buffers[type].empty()) or (stage_ == 0))
     {
         // save the target buffer for when the transfer is made
-        rx_buffers_[type] = data;
+        slot_.rx_buffers[type] = data;
         return c2usb::result::ok;
     }
     // the previously passed buffer is being used for receiving data
     return c2usb::result::device_or_resource_busy;
 }
 
-c2usb::result device::send_report([[maybe_unused]] session& sess,
-                                  const std::span<const uint8_t>& data)
+c2usb::result device::send_report(session& sess, const std::span<const uint8_t>& data)
 {
+    if (!slot_.accepts(sess))
+    {
+        return c2usb::result::connection_reset;
+    }
     return queue_input_report(data) ? c2usb::result::ok : c2usb::result::device_or_resource_busy;
 }
 
@@ -81,11 +86,11 @@ void device::get_hid_descriptor(descriptor& desc) const
 
 bool device::get_report(report::selector select)
 {
-    if (session_ == nullptr)
+    if (slot_.get() == nullptr)
     {
         return false;
     }
-    auto data = session_->get_report(select, std::span(buffer_).subspan(sizeof(le_uint16_t)));
+    auto data = slot_.get()->get_report(select, std::span(buffer_).subspan(sizeof(le_uint16_t)));
     if (!data.empty())
     {
         auto& report_length = *get_buffer<le_uint16_t>();
@@ -124,17 +129,17 @@ bool device::get_command(const std::span<const uint8_t>& command_data)
 
 #if CONFIG_C2USB_I2C_HID_FULL_COMMAND_SUPPORT
     case opcode::GET_IDLE:
-        if (session_ != nullptr)
+        if (slot_.get() != nullptr)
         {
-            send_short_data(static_cast<uint16_t>(session_->get_idle(cmd.report_id())));
+            send_short_data(static_cast<uint16_t>(slot_.get()->get_idle(cmd.report_id())));
             return true;
         }
         return false;
 
     case opcode::GET_PROTOCOL:
-        if (session_ != nullptr)
+        if (slot_.get() != nullptr)
         {
-            send_short_data(static_cast<uint16_t>(session_->protocol()));
+            send_short_data(static_cast<uint16_t>(slot_.get()->protocol()));
             return true;
         }
         return false;
@@ -249,7 +254,7 @@ bool device::on_start(i2c::direction dir, size_t data_length)
         {
             // first part of the transfer, receive register / command
             stage_ = 1;
-            slave().receive(buffer_, rx_buffers_.largest());
+            slave().receive(buffer_, slot_.rx_buffers.largest());
             success = true;
         }
     }
@@ -283,7 +288,7 @@ bool device::set_report(report::type type, const std::span<const uint8_t>& data)
 {
     uint16_t length = get_u16(data.data());
     size_t report_length = length - sizeof(length);
-    auto& output_buffer = rx_buffers_[type];
+    auto& output_buffer = slot_.rx_buffers[type];
 
     // check length validity
     if ((data.size() == length) and (report_length <= output_buffer.size()))
@@ -308,9 +313,9 @@ bool device::set_report(report::type type, const std::span<const uint8_t>& data)
         output_buffer = {};
 
         // pass it to the app
-        if (session_ != nullptr)
+        if (slot_.get() != nullptr)
         {
-            session_->set_report(type, report);
+            slot_.get()->set_report(type, report);
 
             return true;
         }
@@ -379,9 +384,9 @@ bool device::set_command(const std::span<const uint8_t>& command_data)
     switch (cmd.opcode())
     {
     case opcode::SET_IDLE:
-        if (session_ != nullptr)
+        if (slot_.get() != nullptr)
         {
-            return session_->set_idle(cmd.report_id(), value);
+            return slot_.get()->set_idle(cmd.report_id(), value);
         }
         return false;
 
@@ -394,7 +399,7 @@ bool device::set_command(const std::span<const uint8_t>& command_data)
         {
             return false;
         }
-        transport::start(app_, session_,
+        transport::start(app_, slot_,
                          {.transport = this,
                           .channel = channel::I2C,
                           .boot_protocol = CONFIG_C2USB_I2C_HID_BOOT_MODE});
@@ -445,15 +450,15 @@ void device::process_input_complete(size_t data_length)
 #if !CONFIG_C2USB_I2C_HID_FULL_COMMAND_SUPPORT
             // completed reset, initialize application
             transport::start(
-                app_, session_,
+                app_, slot_,
                 {.transport = this, .channel = channel::I2C, .boot_protocol = boot::mode::NONE});
 #endif
         }
-        else if (session_ != nullptr)
+        else if (slot_.get() != nullptr)
         {
             auto selector = report::selector(
                 report::type::INPUT, app_.report_info().report_id_present ? input_data.front() : 0);
-            session_->send_report_callback(selector, c2usb::result::ok);
+            slot_.get()->send_report_callback(selector, c2usb::result::ok);
         }
     }
     else if (in_queue_.has_value())
@@ -472,7 +477,7 @@ void device::process_reply_complete([[maybe_unused]] size_t data_length)
     {
         // initialize applications
         transport::start(
-            app_, session_,
+            app_, slot_,
             {.transport = this, .channel = channel::I2C, .boot_protocol = boot::mode::NONE});
     }
 #endif

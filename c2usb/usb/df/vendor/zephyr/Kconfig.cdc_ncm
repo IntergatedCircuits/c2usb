@@ -16,3 +16,11 @@ module-str = c2usb CDC NCM Ethernet adapter
 source "subsys/logging/Kconfig.template.log_config"
 
 endif # C2USB_CDC_NCM_ETHERNET
+
+# The adapter's send blocks until the host has room for the packet.
+# Without a TX thread, every sender calls it directly while holding the interface's TX lock,
+# including network stack work on the system workqueue (e.g. IPv6 DAD, ARP),
+# which then stalls everything else on the system workqueue until the host reads.
+# Same as Zephyr's own CDC NCM class (see zephyrproject-rtos/zephyr#103442).
+configdefault NET_TC_TX_COUNT
+    default 1 if C2USB_CDC_NCM_ETHERNET

@@ -1194,6 +1194,7 @@ usb::df::ep_handle udc_mac::ep_open(const usb::df::config::endpoint& ep)
     assert(info.owner == nullptr);
     info.owner = (void*)(&ep);
     busy_flags_.clear(ep.address());
+    stall_flags_.clear(ep.address());
     return eph;
 }
 

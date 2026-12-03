@@ -123,6 +123,9 @@ class mac : public polymorphic
     virtual void init([[maybe_unused]] const usb::speeds& speeds) {}
     virtual void deinit() {}
     virtual bool set_attached(bool attached) { return attached; }
+    /// @brief  The subclass calls this in the MAC context after stop() detached the controller:
+    ///         the host forgets the device, so it's deconfigured.
+    void detached();
     virtual result signal_remote_wakeup() { return result::operation_not_supported; }
 
     [[nodiscard]] bool is_set_address_message() const;
@@ -194,6 +197,8 @@ class mac : public polymorphic
     std::atomic<power::state> power_state_;
     // the application's intent, set before acting on it, so the USB thread follows it
     std::atomic<bool> active_{};
+    // start() or stop() is running, only to detect overlapping calls
+    std::atomic<bool> transitioning_{};
     config::view active_config_;
     device* dev_if_{};
 };

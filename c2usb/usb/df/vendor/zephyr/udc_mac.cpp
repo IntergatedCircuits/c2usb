@@ -170,7 +170,7 @@ void udc_mac::register_slot(usb::power::state power_state)
             {
                 levels |= evt::VBUS;
             }
-            post_bus_levels(levels, evt::LEVELS | evt::EDGES, false);
+            post_bus_levels(levels, evt::LEVELS | evt::DETACHED | evt::EDGES, false);
             return;
         }
     }
@@ -179,7 +179,7 @@ void udc_mac::register_slot(usb::power::state power_state)
 
 void udc_mac::unregister_slot()
 {
-    events().clear((evt::LEVELS | evt::EDGES) << slot_shift());
+    events().clear((evt::LEVELS | evt::DETACHED | evt::EDGES) << slot_shift());
     udc_mac* expected = this;
     [[maybe_unused]] bool removed = mac_slots[slot_].compare_exchange_strong(expected, nullptr);
     assert(removed);
@@ -408,19 +408,33 @@ void udc_mac::process_events(uint32_t events)
         // sets L0 while the bus might be suspended since.
         apply_bus_levels();
     }
+    if (not active() and not udc_is_enabled(dev_))
+    {
+        // Reported at the end of the pass, so the callbacks the detach caused have all run.
+        // A disabled controller is also deconfigured: apply_bus_levels() deconfigures after
+        // disabling, and the power loss deconfigures with L3_OFF.
+        // Only stop() clears active(), and open() can't be called while it waits, so this
+        // can't be a pass that predates the stop() and leaves the device attached.
+        post_bus_levels(evt::DETACHED, evt::DETACHED, false);
+    }
 }
 
 void udc_mac::apply_bus_levels()
 {
     const uint32_t levels = events().get() >> slot_shift();
+    // powering off is done by the power loss, in order with the transfers
+    if ((power_state() == power::state::L3_OFF) and ((levels & evt::VBUS) != 0))
+    {
+        set_power_state(power::state::L2_SUSPEND);
+    }
+    update_attachment();
+    if (not udc_is_enabled(dev_))
+    {
+        // the device is deconfigured before it's suspended, in case it was detached by stop()
+        detached();
+    }
     if (power_state() == power::state::L3_OFF)
     {
-        // powering off is done by the power loss, in order with the transfers
-        if ((levels & evt::VBUS) != 0)
-        {
-            set_power_state(power::state::L2_SUSPEND);
-            set_attached(active());
-        }
         return;
     }
     // a detached device is suspended
@@ -435,7 +449,8 @@ void udc_mac::process_resets(uint8_t resets)
         // supersedes the bus reset, the device returns to its default state when powered off
         if (udc_is_enabled(dev_))
         {
-            // not set_attached(), as there is no suspend before power off
+            // not update_attachment(), as there is no suspend before power off;
+            // it runs in apply_bus_levels() after the FIFO, and reports the detach
             disable();
         }
         set_power_state(power::state::L3_OFF);
@@ -477,6 +492,14 @@ bool udc_mac::process_ordered_events()
         if (power_state() == power::state::L3_OFF) [[unlikely]]
         {
             LOG_DBG("EP %x event while bus off", udc_get_buf_info(buf)->ep);
+            discard_ep_event(buf);
+            continue;
+        }
+        if ((endpoint::address(udc_get_buf_info(buf)->ep).number() == 0) and
+            not udc_is_enabled(dev_)) [[unlikely]]
+        {
+            // the host is gone with the detach, so is the control transfer
+            LOG_DBG("EP %x event while detached", udc_get_buf_info(buf)->ep);
             discard_ep_event(buf);
             continue;
         }
@@ -542,46 +565,66 @@ void udc_mac::disable()
     assert(ret == 0 and "Failed to disable UDC");
 }
 
-bool udc_mac::set_attached(bool attached)
+void udc_mac::enable()
 {
-    if (attached == udc_is_enabled(dev_))
+    if constexpr (not udc_managed_ctrl)
     {
-        return attached;
-    }
-    if (attached)
-    {
-        if (power_state() == power::state::L3_OFF)
-        {
-            // attached when VBUS is reported, as the device is active()
-            return false;
-        }
-        if constexpr (not udc_managed_ctrl)
-        {
-            bool start_setup = udc_ep_queue_is_empty(dev_, USB_CONTROL_EP_OUT);
+        bool start_setup = udc_ep_queue_is_empty(dev_, USB_CONTROL_EP_OUT);
 
-            [[maybe_unused]] auto ret = udc_enable(dev_);
-            assert(ret == 0 and "Failed to enable UDC");
+        [[maybe_unused]] auto ret = udc_enable(dev_);
+        assert(ret == 0 and "Failed to enable UDC");
 
-            if (start_setup)
-            {
-                ctrl_setup();
-            }
-        }
-        else
+        if (start_setup)
         {
-            [[maybe_unused]] auto ret = udc_enable(dev_);
-            assert(ret == 0 and "Failed to enable UDC");
+            ctrl_setup();
         }
     }
     else
     {
-        disable();
-
-        // Without the pull-up the host sees a disconnect, and the controller is off, so no
-        // bus event reports it. A detached device is suspended, the c2usb thread applies it.
-        post_bus_levels(evt::SUSPENDED, evt::SUSPENDED);
+        [[maybe_unused]] auto ret = udc_enable(dev_);
+        assert(ret == 0 and "Failed to enable UDC");
     }
-    return udc_is_enabled(dev_);
+}
+
+void udc_mac::update_attachment()
+{
+    assert(in_usb_thread());
+    // without VBUS the device stays detached, it's attached when VBUS is reported
+    const bool attach = active() and (power_state() != power::state::L3_OFF);
+    if (attach != udc_is_enabled(dev_))
+    {
+        if (attach)
+        {
+            enable();
+        }
+        else
+        {
+            disable();
+            // Without the pull-up the host sees a disconnect, and the controller is off, so no
+            // bus event reports it. A detached device is suspended, the caller applies it.
+            post_bus_levels(evt::SUSPENDED, evt::SUSPENDED, false);
+        }
+    }
+}
+
+bool udc_mac::set_attached(bool attached)
+{
+    // The c2usb thread can't wait for itself, and can't deinitialize the function whose callback
+    // calls this. See device::close().
+    assert(not in_usb_thread() and not k_is_in_isr());
+    // The c2usb thread applies active(), which the caller has already published.
+    if (attached)
+    {
+        // completes asynchronously, as it waits for VBUS anyway
+        post_bus_levels(0, 0);
+        return true;
+    }
+    // Detaching must complete before returning, as deinit() can only shut down a disabled
+    // controller, and no function callback may follow.
+    events().clear(evt::DETACHED << slot_shift());
+    post_bus_levels(0, 0);
+    std::ignore = events().shared_wait_any(evt::DETACHED << slot_shift());
+    return false;
 }
 
 usb::result udc_mac::signal_remote_wakeup()

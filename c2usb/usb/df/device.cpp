@@ -31,6 +31,14 @@ void device::on_power_state_change(usb::power::state new_state)
     }
 }
 
+void device::on_detach()
+{
+    if (configured())
+    {
+        set_configuration({}, event::NONE);
+    }
+}
+
 void device::on_bus_reset(event ev)
 {
     if (configured())

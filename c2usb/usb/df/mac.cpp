@@ -22,15 +22,20 @@ void mac::deinit([[maybe_unused]] device& dev_if)
 
 void mac::start()
 {
+    [[maybe_unused]] const bool overlapping = transitioning_.exchange(true);
+    assert(not overlapping and "start() and stop() must not be called concurrently");
     // the intent is published first, so that a VBUS event processed meanwhile attaches
     if (not active_.exchange(true))
     {
         set_attached(true);
     }
+    transitioning_.store(false);
 }
 
 void mac::stop()
 {
+    [[maybe_unused]] const bool overlapping = transitioning_.exchange(true);
+    assert(not overlapping and "start() and stop() must not be called concurrently");
     // the intent is published first, so that a VBUS event processed meanwhile doesn't attach
     if (active_.exchange(false))
     {
@@ -38,6 +43,13 @@ void mac::stop()
         // the host forgets the device on detach, a new connection starts without remote wakeup
         set_remote_wakeup(false);
     }
+    transitioning_.store(false);
+}
+
+void mac::detached()
+{
+    assert(dev_if_ != nullptr);
+    dev_if_->on_detach();
 }
 
 void mac::bus_reset()

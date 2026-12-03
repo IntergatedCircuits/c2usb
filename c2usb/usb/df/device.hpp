@@ -61,7 +61,29 @@ class device : public polymorphic
     [[nodiscard]] static constexpr version usb_spec_version() { return {"2.0.1"}; }
     [[nodiscard]] usb::speeds speeds() const { return speeds_; }
 
+    /// @brief  Attaches the device to the bus.
+    /// @remark open() and close() (and the destructor, which closes) must be called from
+    ///         application threads only, not from callbacks or ISRs, and not concurrently.
+    ///         The timing depends on the MAC:
+    ///         - Zephyr UDC MAC: attaches asynchronously, in the c2usb thread, when the device
+    ///           is powered. If the UDC driver can detect VBUS, and
+    ///           CONFIG_C2USB_UDC_MAC_INITIAL_POWER_OFF is set, it starts unpowered and waits for
+    ///           VBUS to be reported. Otherwise VBUS is assumed to be present, and it attaches in
+    ///           the next pass. A driver that detects VBUS keeps it detached after a VBUS removal
+    ///           until VBUS is reported again.
+    ///         - MCUX MAC: attaches before returning.
     void open() { mac_.start(); }
+    /// @brief  Detaches the device from the bus.
+    /// @remark See open() for the calling rules. The behavior depends on the MAC:
+    ///         - Zephyr UDC MAC: the device is also deconfigured, as the host forgets it.
+    ///           Blocks until the c2usb thread has finished the pass that applied it, so the
+    ///           callbacks it causes have run: the transfer callbacks still queued, the
+    ///           functions' deinit (cancelling their transfers), and the power events.
+    ///           Afterwards no function callback runs until open(), only the power event
+    ///           delegate, on VBUS changes if the UDC driver detects them.
+    ///           Don't call it while holding a lock that callbacks take.
+    ///         - MCUX MAC: only stops the controller before returning, the device stays
+    ///           configured, and the functions aren't notified.
     void close() { mac_.stop(); }
     [[nodiscard]] bool is_open() const { return mac_.active(); }
 
@@ -146,6 +168,7 @@ class device : public polymorphic
 
     void on_power_state_change(power::state new_state);
     void on_bus_reset(event ev);
+    void on_detach();
     void on_control_setup(message& msg);
     void on_control_data(message& msg);
 

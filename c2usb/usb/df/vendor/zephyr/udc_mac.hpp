@@ -55,6 +55,9 @@ class udc_mac : public df::mac
         static constexpr uint32_t VBUS = 1U << 4;
         static constexpr uint32_t SUSPENDED = 1U << 5;
         static constexpr uint32_t LEVELS = VBUS | SUSPENDED;
+        // detached and deconfigured, set by the c2usb thread at the end of its pass,
+        // for the thread waiting in stop()
+        static constexpr uint32_t DETACHED = 1U << 6;
 
         // each MAC has a group of this many bits in the event group
         static constexpr unsigned SLOT_WIDTH = 8;
@@ -116,6 +119,10 @@ class udc_mac : public df::mac
     void ctrl_status(usb::direction dir);
     void ctrl_stall(::net_buf* buf, usb::direction dir);
     bool set_attached(bool attached) override;
+    /// @brief  Enables or disables the controller as active() and the power state require.
+    ///         Only the c2usb thread changes the attachment, so the decision is never stale.
+    void update_attachment();
+    void enable();
     void disable();
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;

@@ -5,6 +5,7 @@ How to build and run:
 west twister -T usb/device_virtual -p native_sim/native/64 -v
 west twister -T usb/cdc_ncm_virtual -p native_sim/native/64 -v
 west twister -T usb/endpoint_virtual -p native_sim/native/64 -v
+west twister -T usb/power_virtual -p native_sim/native/64 -v
 ```
 
 The USB test suites share their board files: each suite's `boards` folder is a symlink to `usb/common/boards`.

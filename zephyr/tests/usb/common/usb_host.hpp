@@ -180,6 +180,27 @@ struct host : ::usbh_context
     static int bus_suspend() { return uhc_bus_suspend(instance()->dev); }
     static int bus_resume() { return uhc_bus_resume(instance()->dev); }
     static int sof_enable() { return uhc_sof_enable(instance()->dev); }
+    /// @brief The virtual controller reports its enabling to the device as VBUS_READY,
+    ///        and its disabling as VBUS_REMOVED.
+    static int vbus(bool on)
+    {
+        return on ? usbh_enable(instance()) : usbh_disable(instance());
+    }
+
+    /// @brief Waits until the host has no device: it saw the device detach.
+    static bool wait_for_removal(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))
+    {
+        using namespace ::zephyr;
+        for (auto start = tick_timer::now(); tick_timer::now() - start < timeout;)
+        {
+            if (usbh_device_get_any(instance()) == nullptr)
+            {
+                return true;
+            }
+            this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    }
 
     static device*
     wait_for_device(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))

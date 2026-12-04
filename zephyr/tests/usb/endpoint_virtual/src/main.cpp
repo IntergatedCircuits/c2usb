@@ -13,6 +13,7 @@
 #include <cstring>
 #include <span>
 #include <initializer_list>
+#include <optional>
 #include <string_view>
 
 #include <usb/df/config_factory.hpp>
@@ -44,12 +45,33 @@ enum class op : uint8_t
     NONE,
     SEND,      // send the current text on the IN endpoint
     RECEIVE,   // receive on the OUT endpoint
-    CANCEL_IN, // cancel the IN transfer
-    CANCEL_OUT // cancel the OUT transfer
+    CANCEL_IN,   // cancel the IN transfer
+    CANCEL_OUT,  // cancel the OUT transfer
+    STALL_IN,    // halt the IN endpoint
+    STALL_OUT,   // halt the OUT endpoint
+    UNSTALL_IN,  // clear the IN endpoint halt
+    UNSTALL_OUT, // clear the OUT endpoint halt
 };
 constexpr size_t MAX_OPS = 4;
 using op_results = std::array<int16_t, MAX_OPS>;
 constexpr uint8_t VENDOR_RUN_OPS = 1;
+// control OUT data received into a target that isn't a whole number of packets
+constexpr uint8_t VENDOR_WRITE_TARGET = 2;
+// reads back the target of VENDOR_WRITE_TARGET, with the guard bytes after it
+constexpr uint8_t VENDOR_READ_TARGET = 3;
+constexpr size_t TARGET_SIZE = 5;
+constexpr uint8_t TARGET_GUARD = 0xa5;
+using target_area = std::array<uint8_t, 16>;
+// control OUT data into a large target outside the control buffer, wValue is the size
+constexpr uint8_t VENDOR_WRITE_LARGE = 4;
+// reads back the sum of the large target's received bytes, and whether its guard is intact
+constexpr uint8_t VENDOR_READ_LARGE = 5;
+constexpr size_t LARGE_MAX = 1024;
+struct large_result
+{
+    uint32_t sum;
+    uint32_t guard_ok;
+};
 
 constexpr int16_t NOT_ATTEMPTED = 1;
 const int16_t CONNECTION_RESET = int16_t(usb::result(usb::result::connection_reset).to_int());
@@ -103,6 +125,8 @@ class endpoint_test_function : public usb::df::named_function
     }
     /// @brief When set, the cancellation callbacks start a new transfer on their endpoint.
     void set_resubmit_on_cancel(bool resubmit) { resubmit_on_cancel_ = resubmit; }
+    /// @brief When set, the cancellation callbacks close their endpoint (again).
+    void set_close_on_cancel(bool close) { close_on_cancel_ = close; }
     /// @brief The next successful IN completion blocks the c2usb thread, until @ref unblock()
     ///        runs the operations in it.
     void block_next_in_completion() { block_in_ = true; }
@@ -134,6 +158,7 @@ class endpoint_test_function : public usb::df::named_function
     {
         caller_thread_ = nullptr;
         resubmit_on_cancel_ = false;
+        close_on_cancel_ = false;
         block_in_ = false;
         unblock_ops_ = {};
     }
@@ -152,6 +177,14 @@ class endpoint_test_function : public usb::df::named_function
             return int16_t(cancel_ep(ephs_[1]).to_int());
         case op::CANCEL_OUT:
             return int16_t(cancel_ep(ephs_[0]).to_int());
+        case op::STALL_IN:
+            return int16_t(stall_ep(ephs_[1], true).to_int());
+        case op::STALL_OUT:
+            return int16_t(stall_ep(ephs_[0], true).to_int());
+        case op::UNSTALL_IN:
+            return int16_t(stall_ep(ephs_[1], false).to_int());
+        case op::UNSTALL_OUT:
+            return int16_t(stall_ep(ephs_[0], false).to_int());
         default:
             return 0;
         }
@@ -194,6 +227,39 @@ class endpoint_test_function : public usb::df::named_function
                                [[maybe_unused]] const usb::df::config::interface& iface) override
     {
         const auto& req = msg.request();
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_WRITE_TARGET) and (req.direction() == usb::direction::OUT) and
+            (req.wLength == TARGET_SIZE))
+        {
+            target_.fill(TARGET_GUARD);
+            return msg.receive_data(std::span<uint8_t>(target_.data(), TARGET_SIZE));
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_READ_TARGET) and (req.direction() == usb::direction::IN))
+        {
+            return msg.send(target_);
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_WRITE_LARGE) and (req.direction() == usb::direction::OUT) and
+            (req.wLength == uint16_t(req.wValue)) and (req.wLength <= LARGE_MAX))
+        {
+            large_size_ = req.wLength;
+            large_.fill(TARGET_GUARD);
+            return msg.receive_data(std::span<uint8_t>(large_.data(), large_size_));
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_READ_LARGE) and (req.direction() == usb::direction::IN))
+        {
+            // sent from a member: the data stage runs after this returns
+            large_result_ = {};
+            for (size_t i = 0; i < large_size_; ++i)
+            {
+                large_result_.sum += large_[i];
+            }
+            large_result_.guard_ok = std::all_of(large_.begin() + large_size_, large_.end(),
+                                                 [](uint8_t b) { return b == TARGET_GUARD; });
+            return msg.send(large_result_);
+        }
         if ((req.type() != usb::control::request::type::VENDOR) or (req.code() != VENDOR_RUN_OPS) or
             (req.direction() != usb::direction::IN) or (req.wLength < sizeof(results_)))
         {
@@ -220,6 +286,13 @@ class endpoint_test_function : public usb::df::named_function
         if (xfer.cancelled() and resubmit_on_cancel_)
         {
             c.resubmit = run(c.in ? op::SEND : op::RECEIVE);
+        }
+        if (xfer.cancelled() and close_on_cancel_)
+        {
+            // a copy, the closing in progress resets the member
+            auto eph = xfer.endpoint();
+            close_ep(eph);
+            c.resubmit = 0;
         }
         LOG_DBG("%s completion: %d, %u bytes", c.in ? "IN" : "OUT", c.result, c.size);
         if (k_msgq_put(&completions, &c, K_NO_WAIT) != 0)
@@ -251,6 +324,11 @@ class endpoint_test_function : public usb::df::named_function
     zephyr::binary_semaphore unblocked_{0};
     std::array<op, MAX_OPS> unblock_ops_{};
     op_results unblock_results_{};
+    alignas(4) target_area target_{};
+    std::array<uint8_t, LARGE_MAX + 16> large_{};
+    size_t large_size_{};
+    large_result large_result_{};
+    bool close_on_cancel_{};
 };
 
 endpoint_test_function& test_function()
@@ -381,6 +459,33 @@ void host_read_expect(std::string_view text)
 void reconfigure()
 {
     zassert_true(host_device->set_configuration(1), "Failed to set configuration");
+}
+
+bool host_halt(usb::endpoint::address addr, bool halt)
+{
+    using namespace usb::standard::endpoint;
+    return host_device->control_out(
+        {halt ? SET_FEATURE : CLEAR_FEATURE, uint16_t(feature::HALT), uint8_t(addr)});
+}
+
+/// @brief GET_STATUS(endpoint): the halt bit, or -1 if the request fails.
+int host_halted(usb::endpoint::address addr)
+{
+    using namespace usb::standard::endpoint;
+    auto status = host_device->control_in<uint16_t>({GET_STATUS, 0, uint8_t(addr), 2});
+    if (not status.exact_size())
+    {
+        return -1;
+    }
+    return **status & 1;
+}
+
+int host_read_error()
+{
+    std::array<uint8_t, 64> data{};
+    size_t transferred = 0;
+    return usb::test::bulk_transfer(host_device, uint8_t(BULK_IN), std::span<uint8_t>(data),
+                                    transferred, 300ms);
 }
 
 } // namespace
@@ -553,6 +658,274 @@ ZTEST(c2usb_usb_endpoint_virtual, test_cancel_from_other_thread_after_completion
     expect_no_completion("of the transfers that completed before the cancellation");
 }
 
+ZTEST(c2usb_usb_endpoint_virtual, test_send_while_busy)
+{
+    test_function().set_text("first");
+    auto results = run_ops({op::SEND, op::SEND});
+    zassert_equal(results[0], 0, "First send failed: %d", results[0]);
+    zassert_equal(results[1], int16_t(usb::result(usb::result::device_or_resource_busy).to_int()),
+                  "Second send while busy: %d", results[1]);
+    host_read_expect("first");
+    expect_completion(true, "first");
+    expect_no_completion("after the one send");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_receive_while_busy)
+{
+    // the receive armed by test_before() is pending
+    auto results = run_ops({op::RECEIVE});
+    zassert_equal(results[0], int16_t(usb::result(usb::result::device_or_resource_busy).to_int()),
+                  "Second receive while busy: %d", results[0]);
+    host_write("one");
+    expect_completion(false, "one");
+    expect_no_completion("after the one receive");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_zero_length_send)
+{
+    test_function().set_text("");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("");
+    expect_completion(true, "");
+    expect_no_completion("after the zero length send");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_host_halt_cancels_pending_send)
+{
+    test_function().set_text("halted");
+    expect_ok(run_ops({op::SEND}));
+    zassert_true(host_halt(BULK_IN, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    auto c = expect_cancelled(true);
+    zassert_true(c.text() == "halted", "Unexpected cancelled transfer data");
+    expect_no_completion("after the halt");
+    zassert_equal(host_halted(BULK_IN), 1, "Endpoint isn't reported halted");
+    zassert_equal(host_halted(BULK_OUT), 0, "Other endpoint is reported halted");
+
+    zassert_true(host_halt(BULK_IN, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed");
+    zassert_equal(host_halted(BULK_IN), 0, "Endpoint is still reported halted");
+    test_function().set_text("cleared");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("cleared");
+    expect_completion(true, "cleared");
+    expect_no_completion("after the send");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_host_halt_cancels_pending_receive)
+{
+    zassert_true(host_halt(BULK_OUT, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    expect_cancelled(false);
+    expect_no_completion("after the halt");
+    zassert_equal(host_halted(BULK_OUT), 1, "Endpoint isn't reported halted");
+
+    zassert_true(host_halt(BULK_OUT, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed");
+    expect_ok(run_ops({op::RECEIVE}));
+    host_write("after-halt");
+    expect_completion(false, "after-halt");
+    expect_no_completion("after the receive");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_host_halt_idle_endpoint)
+{
+    zassert_true(host_halt(BULK_IN, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    expect_no_completion("of the idle endpoint");
+    zassert_equal(host_halted(BULK_IN), 1, "Endpoint isn't reported halted");
+    // halting again is no change
+    zassert_true(host_halt(BULK_IN, true), "SET_FEATURE(ENDPOINT_HALT) failed again");
+    zassert_equal(host_halted(BULK_IN), 1, "Endpoint isn't reported halted");
+    zassert_true(host_halt(BULK_IN, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed");
+    zassert_true(host_halt(BULK_IN, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed again");
+    zassert_equal(host_halted(BULK_IN), 0, "Endpoint is still reported halted");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_function_stall_cancels_pending_send)
+{
+    test_function().set_text("stalled");
+    expect_ok(run_ops({op::SEND, op::STALL_IN}));
+    expect_cancelled(true);
+    expect_no_completion("after the stall");
+    zassert_equal(host_halted(BULK_IN), 1, "Endpoint isn't reported halted");
+    zassert_not_equal(host_read_error(), 0, "Bulk IN read succeeded on a halted endpoint");
+
+    // the host clears it
+    zassert_true(host_halt(BULK_IN, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed");
+    zassert_equal(host_halted(BULK_IN), 0, "Endpoint is still reported halted");
+    test_function().set_text("resumed");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("resumed");
+    expect_completion(true, "resumed");
+    expect_no_completion("after the send");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_function_stall_cancels_pending_receive)
+{
+    expect_ok(run_ops({op::STALL_OUT}));
+    expect_cancelled(false);
+    expect_no_completion("after the stall");
+    zassert_equal(host_halted(BULK_OUT), 1, "Endpoint isn't reported halted");
+
+    // the function clears it
+    expect_ok(run_ops({op::UNSTALL_OUT, op::RECEIVE}));
+    zassert_equal(host_halted(BULK_OUT), 0, "Endpoint is still reported halted");
+    host_write("unstalled");
+    expect_completion(false, "unstalled");
+    expect_no_completion("after the receive");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_halt_cleared_by_set_configuration)
+{
+    // USB 2.0 9.1.1.5: configuring the device clears the halt of its endpoints
+    zassert_true(host_halt(BULK_IN, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    zassert_true(host_halt(BULK_OUT, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    expect_cancelled(false);
+    reconfigure();
+    expect_no_completion("of the reconfiguration");
+    zassert_equal(host_halted(BULK_IN), 0, "IN endpoint is still reported halted");
+    zassert_equal(host_halted(BULK_OUT), 0, "OUT endpoint is still reported halted");
+
+    // and they work
+    host_write("reconfigured");
+    expect_completion(false, "reconfigured");
+    test_function().set_text("fresh");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("fresh");
+    expect_completion(true, "fresh");
+    expect_no_completion("after the transfers");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_endpoint_requests)
+{
+    zassert_equal(host_halted(usb::endpoint::address(0x00)), 0, "EP0 OUT is reported halted");
+    zassert_equal(host_halted(usb::endpoint::address(0x80)), 0, "EP0 IN is reported halted");
+    // EP0 can't be halted by the host, and no endpoint 5 exists
+    zassert_false(host_halt(usb::endpoint::address(0x80), true), "EP0 halt accepted");
+    zassert_equal(host_halted(usb::endpoint::address(0x05)), -1, "Unknown endpoint has a status");
+    zassert_false(host_halt(usb::endpoint::address(0x85), true), "Unknown endpoint halted");
+    // the control pipe recovers from each refusal
+    sync_usb_thread();
+    expect_no_completion("of the control requests");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_rejected_request_recovers)
+{
+    const usb::control::request unknown{usb::direction::IN,
+                                        usb::control::request::type::VENDOR,
+                                        usb::control::request::recipient::INTERFACE,
+                                        0x7f,
+                                        0,
+                                        0,
+                                        4};
+    zassert_false(host_device->control_in<uint32_t>(unknown).has_data(),
+                  "Unknown request accepted");
+    zassert_false(host_device->control_out({usb::direction::OUT,
+                                            usb::control::request::type::VENDOR,
+                                            usb::control::request::recipient::INTERFACE, 0x7f, 0,
+                                            0, 0}),
+                  "Unknown request accepted");
+    test_function().set_text("still-ok");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("still-ok");
+    expect_completion(true, "still-ok");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_out_partial_packet)
+{
+    // the data stage is shorter than a packet, and the target is that short as well:
+    // nothing may be written past it
+    const std::array<uint8_t, TARGET_SIZE> data{1, 2, 3, 4, 5};
+    zassert_true(host_device->control_out({usb::direction::OUT,
+                                           usb::control::request::type::VENDOR,
+                                           usb::control::request::recipient::INTERFACE,
+                                           VENDOR_WRITE_TARGET, 0, 0, TARGET_SIZE},
+                                          data),
+                 "Control OUT failed");
+    auto area = host_device->control_in<target_area>({usb::direction::IN,
+                                                      usb::control::request::type::VENDOR,
+                                                      usb::control::request::recipient::INTERFACE,
+                                                      VENDOR_READ_TARGET, 0, 0,
+                                                      sizeof(target_area)});
+    zassert_true(area.exact_size(), "Control IN failed");
+    zassert_mem_equal(area->data(), data.data(), data.size(), "Received data differs");
+    for (size_t i = TARGET_SIZE; i < area->size(); ++i)
+    {
+        zassert_equal((**area)[i], TARGET_GUARD, "Byte %u past the target overwritten", unsigned(i));
+    }
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_close_again_from_cancellation_callback)
+{
+    test_function().set_text("closing");
+    expect_ok(run_ops({op::SEND}));
+    test_function().set_close_on_cancel(true);
+    reconfigure();
+    test_function().set_close_on_cancel(false);
+    // closing again from the callback has no effect, each transfer is cancelled once
+    auto out = expect_cancelled(false);
+    zassert_equal(out.resubmit, 0, "Didn't close again");
+    auto in = expect_cancelled(true);
+    zassert_equal(in.resubmit, 0, "Didn't close again");
+    expect_no_completion("after the cancelled transfers");
+
+    host_write("reopened");
+    expect_completion(false, "reopened");
+}
+
+/// @brief Writes size bytes of control OUT data into the large target, returns its result.
+static std::optional<large_result> write_large(uint16_t size)
+{
+    std::array<uint8_t, LARGE_MAX> data{};
+    uint32_t sum = 0;
+    for (size_t i = 0; i < size; ++i)
+    {
+        data[i] = uint8_t(i * 7 + 1);
+        sum += data[i];
+    }
+    const usb::control::request req{usb::direction::OUT, usb::control::request::type::VENDOR,
+                                    usb::control::request::recipient::INTERFACE,
+                                    VENDOR_WRITE_LARGE, size, 0, size};
+    // the helper sends sizeof(T), so the data goes through a span-sized buffer
+    auto* buf = usbh_xfer_buf_alloc(host_device, size);
+    zassert_not_null(buf);
+    std::memcpy(buf->data, data.data(), size);
+    buf->len = size;
+    host_device->lock();
+    int err = usbh_req_setup(host_device, req.bmRequestType, req.bRequest, req.wValue,
+                             req.wIndex, req.wLength, buf);
+    host_device->unlock();
+    usbh_xfer_buf_free(host_device, buf);
+    if (err != 0)
+    {
+        return std::nullopt;
+    }
+    auto result = host_device->control_in<large_result>(
+        {usb::direction::IN, usb::control::request::type::VENDOR,
+         usb::control::request::recipient::INTERFACE, VENDOR_READ_LARGE, 0, 0,
+         sizeof(large_result)});
+    zassert_true(result.exact_size(), "Reading back failed");
+    zassert_equal(result->sum, sum, "Received data differs");
+    return **result;
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_out_whole_packets_beyond_control_buffer)
+{
+    // a whole number of packets is received in the target directly, its size doesn't matter
+    auto r = write_large(960);
+    zassert_true(r.has_value(), "Control OUT of whole packets failed");
+    zassert_true(r->guard_ok, "Written past the target");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_out_partial_packet_beyond_control_buffer)
+{
+    // a partial last packet must be received through the control buffer (about 650 bytes from
+    // the 1024 byte UDC pool), which is too small:
+    // the request is refused, and the target untouched
+    auto r = write_large(1000);
+    zassert_false(r.has_value(), "Control OUT accepted that the control buffer can't take");
+    // the control pipe recovers
+    r = write_large(100);
+    zassert_true(r.has_value(), "Control OUT after the refusal failed");
+    zassert_true(r->guard_ok, "Written past the target");
+}
+
 static void* test_setup()
 {
     zassert_equal(usb::test::host::start(), 0, "Failed to start USB host");
@@ -579,6 +952,8 @@ static void test_before(void*)
 {
     // start every test with an idle IN endpoint, a pending receive, and no recorded completion
     test_function().reset();
+    // and no halted endpoint
+    expect_ok(run_ops({op::UNSTALL_IN, op::UNSTALL_OUT}));
     expect_ok(run_ops({op::CANCEL_IN, op::CANCEL_OUT, op::RECEIVE}));
     k_msgq_purge(&completions);
 }

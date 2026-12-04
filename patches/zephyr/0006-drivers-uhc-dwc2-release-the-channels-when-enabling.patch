@@ -1,0 +1,39 @@
+From: Benedek Kupper <kupper.benedek@gmail.com>
+Date: Fri, 4 Dec 2026 05:54:37 +0100
+Subject: [PATCH] drivers: uhc: dwc2: release the channels when enabling
+
+uhc_dwc2_enable() resets the core, which stops the channels, but kept
+their software state. A channel whose halt was initiated before the
+reset never gets its Channel Halted interrupt, so it stayed held with
+its cancelled transfer, and that transfer, queued ahead of every later
+control transfer, blocked the control pipe: no SETUP went out anymore.
+
+Seen on STM32H7 (OTG2, FS): the core stops its frame timer after a
+device's remote wakeup, so the control transfers that time out can't
+be halted. Disabling and enabling the controller to recover it left
+the host unable to enumerate until the device disconnected, as only
+the disconnect released the channels.
+
+Release them before the reset, as the disconnect does. The cancelled
+transfers then hold no channel, and the next dequeue returns them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/drivers/usb/uhc/uhc_dwc2.c b/drivers/usb/uhc/uhc_dwc2.c
+index 92f23d7436c..2231fd5d611 100644
+--- a/drivers/usb/uhc/uhc_dwc2.c
++++ b/drivers/usb/uhc/uhc_dwc2.c
+@@ -2559,6 +2559,13 @@ static int uhc_dwc2_enable(const struct device *const dev)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * The soft reset stops the channels: no Channel Halted interrupt
++	 * finishes a halt initiated before it, so give them back as the
++	 * disconnect does. A cancelled transfer they held is then returned by
++	 * the next dequeue.
++	 */
++	ch_release_all(dev);
+ 	soft_reset(dev);
+ 
+ 	port_enable(dev);

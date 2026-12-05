@@ -4,6 +4,7 @@
 #include <lwip/etharp.h>
 #include <lwip/netifapi.h>
 #include <netif/ethernet.h>
+#include <tuple>
 
 using namespace freertos;
 using namespace std::chrono_literals;
@@ -95,10 +96,10 @@ void ncm_netif::worker()
     assert(thread::get_current() == notifier_.get_thread());
 
     thread::notify_value event_flags{};
-    tick_timer::duration timeout{freertos::infinity};
+    tick_timer::duration timeout{freertos::forever};
     while (true)
     {
-        this_thread::wait_notification_for(timeout, &event_flags, 0, ~0);
+        std::ignore = this_thread::wait_notification_for(timeout, &event_flags, 0, ~0);
         if (event_flags & TERMINATE_FLAG)
         {
             return;
@@ -108,7 +109,7 @@ void ncm_netif::worker()
         assert(&function != nullptr);
 
         // when all goes well, only need to wait for the next event
-        timeout = freertos::infinity;
+        timeout = freertos::forever;
 
         if (event_flags & STATE_CHANGE_FLAG)
         {

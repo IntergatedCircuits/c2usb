@@ -11,7 +11,6 @@
 
 LOG_MODULE_REGISTER(hogp, CONFIG_C2USB_HOGP_LOG_LEVEL);
 
-using namespace magic_enum::bitwise_operators;
 using namespace hid;
 
 namespace bluetooth::hid_over_gatt
@@ -314,6 +313,8 @@ ssize_t service::set_boot_report(::bt_conn* conn, const gatt::attribute* attr, c
 
 const gatt::attribute* service::input_boot_attr(hid::boot::mode bm) const
 {
+    // hid::boot::mode is a hid-rp enum without its own operators
+    using magic_enum::bitwise_operators::operator&;
     if ((boot_mode() & bm) == hid::boot::mode::NONE)
     {
         return nullptr;

@@ -3,7 +3,6 @@
 #include "usb/df/function.hpp"
 #include "usb/standard/descriptors.hpp"
 
-using namespace magic_enum::bitwise_operators;
 
 namespace usb::df
 {

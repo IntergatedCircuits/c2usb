@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp"
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/net_core.h>
 #include <zephyr/net/net_pkt.h>

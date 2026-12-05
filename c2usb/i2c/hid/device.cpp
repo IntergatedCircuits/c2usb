@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "i2c/hid/device.hpp"
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 
 using namespace ::hid;
 

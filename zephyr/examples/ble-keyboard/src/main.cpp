@@ -217,7 +217,6 @@ const auto sec_lvl = bluetooth::security::L3_AUTH_ENC;
 
 static auto& hog_service()
 {
-    using namespace magic_enum::bitwise_operators;
     using namespace bluetooth::hid_over_gatt;
 
     // TODO: set values as needed

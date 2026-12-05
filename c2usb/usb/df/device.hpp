@@ -4,7 +4,8 @@
 #include "usb/df/vendor/extension.hpp"
 #include "usb/product_info.hpp"
 #include <etl/delegate.h>
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <magic_enum/magic_enum_bitwise.hpp>
 
 namespace usb::df
 {
@@ -43,13 +44,13 @@ class device : public polymorphic
     [[nodiscard]] const config::power* power_config() const;
     auto remote_wakeup() { return mac_.remote_wakeup(); }
 
-    // using namespace magic_enum::bitwise_operators;
     enum class event : uint8_t
     {
         NONE = 0,
         POWER_STATE_CHANGE = 1,
         CONFIGURATION_CHANGE = 2,
     };
+    MAGIC_ENUM_DEFINE_FRIEND_BITWISE_OPERATORS(event);
     using power_event_delegate = etl::delegate<void(device&, event)>;
     void set_power_event_delegate(const power_event_delegate& delegate)
     {
@@ -291,9 +292,3 @@ class device_instance : public device
     [[no_unique_address]] conditional_store_t config_list_store_{};
 };
 } // namespace usb::df
-
-template <>
-struct magic_enum::customize::enum_range<usb::df::device::event>
-{
-    static constexpr bool is_flags = true;
-};

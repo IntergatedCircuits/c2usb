@@ -532,7 +532,7 @@ static void* test_setup()
     dev.set_power_event_delegate(
         [](usb::df::device& dev, usb::df::device::event ev)
         {
-            if (ev == usb::df::device::event::CONFIGURATION_CHANGE)
+            if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
             {
                 LOG_DBG("USB configured: %u, granted current: %uuA", (unsigned)dev.configured(),
                         dev.granted_bus_current_uA());

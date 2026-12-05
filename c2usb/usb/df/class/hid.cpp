@@ -2,7 +2,7 @@
 #include "usb/df/class/hid.hpp"
 #include "usb/df/message.hpp"
 #include "usb/standard/descriptors.hpp"
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 
 using namespace ::hid;
 using namespace usb;

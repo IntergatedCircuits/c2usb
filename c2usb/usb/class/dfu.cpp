@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/class/dfu.hpp"
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 
 namespace usb::dfu
 {

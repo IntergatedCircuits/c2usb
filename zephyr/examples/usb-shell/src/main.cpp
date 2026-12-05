@@ -5,7 +5,7 @@
 
 #include <hid/app/mouse.hpp>
 #include <hid/application.hpp>
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 #include <memory_resource>
 #include <usb/df/config_factory.hpp>
 #include <usb/df/device.hpp>
@@ -51,7 +51,7 @@ int main(void)
         [](usb::df::device& dev, usb::df::device::event ev)
         {
             using event = enum usb::df::device::event;
-            if (ev == event::CONFIGURATION_CHANGE)
+            if ((ev & event::CONFIGURATION_CHANGE) != event::NONE)
             {
                 LOG_INF("USB configured: %u, speed: %s, granted current: %uuA",
                         (unsigned)dev.configured(), magic_enum::enum_name(dev.bus_speed()).data(),

@@ -23,6 +23,7 @@ enum class flags : uint8_t
     SCI_SUPPORTED                = 4, // whether HID Device supports the HID SCI feature
     SCI_LOW_POWER_MODE_SUPPORTED = 8, // whether HID Device supports the low power mode
 }; // clang-format on
+MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(flags);
 
 /// @brief  HID over GATT information payload
 struct info
@@ -87,14 +88,12 @@ class service : public hid::transport
     gatt::permissions read_access() const
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         return access() & (permissions::READ | permissions::READ_AUTHEN |
                            permissions::READ_ENCRYPT | permissions::READ_LESC);
     }
     gatt::permissions write_access() const
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         return access() & (permissions::WRITE | permissions::WRITE_AUTHEN |
                            permissions::WRITE_ENCRYPT | permissions::WRITE_LESC);
     }
@@ -114,7 +113,6 @@ class service : public hid::transport
     static const gatt::char_decl& protocol_mode_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_PROTOCOL_MODE_VAL>(),
                                     properties::READ | properties::WRITE_WITHOUT_RESP};
         return info;
@@ -122,7 +120,6 @@ class service : public hid::transport
     static const gatt::char_decl& control_point_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_CTRL_POINT_VAL>(),
                                     properties::WRITE_WITHOUT_RESP};
         return info;
@@ -130,7 +127,6 @@ class service : public hid::transport
     static const gatt::char_decl& input_report_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_REPORT_VAL>(),
                                     properties::READ | properties::NOTIFY};
         return info;
@@ -138,7 +134,6 @@ class service : public hid::transport
     static const gatt::char_decl& output_report_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_REPORT_VAL>(),
                                     properties::READ | properties::WRITE |
                                         properties::WRITE_WITHOUT_RESP};
@@ -148,7 +143,6 @@ class service : public hid::transport
     static const gatt::char_decl& boot_keyboard_in_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_BOOT_KB_IN_REPORT_VAL>(),
                                     properties::READ | properties::NOTIFY};
         return info;
@@ -156,7 +150,6 @@ class service : public hid::transport
     static const gatt::char_decl& boot_keyboard_out_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_BOOT_KB_OUT_REPORT_VAL>(),
                                     properties::READ | properties::WRITE |
                                         properties::WRITE_WITHOUT_RESP};
@@ -165,7 +158,6 @@ class service : public hid::transport
     static const gatt::char_decl& boot_mouse_in_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_BOOT_MOUSE_IN_REPORT_VAL>(),
                                     properties::READ | properties::NOTIFY};
         return info;
@@ -180,7 +172,6 @@ class service : public hid::transport
     static const gatt::char_decl& sci_mode_info()
     {
         using namespace bluetooth::gatt;
-        using namespace magic_enum::bitwise_operators;
         static const char_decl info{uuid16<BT_UUID_HIDS_SCI_MODE_VAL>(),
                                     properties::READ | properties::NOTIFY};
         return info;
@@ -651,9 +642,3 @@ class service_instance : public service
 };
 
 } // namespace bluetooth::hid_over_gatt
-
-template <>
-struct magic_enum::customize::enum_range<bluetooth::hid_over_gatt::flags>
-{
-    static constexpr bool is_flags = true;
-};

@@ -213,7 +213,7 @@ int main(void)
     using namespace freertos;
 
     [[maybe_unused]] auto* main_thread =
-        make_thread(&app_thread, nullptr, 3000, tskIDLE_PRIORITY + 3, "main");
+        make_thread(&app_thread, nullptr, 3000, thread::priority(tskIDLE_PRIORITY + 3), "main");
     assert(main_thread != nullptr);
     scheduler::start();
 

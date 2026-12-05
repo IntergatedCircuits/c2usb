@@ -1,7 +1,7 @@
 #include <ostream>
 #include <tuple>
 #include <boost/ut.hpp>
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 
 // lets boost::ut print any enum value on assertion failure, without a per-enum operator<<
 // must live in the enum's own namespace, ADL won't find it here for e.g. usb::speed

@@ -11,7 +11,8 @@
 #include "bluetooth/base.hpp"
 #include "bluetooth/uuid.hpp"
 #include "c2usb.hpp"
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <magic_enum/magic_enum_bitwise.hpp>
 #include <sized_unsigned.hpp>
 
 namespace bluetooth::att
@@ -68,6 +69,7 @@ enum class permissions : uint16_t
     READ_LESC = ::bt_gatt_perm::BT_GATT_PERM_READ_LESC,
     WRITE_LESC = ::bt_gatt_perm::BT_GATT_PERM_WRITE_LESC,
 };
+MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(permissions);
 
 constexpr permissions readable_at(security level)
 {
@@ -135,6 +137,7 @@ enum class properties : uint8_t
     INDICATE = BT_GATT_CHRC_INDICATE,
     EXT_PROP = BT_GATT_CHRC_EXT_PROP,
 };
+MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(properties);
 
 enum class write_flags : uint8_t
 {
@@ -143,6 +146,7 @@ enum class write_flags : uint8_t
     COMMAND = BT_GATT_WRITE_FLAG_CMD,
     EXECUTE = BT_GATT_WRITE_FLAG_EXECUTE,
 };
+MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(write_flags);
 
 class attribute;
 
@@ -152,6 +156,7 @@ enum class ccc_flags : uint16_t
     NOTIFY = BT_GATT_CCC_NOTIFY,
     INDICATE = BT_GATT_CCC_INDICATE,
 };
+MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(ccc_flags);
 
 #ifdef BT_GATT_CCC_MANAGED_USER_DATA_INIT
 using ccc_store_base = ::bt_gatt_ccc_managed_user_data;
@@ -498,24 +503,3 @@ class optional_service : public ::bt_gatt_service
 };
 
 } // namespace bluetooth::gatt
-
-template <>
-struct magic_enum::customize::enum_range<bluetooth::gatt::permissions>
-{
-    static constexpr bool is_flags = true;
-};
-template <>
-struct magic_enum::customize::enum_range<bluetooth::gatt::properties>
-{
-    static constexpr bool is_flags = true;
-};
-template <>
-struct magic_enum::customize::enum_range<bluetooth::gatt::write_flags>
-{
-    static constexpr bool is_flags = true;
-};
-template <>
-struct magic_enum::customize::enum_range<bluetooth::gatt::ccc_flags>
-{
-    static constexpr bool is_flags = true;
-};

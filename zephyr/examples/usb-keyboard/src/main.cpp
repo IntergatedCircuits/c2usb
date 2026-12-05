@@ -13,7 +13,6 @@
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-using namespace magic_enum::bitwise_operators;
 using namespace zephyr;
 
 static const uint8_t caps_led = 0;
@@ -68,7 +67,7 @@ int main(void)
     device().set_power_event_delegate(
         [](usb::df::device& dev, usb::df::device::event ev)
         {
-            if (ev == usb::df::device::event::CONFIGURATION_CHANGE)
+            if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
             {
                 LOG_INF("USB configured: %u, speed: %s, granted current: %uuA",
                         (unsigned)dev.configured(), magic_enum::enum_name(dev.bus_speed()).data(),

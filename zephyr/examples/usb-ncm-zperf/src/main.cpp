@@ -7,7 +7,7 @@
 #include <zephyr/net/loopback.h>
 #endif
 
-#include <magic_enum.hpp>
+#include <magic_enum/magic_enum.hpp>
 #include <usb/df/class/cdc_ncm.hpp>
 #include <usb/df/config_factory.hpp>
 #include <usb/df/device.hpp>

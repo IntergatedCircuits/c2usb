@@ -1,6 +1,12 @@
 if(CONFIG_C2USB)
     set(C2USB_SDK_PROVIDED_DEPENDENCIES hid-rp)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../c2usb c2usb)
+    # The SDK toolchain forces the compilers, so CMake knows no compile features, and any
+    # target_compile_features() requirement fails at generate time. The SDK sets the
+    # language standard by flags anyway.
+    if(TARGET magic_enum)
+        set_property(TARGET magic_enum PROPERTY INTERFACE_COMPILE_FEATURES "")
+    endif()
 
     target_link_libraries(${MCUX_SDK_PROJECT_NAME} PRIVATE c2usb)
     add_subdirectory(../c2usb/usb/df/vendor/lwip c2usb/usb/df/vendor/lwip)

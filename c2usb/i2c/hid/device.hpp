@@ -14,7 +14,7 @@ consteval T pack_str(const char* str)
     T val = 0;
     for (unsigned i = 0; (i < sizeof(T)) and (str[i] != '\0'); i++)
     {
-        val = (val) | static_cast<T>(str[i]) << (i * 8);
+        val |= static_cast<T>(static_cast<T>(str[i]) << (i * 8));
     }
     return val;
 }
@@ -23,8 +23,10 @@ consteval T pack_str(const char* str)
 namespace i2c::hid
 {
 /// @brief  Implementation of the I2C HID protocol on the slave device side.
+// NOLINTNEXTLINE(misc-multiple-inheritance): bus module and HID transport roles
 class device : public i2c::slave::module, public ::hid::transport
 {
+    // NOLINTNEXTLINE(cppcoreguidelines-use-enum-class): used as raw register values
     enum registers : uint16_t
     {
         HID_DESCRIPTOR = pack_str<uint16_t>("H"), // actually configured in device constructor

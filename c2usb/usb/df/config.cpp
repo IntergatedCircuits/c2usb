@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/config.hpp"
+#include <cassert>
+#include <cstddef>
 
 using namespace usb::df;
 
@@ -8,7 +10,7 @@ namespace usb::df::config
 {
 interface_endpoint_view interface::endpoints() const
 {
-    return {*this};
+    return interface_endpoint_view(*this);
 }
 
 interface_endpoint_view::reference interface_endpoint_view::operator[](size_t n) const

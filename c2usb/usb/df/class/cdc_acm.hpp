@@ -51,7 +51,7 @@ class function : public cdc::function
 
     using line_config = acm::line_config;
 
-    constexpr function(const char_t* name = {})
+    constexpr explicit function(const char_t* name = {})
         : cdc::function(name)
     {}
 
@@ -59,7 +59,7 @@ class function : public cdc::function
                           [[maybe_unused]] const line_config& new_cfg)
     {}
     virtual void reset_line() {}
-    [[nodiscard]] auto& get_line_config() const { return (line_config_); }
+    [[nodiscard]] auto& get_line_config() const { return line_config_; }
 
     using cdc::function::notify;
     using cdc::function::send_data;

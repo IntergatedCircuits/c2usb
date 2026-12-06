@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/microsoft/os_extension.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <tuple>
+#include "usb/base.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/device.hpp"
 #include "usb/df/function.hpp"
+#include "usb/vendor/microsoft_os.hpp"
+#include <string_view>
 
 template <typename T>
 static auto desc_set_length(T* start, uint8_t* end)

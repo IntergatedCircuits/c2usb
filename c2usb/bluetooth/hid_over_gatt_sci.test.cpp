@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "bluetooth/hid_over_gatt_sci.hpp"
+#include <chrono>
 #include "test_framework.hpp"
 
 using namespace std::chrono_literals;

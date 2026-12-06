@@ -29,7 +29,7 @@ class xfunction : public df::hid::app_base_function
                 out_addr, usb::microsoft::xusb::MAX_OUTPUT_REPORT_SIZE, out_interval));
     }
 
-    xfunction(::hid::application& app, const char_t* name = {})
+    explicit xfunction(::hid::application& app, const char_t* name = {})
         : app_base_function(app, name)
     {}
 

@@ -14,6 +14,7 @@
 
 namespace usb::df::zephyr
 {
+// NOLINTNEXTLINE(cppcoreguidelines-virtual-class-destructor): singleton, see handle()
 class smp_console : public usb::df::cdc::acm::function
 {
   public:

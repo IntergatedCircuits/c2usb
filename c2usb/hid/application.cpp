@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "hid/application.hpp"
+#include <cassert>
+#include <cstdint>
+#include <span>
+#include "c2usb.hpp"
 #include "hid/transport.hpp"
+#include <hid/report.hpp>
+#include <system_error>
 
 namespace hid
 {

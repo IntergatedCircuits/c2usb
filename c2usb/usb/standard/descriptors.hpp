@@ -112,7 +112,7 @@ struct language_id : public usb::descriptor<language_id<SIZE>>
         wLANGID; /// Supported Language Codes (e.g. 0x0409 English - United States)
 
     template <typename... TArgs>
-    constexpr language_id(TArgs&&... args)
+    constexpr explicit language_id(TArgs&&... args)
         : usb::descriptor<language_id<SIZE>>(),
           wLANGID{{static_cast<le_uint16_t>(std::forward<TArgs>(args))...}}
     {}
@@ -127,7 +127,7 @@ struct string : public usb::descriptor<string>
     alignas(char16_t) le_uint16_t Data[0];
 
     constexpr string() = default;
-    constexpr string(uint8_t length)
+    constexpr explicit string(uint8_t length)
         : usb::descriptor<string>(length)
     {}
     [[nodiscard]] std::enable_if_t<std::endian::native == std::endian::little, std::u16string_view>
@@ -242,9 +242,11 @@ struct endpoint : public usb::descriptor<endpoint>
     constexpr endpoint(usb::endpoint::address addr, std::uint16_t mps, usb::endpoint::type t,
                        uint8_t interval = 0)
         : bEndpointAddress(addr),
-          bmAttributes{.type = t,
-                       .iso_sync = usb::endpoint::isochronous::sync::NONE,
-                       .iso_usage = usb::endpoint::isochronous::usage::DATA},
+          bmAttributes{
+              .type = t,
+              .iso_sync = usb::endpoint::isochronous::sync::NONE,
+              .iso_usage = usb::endpoint::isochronous::usage::DATA,
+          },
           wMaxPacketSize(mps),
           bInterval(interval)
     {}
@@ -254,7 +256,10 @@ struct endpoint : public usb::descriptor<endpoint>
                        usb::endpoint::isochronous::usage usage)
         : bEndpointAddress(addr),
           bmAttributes{
-              .type = usb::endpoint::type::ISOCHRONOUS, .iso_sync = sync, .iso_usage = usage},
+              .type = usb::endpoint::type::ISOCHRONOUS,
+              .iso_sync = sync,
+              .iso_usage = usage,
+          },
           wMaxPacketSize(mps),
           bInterval(1)
     {}

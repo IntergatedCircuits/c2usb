@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "i2c/hid/device.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include "c2usb.hpp"
+#include "hid/application.hpp"
+#include "hid/transport.hpp"
+#include "i2c/base.hpp"
+#include "i2c/hid/standard.hpp"
+#include "i2c/slave.hpp"
+#include <hid/report.hpp>
 #include <magic_enum/magic_enum.hpp>
 
 using namespace ::hid;
@@ -56,7 +68,7 @@ c2usb::result device::receive_report(session& sess, const std::span<uint8_t>& da
     {
         return c2usb::result::connection_reset;
     }
-    if ((slot_.rx_buffers[type].empty()) or (stage_ == 0))
+    if (slot_.rx_buffers[type].empty() or (stage_ == 0))
     {
         // save the target buffer for when the transfer is made
         slot_.rx_buffers[type] = data;

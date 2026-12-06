@@ -17,6 +17,7 @@ struct ct_string
 {
     consteval ct_string() = default;
 
+    // NOLINTNEXTLINE(*-explicit-constructor): implicit from string literals, as an NTTP
     consteval ct_string(const char (&str)[N])
     {
         std::copy(std::begin(str), std::end(str), value.begin());
@@ -27,30 +28,31 @@ struct ct_string
 
 namespace usb::df::zephyr
 {
+// NOLINTNEXTLINE(misc-multiple-inheritance): C data base for the Zephyr device
 class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2usb_cdc_ncm_ethernet
 {
     friend int ::c2usb_cdc_ncm_ethernet_init(const ::device* dev);
 
-    cdc_ncm_ethernet(const ::device* dev);
+    explicit cdc_ncm_ethernet(const ::device* dev);
     static cdc_ncm_ethernet* from_device(const ::device* dev);
     static cdc_ncm_ethernet& by_device(const ::device* dev)
     {
         return *static_cast<cdc_ncm_ethernet*>(dev->data);
     }
-    const c2usb_cdc_ncm_ethernet_config& config() const { return *config_; }
+    [[nodiscard]] const c2usb_cdc_ncm_ethernet_config& config() const { return *config_; }
 
   public:
     /// @brief  Constructs the NCM function bound to the device at node_id.
-    /// @tparam FullName: The full name of the device tree node, acquired with
+    /// @tparam FULL_NAME: The full name of the device tree node, acquired with
     ///         DT_NODE_FULL_NAME(node_id)
     /// @param  if_address: the MAC address assigned to the host interface
     /// @param  ntb_buffer: the NTB buffer pair for the NCM function
     /// @param  dev: the Zephyr device instance, acquired with DEVICE_DT_GET(node_id)
     /// @return Pointer to the constructed NCM function, or nullptr on failure
-    template <ct_string FullName>
+    template <ct_string FULL_NAME>
     static cdc::ncm::function*
     construct(const usb::cdc::mac_address& if_address, const cdc::ncm::ntb_buffer& ntb_buffer,
-              const ::device* dev = device_get_binding(FullName.value.data()))
+              const ::device* dev = device_get_binding(FULL_NAME.value.data()))
     {
         auto* self = from_device(dev);
         if (self == nullptr)
@@ -79,7 +81,7 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
     static void driver_iface_init(::net_if* netif);
     static int driver_start(const ::device* dev);
     static int driver_stop(const ::device* dev);
-    static ::ethernet_hw_caps driver_capabilities(const ::device*);
+    static ::ethernet_hw_caps driver_capabilities(const ::device* dev);
     static int driver_set_config(const ::device* dev, ::ethernet_config_type type,
                                  const ::ethernet_config* config);
     static int driver_send(const ::device* dev, ::net_pkt* packet);
@@ -90,8 +92,11 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
 
     ::zephyr::work_delayable& work_handle()
     {
+        // C++ wrapper of the C struct
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
         return static_cast<::zephyr::work_delayable&>(works_);
     }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast): C++ wrapper of the C struct
     ::zephyr::event_group& events_handle() { return static_cast<::zephyr::event_group&>(events_); }
 
     static void perform_work_handler(::k_work* work)
@@ -106,7 +111,7 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
     std::span<const uint8_t>& rx_datagram()
     {
         static_assert(sizeof(rx_dg_) == sizeof(std::span<const uint8_t>) and
-                      alignof(rx_dg_) == alignof(std::span<const uint8_t>));
+                      alignof(decltype(rx_dg_)) == alignof(std::span<const uint8_t>));
         return *reinterpret_cast<std::span<const uint8_t>*>(&rx_dg_);
     }
 

@@ -16,6 +16,8 @@ jobs:
     env:
       BOARDS: "frdmk22f frdmmcxn236"
       PRESET: "release"
+      # clang-tidy checks the c2usb sources in every build, see cmake/clang_tidy.cmake
+      USE_CLANG_TIDY: ON
 
     steps:
       - name: Checkout
@@ -35,6 +37,15 @@ jobs:
           # https://github.com/carlosperate/arm-none-eabi-gcc-action/issues/111
           release: '15.3.Rel1'
           path-env-var: GNUARMEMB_TOOLCHAIN_PATH
+
+      - name: Install clang-tidy
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy-22
 
       - name: Set ARM_GCC_DIR environment variable
         run: |

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
 #include "usb/serial_buffer.hpp"
 
 namespace usb
@@ -13,7 +17,7 @@ std::optional<std::span<const uint8_t>> serial_tx_buffer::write(const uint8_t* d
     size_type writable; // NOLINT(*-init-variables)
     do                  // NOLINT(*-avoid-do-while)
     {
-        while ((pos & consuming_flag) != 0)
+        while ((pos & CONSUMING_FLAG) != 0)
         {
             idx = size_type{1} - idx;
             pos = pos_[idx].load();
@@ -29,12 +33,10 @@ std::optional<std::span<const uint8_t>> serial_tx_buffer::write(const uint8_t* d
     } while (not pos_[idx].compare_exchange_weak(pos, new_pos));
 
     *length = writable;
-    if ((writable > 0) and (pos_[size_type{1} - idx].load() == 0))
+    if ((writable > 0) and (pos_[size_type{1} - idx].load() == 0) and
+        pos_[idx].compare_exchange_strong(new_pos, new_pos | CONSUMING_FLAG))
     {
-        if (pos_[idx].compare_exchange_strong(new_pos, new_pos | consuming_flag))
-        {
-            return std::span<const uint8_t>{buffer_of(idx), new_pos};
-        }
+        return std::span<const uint8_t>{buffer_of(idx), new_pos};
     }
     return std::nullopt;
 }
@@ -43,8 +45,8 @@ void serial_tx_buffer::cancel_consume(const std::span<const uint8_t>& data)
 {
     size_type idx = data.data() >= buffer_of(1) ? 1 : 0;
     size_type pos = static_cast<size_type>(data.data() - buffer_of(idx)) + data.size();
-    pos |= consuming_flag;
-    if (!pos_[idx].compare_exchange_strong(pos, pos & ~consuming_flag))
+    pos |= CONSUMING_FLAG;
+    if (!pos_[idx].compare_exchange_strong(pos, pos & ~CONSUMING_FLAG))
     {
         assert(false);
     }
@@ -62,13 +64,13 @@ serial_tx_buffer::advance(const std::span<const uint8_t>& data, bool needs_zlp)
         return data.subspan(data.size());
     }
 
-    pos |= consuming_flag;
+    pos |= CONSUMING_FLAG;
     [[maybe_unused]] bool success = pos_[idx].compare_exchange_strong(pos, 0);
     assert(success);
     if (new_pos > 0)
     {
-        assert((new_pos & consuming_flag) == 0);
-        if (pos_[other_idx].compare_exchange_strong(new_pos, new_pos | consuming_flag))
+        assert((new_pos & CONSUMING_FLAG) == 0);
+        if (pos_[other_idx].compare_exchange_strong(new_pos, new_pos | CONSUMING_FLAG))
         {
             return std::span<const uint8_t>{buffer_of(other_idx), new_pos};
         }

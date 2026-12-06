@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/function.hpp"
+#include <cassert>
+#include <cstdint>
+#include <span>
+#include "usb/base.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/mac.hpp"
+#include "usb/df/transfer.hpp"
+#include "usb/standard/descriptors.hpp"
+#include "usb/standard/requests.hpp"
 
 namespace usb::df
 {

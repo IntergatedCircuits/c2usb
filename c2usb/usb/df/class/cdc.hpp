@@ -21,8 +21,13 @@ class function : public df::named_function
         assert((out_ep.address().direction() == direction::OUT) and
                (in_ep.address().direction() == direction::IN) and
                (notify_in_ep.address().direction() == direction::IN));
-        return config::to_elements({config::interface(*this, 0), notify_in_ep,
-                                    config::interface(*this, 1, data_alt_settings), out_ep, in_ep});
+        return config::to_elements({
+            config::interface(*this, 0),
+            notify_in_ep,
+            config::interface(*this, 1, data_alt_settings),
+            out_ep,
+            in_ep,
+        });
     }
 
     [[nodiscard]] df::config::elements<5>

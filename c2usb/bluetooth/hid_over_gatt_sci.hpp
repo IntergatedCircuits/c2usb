@@ -95,21 +95,17 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
                               std::chrono::duration<TST, STRatio> supervision_timeout,
                               std::chrono::duration<TCe, MinCeLen> min_ce_len,
                               std::chrono::duration<TCe, MaxCeLen> max_ce_len)
-        : bt_conn_le_conn_rate_param{std::chrono::round<conn_event_unit<uint16_t>>(interval_min)
-                                         .count(),
-                                     std::chrono::round<conn_event_unit<uint16_t>>(interval_max)
-                                         .count(),
-                                     subrate_min,
-                                     subrate_max,
-                                     max_latency,
-                                     continuation_number,
-                                     std::chrono::round<supervision_timeout_unit<uint16_t>>(
-                                         supervision_timeout)
-                                         .count(),
-                                     std::chrono::round<conn_event_unit<uint16_t>>(min_ce_len)
-                                         .count(),
-                                     std::chrono::round<conn_event_unit<uint16_t>>(max_ce_len)
-                                         .count()},
+        : bt_conn_le_conn_rate_param{
+              std::chrono::round<conn_event_unit<uint16_t>>(interval_min).count(),
+              std::chrono::round<conn_event_unit<uint16_t>>(interval_max).count(),
+              subrate_min,
+              subrate_max,
+              max_latency,
+              continuation_number,
+              std::chrono::round<supervision_timeout_unit<uint16_t>>(supervision_timeout).count(),
+              std::chrono::round<conn_event_unit<uint16_t>>(min_ce_len).count(),
+              std::chrono::round<conn_event_unit<uint16_t>>(max_ce_len).count(),
+          },
           mode(m)
     {
         assert((interval_min <= interval_max) and
@@ -148,13 +144,13 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
                           shortest_supervision_timeout(interval_max, subrate_max, max_latency))
     {}
 
-    constexpr bool latency_valid() const
+    [[nodiscard]] constexpr bool latency_valid() const
     {
         // requirement from BT Core specification Vol 6, Part B, Section 4.5.1
         return (max_latency <= 499) and (subrate_max * (max_latency + 1) <= 500);
     }
 
-    constexpr bool supervision_timeout_valid() const
+    [[nodiscard]] constexpr bool supervision_timeout_valid() const
     {
         using namespace std::chrono_literals;
         // requirement from BT Core specification Vol 6, Part B, Section 4.5.1
@@ -213,13 +209,16 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
     static std::span<const sci_mode_params> recommended_set()
     {
         static constexpr std::array<sci_mode_params, 4> modes{
-            sci_mode_params::defaults(), sci_mode_params::fast(), sci_mode_params::low_power(),
-            sci_mode_params::full_range()};
+            sci_mode_params::defaults(),
+            sci_mode_params::fast(),
+            sci_mode_params::low_power(),
+            sci_mode_params::full_range(),
+        };
         return modes;
     }
 
     template <typename T> // ::bt_conn_le_conn_rate_changed
-    constexpr bool match(const T& params) const
+    [[nodiscard]] constexpr bool match(const T& params) const
     {
         const auto interval = std::chrono::microseconds(params.interval_us);
         bool interval_match = (conn_event_unit<>(interval_min_125us) <= interval) and
@@ -236,9 +235,9 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
 struct sci_range
 {
     // unit 125us (Time range: 375 μs to 4 s)
-    c2usb::le_uint16_t min{};    // Minimum supported connection interval
-    c2usb::le_uint16_t max{};    // Maximum supported connection interval
-    c2usb::le_uint16_t stride{}; // The connection interval resolution
+    c2usb::le_uint16_t min;    // Minimum supported connection interval
+    c2usb::le_uint16_t max;    // Maximum supported connection interval
+    c2usb::le_uint16_t stride; // The connection interval resolution
 };
 
 template <size_t NUM_GROUPS>

@@ -11,11 +11,12 @@ using namespace usb::hid;
 
 /// @brief  This is a partial implementation of the HID function, that interfaces to the application
 ///         without any USB HID protocol specifics, so it can be reused in other HID-like functions.
+// NOLINTNEXTLINE(misc-multiple-inheritance): USB function and HID transport roles
 class app_base_function : public df::named_function, public ::hid::transport
 {
   public:
-    constexpr app_base_function(::hid::application& app, const char_t* name = {},
-                                istring istr_extra_count = 0)
+    constexpr explicit app_base_function(::hid::application& app, const char_t* name = {},
+                                         istring istr_extra_count = 0)
         : df::named_function(name, istr_extra_count), app_(app)
     {}
 
@@ -83,12 +84,13 @@ class function : public app_base_function
     }
 
 #ifndef CONFIG_C2USB_HID_BOOT_PROTOCOL
-    constexpr function(::hid::application& app, const char_t* name = {})
+    constexpr explicit function(::hid::application& app, const char_t* name = {})
         : app_base_function(app, name)
     {}
 #else
-    constexpr function(::hid::application& app, boot_protocol_mode mode = boot_protocol_mode::NONE,
-                       usb::hid::country_code country = usb::hid::country_code::NOT_SUPPORTED)
+    constexpr explicit function(
+        ::hid::application& app, boot_protocol_mode mode = boot_protocol_mode::NONE,
+        usb::hid::country_code country = usb::hid::country_code::NOT_SUPPORTED)
         : app_base_function(app), protocol_mode_(mode), country_code_(country)
     {}
     constexpr function(::hid::application& app, const char_t* name,
@@ -131,7 +133,11 @@ class function : public app_base_function
     const boot_protocol_mode protocol_mode_;
     const usb::hid::country_code country_code_;
 #else
+    // uses members with boot protocol
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
     [[nodiscard]] boot_protocol_mode protocol_mode() const { return boot_protocol_mode::NONE; }
+    // uses members with boot protocol
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
     [[nodiscard]] usb::hid::country_code country_code() const
     {
         return usb::hid::country_code::NOT_SUPPORTED;
@@ -146,8 +152,8 @@ class string_function : public function
 {
   public:
 #ifndef CONFIG_C2USB_HID_BOOT_PROTOCOL
-    constexpr string_function(::hid::application& app, const char_t* name = {},
-                              reference_array_view<const char_t> extra_strings = {})
+    constexpr explicit string_function(::hid::application& app, const char_t* name = {},
+                                       reference_array_view<const char_t> extra_strings = {})
         : function(app, name, extra_strings.size()), extra_strings_(extra_strings)
     {}
 #else

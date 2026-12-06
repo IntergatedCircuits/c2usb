@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "reference_array_view.hpp"
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <ranges>
 #include "test_framework.hpp"
 #include <string_view>
+#include <type_traits>
 
 using namespace std::literals;
 

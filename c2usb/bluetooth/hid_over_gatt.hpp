@@ -32,7 +32,7 @@ struct info
     usb::hid::country_code bCountryCode{};
     flags bFlags{};
 
-    constexpr info(flags flag = {}, usb::hid::country_code country_code = {})
+    constexpr explicit info(flags flag = {}, usb::hid::country_code country_code = {})
         : bCountryCode(country_code), bFlags(flag)
     {}
 };
@@ -84,14 +84,17 @@ class service : public hid::transport
             static_cast<void*>(const_cast<std::remove_const_t<T>*>(data)));
     }
 
-    gatt::permissions access() const { return gatt::readwriteable_at(security_level_); }
-    gatt::permissions read_access() const
+    [[nodiscard]] gatt::permissions access() const
+    {
+        return gatt::readwriteable_at(security_level_);
+    }
+    [[nodiscard]] gatt::permissions read_access() const
     {
         using namespace bluetooth::gatt;
         return access() & (permissions::READ | permissions::READ_AUTHEN |
                            permissions::READ_ENCRYPT | permissions::READ_LESC);
     }
-    gatt::permissions write_access() const
+    [[nodiscard]] gatt::permissions write_access() const
     {
         using namespace bluetooth::gatt;
         return access() & (permissions::WRITE | permissions::WRITE_AUTHEN |
@@ -178,8 +181,10 @@ class service : public hid::transport
     }
 #endif
 
-    std::span<const gatt::attribute> attributes() const
+    [[nodiscard]] std::span<const gatt::attribute> attributes() const
     {
+        // attributes are created as gatt::attribute
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
         return {static_cast<const gatt::attribute*>(gatt_service_.attrs), gatt_service_.attr_count};
     }
 
@@ -225,6 +230,8 @@ class service : public hid::transport
     {
         ccc->cfg_write = [](::bt_conn* conn, const ::bt_gatt_attr* attr, uint16_t flags)
         {
+            // attributes are created as gatt::attribute
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
             return ccc_cfg_write(conn, static_cast<const gatt::attribute*>(attr),
                                  static_cast<gatt::ccc_flags>(flags));
         };
@@ -259,11 +266,11 @@ class service : public hid::transport
 
     /// @brief Finds the first input report characteristic declaration matching the predicate.
     template <typename TPred>
-    const gatt::attribute* find_input_report(TPred&& pred) const
+    [[nodiscard]] const gatt::attribute* find_input_report(TPred pred) const
     {
         // input reports are placed first in the report section, and are identified by their CCC
         // (the attribute after the report reference); stop at the end of the attribute array
-        constexpr size_t count = report_attribute_count(hid::report::type::INPUT);
+        const size_t count = report_attribute_count(hid::report::type::INPUT);
         auto attrs = attributes();
         for (size_t i = base_attribute_count();
              ((i + count) <= attrs.size()) and
@@ -277,12 +284,12 @@ class service : public hid::transport
         }
         return nullptr;
     }
-    const gatt::attribute* input_report_attr(::hid::report::id::type id) const;
-    const gatt::attribute* input_boot_attr(hid::boot::mode bm) const;
+    [[nodiscard]] const gatt::attribute* input_report_attr(::hid::report::id::type id) const;
+    [[nodiscard]] const gatt::attribute* input_boot_attr(hid::boot::mode bm) const;
 
     void notify_callback(::bt_conn* conn, const gatt::attribute* attr);
 
-    size_t report_data_offset() const
+    [[nodiscard]] size_t report_data_offset() const
     {
         // report ID is not included in report characteristic data exchange
         return app_.report_info().uses_report_ids() ? sizeof(::hid::report::id) : 0;
@@ -293,8 +300,8 @@ class service : public hid::transport
         ::bt_conn* conn{};
         session_slot slot{}; // the session can be missing, when only the SCI mode is set
 #if CONFIG_C2USB_HOGP_SCI
-        sci_mode pending_sci_mode_{};
-        sci_mode active_sci_mode_{};
+        sci_mode pending_sci_mode{};
+        sci_mode active_sci_mode{};
 #endif
     };
     /// @brief Starts a session in the given protocol, or switches the existing one to it.
@@ -304,10 +311,10 @@ class service : public hid::transport
     void restore_session(::bt_conn* conn);
     void disconnected(::bt_conn* conn);
 
-    ssize_t get_report_data(hid::session& sess, hid::report::properties props, uint8_t* buf,
-                            uint16_t len, uint16_t offset);
-    ssize_t set_report_data(conn_session& conns, hid::report::properties props, const uint8_t* buf,
-                            uint16_t len, uint16_t offset);
+    static ssize_t get_report_data(hid::session& sess, hid::report::properties props, uint8_t* buf,
+                                   uint16_t len, uint16_t offset);
+    static ssize_t set_report_data(conn_session& conns, hid::report::properties props,
+                                   const uint8_t* buf, uint16_t len, uint16_t offset);
 
     hid::application& app_;
     std::array<conn_session, CONFIG_BT_MAX_CONN> sessions_{};
@@ -318,7 +325,7 @@ class service : public hid::transport
     const security security_level_;
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     const hid::boot::mode boot_mode_;
-    auto boot_mode() const { return boot_mode_; }
+    [[nodiscard]] auto boot_mode() const { return boot_mode_; }
 #else
     auto boot_mode() const { return hid::boot::mode::NONE; }
 #endif
@@ -379,8 +386,9 @@ class service : public hid::transport
         assert(attr_tail.data() == (attrs.data() + base_attribute_count()));
 
         // report protocol attributes, input reports must come first (see find_input_report())
-        assert(std::ranges::is_partitioned(report_table, [](const hid::report::properties& p)
-                                           { return p.selector.type() == hid::report::type::INPUT; }));
+        assert(
+            std::ranges::is_partitioned(report_table, [](const hid::report::properties& p)
+                                        { return p.selector.type() == hid::report::type::INPUT; }));
         for (auto props : report_table)
         {
             switch (props.selector.type())
@@ -412,6 +420,8 @@ class service : public hid::transport
             {
                 ccc_ptr->cfg_write = [](::bt_conn* conn, const ::bt_gatt_attr* attr, uint16_t flags)
                 {
+                    // attributes are created as gatt::attribute
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
                     return ccc_cfg_write(conn, static_cast<const gatt::attribute*>(attr),
                                          static_cast<gatt::ccc_flags>(flags));
                 };
@@ -428,6 +438,8 @@ class service : public hid::transport
             {
                 ccc_ptr->cfg_write = [](::bt_conn* conn, const ::bt_gatt_attr* attr, uint16_t flags)
                 {
+                    // attributes are created as gatt::attribute
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
                     return ccc_cfg_write(conn, static_cast<const gatt::attribute*>(attr),
                                          static_cast<gatt::ccc_flags>(flags));
                 };
@@ -473,14 +485,14 @@ class service : public hid::transport
                IS_ENABLED(CONFIG_C2USB_HOGP_SCI) * (2 * 2 + 1); // SCI information and mode with CCC
         ;
     }
-    const gatt::attribute* sci_mode_attr() const
+    [[nodiscard]] const gatt::attribute* sci_mode_attr() const
     {
         return attributes().data() + base_attribute_count() - 3;
     }
     static constexpr size_t boot_attribute_count(hid::report::type type)
     {
-        return 2                                     // report characteristic
-               + (type == hid::report::type::INPUT); // CCC
+        return 2                                               // report characteristic
+               + ((type == hid::report::type::INPUT) ? 1 : 0); // CCC
     }
     static constexpr size_t report_attribute_count(hid::report::type type)
     {
@@ -511,8 +523,8 @@ class service : public hid::transport
         static_assert(boot_mode_attribute_count(hid::boot::mode::NONE) == 0);
         static_assert(boot_mode_attribute_count(hid::boot::mode::KEYBOARD) == 7);
         static_assert(boot_mode_attribute_count(hid::boot::mode::MOUSE) == 5);
-        static_assert(boot_mode_attribute_count(hid::boot::mode(
-                          uint8_t(hid::boot::mode::KEYBOARD) | uint8_t(hid::boot::mode::MOUSE))) ==
+        static_assert(boot_mode_attribute_count(hid::boot::mode(uint8_t(hid::boot::mode::KEYBOARD) |
+                                                                uint8_t(hid::boot::mode::MOUSE))) ==
                       10);
     }
     static constexpr size_t attribute_count(const ::hid::report_protocol_properties& props,
@@ -540,13 +552,13 @@ class service : public hid::transport
     bool start() { return gatt_service_.start(); }
     /// @brief Unregisters the service.
     bool stop() { return gatt_service_.stop(); }
-    bool active() const { return gatt_service_.active(); }
+    [[nodiscard]] bool active() const { return gatt_service_.active(); }
 #endif
 
-    ::bt_conn* get_session_conn(const hid::session& sess) const
+    [[nodiscard]] ::bt_conn* get_session_conn(const hid::session& sess) const
     {
-        auto it = std::ranges::find_if(sessions_,
-                                       [&](const conn_session& s) { return s.slot.get() == &sess; });
+        auto it = std::ranges::find_if(sessions_, [&](const conn_session& s)
+                                       { return s.slot.get() == &sess; });
         return (it != sessions_.end()) ? it->conn : nullptr;
     }
     hid::session* get_session(::bt_conn* conn) const
@@ -555,14 +567,14 @@ class service : public hid::transport
             std::ranges::find_if(sessions_, [&](const conn_session& s) { return s.conn == conn; });
         return (it != sessions_.end()) ? it->slot.get() : nullptr;
     }
-    auto session_count() const
+    [[nodiscard]] auto session_count() const
     {
         return std::ranges::count_if(sessions_,
                                      [](const conn_session& s) { return s.slot.get() != nullptr; });
     }
 
     static void connect_callback(bt_conn* conn, uint8_t err);
-#if defined(CONFIG_BT_SMP)
+#ifdef CONFIG_BT_SMP
     static void security_changed_callback(::bt_conn* conn, bt_security_t level,
                                           bt_security_err err);
 #endif
@@ -584,10 +596,9 @@ template <auto REPORT_DESCRIPTOR>
 #endif
 class service_instance : public service
 {
-    static inline constexpr ::hid::report_protocol_properties REPORT_PROPS{
+    static constexpr ::hid::report_protocol_properties REPORT_PROPS{
         hid::rdf::ce_descriptor_view{REPORT_DESCRIPTOR}};
-    static inline constexpr auto REPORT_TABLE =
-        hid::make_report_properties_table<REPORT_DESCRIPTOR>();
+    static constexpr auto REPORT_TABLE = hid::make_report_properties_table<REPORT_DESCRIPTOR>();
 
 #ifndef CONFIG_C2USB_HID_BOOT_PROTOCOL
     static constexpr auto BOOT = hid::boot::mode::NONE;
@@ -625,18 +636,25 @@ class service_instance : public service
             f = (flags)(((uint8_t)f | (uint8_t)flags::SCI_SUPPORTED) &
                         ~(uint8_t)flags::SCI_LOW_POWER_MODE_SUPPORTED);
         }
-        fill_attributes(REPORT_TABLE, attributes_, ccc_stores_, f);
+        fill_attributes(REPORT_TABLE, attributes_, ccc_stores_, hid_over_gatt::info(f));
     }
 #endif
 
-    constexpr std::span<const gatt::attribute> attributes() const { return {attributes_}; }
+    // same result, without indirection
+    // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
+    [[nodiscard]] constexpr std::span<const gatt::attribute> attributes() const
+    {
+        return {attributes_};
+    }
 
     // to be assigned as:
     // static const STRUCT_SECTION_ITERABLE(bt_gatt_service_static, hop_svc) =
     [[nodiscard]] constexpr ::bt_gatt_service_static static_service() const
     {
-        return ::bt_gatt_service_static{.attrs = attributes_.data(),
-                                        .attr_count = attributes_.size()};
+        return ::bt_gatt_service_static{
+            .attrs = attributes_.data(),
+            .attr_count = attributes_.size(),
+        };
     }
     // only use either static_service() or the dynamic registration (service::start()), not both
 };

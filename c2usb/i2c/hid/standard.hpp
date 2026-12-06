@@ -7,8 +7,8 @@
 
 namespace i2c::hid
 {
-using version = usb::version;
-using product_info = usb::product_info;
+using usb::product_info;
+using usb::version;
 
 constexpr version SPEC_VERSION{"1.0"};
 
@@ -102,7 +102,7 @@ class command_view
     [[nodiscard]] constexpr size_t size() const { return is_extended() ? 3 : 2; }
     [[nodiscard]] constexpr ::hid::report::type report_type() const
     {
-        return static_cast<::hid::report::type>((buffer_[0] >> 4) & 0x3);
+        return static_cast<::hid::report::type>((static_cast<unsigned>(buffer_[0]) >> 4) & 0x3);
     }
     [[nodiscard]] ::hid::report::id::type report_id() const
     {
@@ -130,11 +130,11 @@ class command : public command_view
     constexpr static bool extended() { return REPORT_ID >= SHORT_REPORT_ID_LIMIT; }
 
   public:
-    constexpr command(hid::opcode opcode, bool sleep = false)
+    constexpr explicit command(hid::opcode opcode, bool sleep = false)
         : command_view(opcode, sleep)
     {}
     constexpr command(hid::opcode opcode, ::hid::report::type type)
-        : command_view(opcode, (static_cast<uint8_t>(type) << 4) |
+        : command_view(opcode, (static_cast<unsigned>(type) << 4) |
                                    std::min(REPORT_ID, SHORT_REPORT_ID_LIMIT))
     {
         if constexpr (extended())

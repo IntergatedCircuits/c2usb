@@ -41,6 +41,15 @@ jobs:
         with:
           manifest: west4${{ matrix.sdk }}.yml
 
+      - name: Install clang-tidy
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy-22
+
       - name: Generate HID usage tables
         run: |
           cmake -S ../modules/lib/hid-rp -B build/hid-rp-codegen \
@@ -50,6 +59,9 @@ jobs:
       - name: Run twister build and tests
         working-directory: zephyr
         shell: bash
+        env:
+          # clang-tidy checks the c2usb sources in every build, see cmake/clang_tidy.cmake
+          USE_CLANG_TIDY: ON
         run: |
           west twister +twister-${{ matrix.sdk }}.args -T . -O build/twister \
             --coverage --coverage-platform native_sim/native/64 \

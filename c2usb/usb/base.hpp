@@ -57,7 +57,9 @@ struct descriptor_header
         : bLength(desc_size), bDescriptorType(desc_type)
     {}
 
+    // NOLINTNEXTLINE(*-explicit-constructor)
     operator std::span<uint8_t>() { return {&bLength, bLength}; }
+    // NOLINTNEXTLINE(*-explicit-constructor)
     operator std::span<const uint8_t>() const { return {&bLength, bLength}; }
 };
 
@@ -70,7 +72,7 @@ struct descriptor : public descriptor_header
     constexpr descriptor()
         : descriptor_header(size(), descriptor::type())
     {}
-    constexpr descriptor(uint8_t length)
+    constexpr explicit descriptor(uint8_t length)
         : descriptor_header(length, descriptor::type())
     {}
 
@@ -99,7 +101,7 @@ enum class state : uint8_t
     L3_OFF = 0, /// Powered off
     L2_SUSPEND, /// Suspended bus
     L1_SLEEP,   /// Faster transitioning low power mode
-    L0_ON       /// Active or idle bus, SOF present
+    L0_ON,      /// Active or idle bus, SOF present
 };
 } // namespace power
 } // namespace usb

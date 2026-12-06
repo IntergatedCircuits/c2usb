@@ -49,7 +49,7 @@ class transport : public c2usb::interface
     class session_slot
     {
       public:
-        reports_receiver rx_buffers{}; // NOLINT(*-non-private-member-variables-in-classes)
+        reports_receiver rx_buffers; // NOLINT(*-non-private-member-variables-in-classes)
 
         /// @brief  The current session, nullptr while there's none, or while it's being started.
         [[nodiscard]] session* get() const

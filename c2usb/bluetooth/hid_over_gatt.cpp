@@ -1,14 +1,32 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "bluetooth/hid_over_gatt.hpp"
-#include <ranges>
+#include <algorithm>
+#include <bit>
+#include <cassert>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include "bluetooth/gatt.hpp"
+#include "bluetooth/uuid.hpp"
+#include "c2usb.hpp"
+#include "hid/application.hpp"
+#include "hid/transport.hpp"
 #include <hid/app/keyboard.hpp>
 #include <hid/app/mouse.hpp>
+#include <hid/report.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <sys/types.h>
 #include <zephyr/logging/log.h>
 #if CONFIG_C2USB_HOGP_SCI
+#include "bluetooth/hid_over_gatt_sci.hpp"
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_types.h>
 #endif
 
+// Zephyr logging macro
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-use-internal-linkage)
 LOG_MODULE_REGISTER(hogp, CONFIG_C2USB_HOGP_LOG_LEVEL);
 
 using namespace hid;
@@ -23,8 +41,7 @@ static ssize_t empty_report(hid::report::properties props, uint8_t* buf, uint16_
                             uint16_t offset)
 {
     // the report ID is not part of the characteristic value
-    const size_t size =
-        props.size - ((props.selector.id() != 0) ? sizeof(props.selector.id()) : 0);
+    const size_t size = props.size - ((props.selector.id() != 0) ? sizeof(props.selector.id()) : 0);
     if (offset > size)
     {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
@@ -43,9 +60,14 @@ service::conn_session& service::make_session(::bt_conn* conn, hid::protocol prot
         it = std::ranges::find_if(sessions_, [](const auto& s) { return s.conn == nullptr; });
         assert((it != sessions_.end()) and "no free conn_session slots");
     }
-    const session_params params{this, channel::BT_GATT,
-                                (prot == hid::protocol::BOOT) ? boot_mode() : hid::boot::mode::NONE,
-                                conn};
+    const session_params params{
+        {
+            .transport = this,
+            .channel = channel::BT_GATT,
+            .boot_protocol = (prot == hid::protocol::BOOT) ? boot_mode() : hid::boot::mode::NONE,
+        },
+        conn,
+    };
     it->conn = conn;
     transport::start(app_, it->slot, params);
     return *it;
@@ -68,6 +90,7 @@ ssize_t service::get_report_map(::bt_conn* conn, const ::bt_gatt_attr* attr, voi
 {
     auto* self = static_cast<service*>(attr->user_data);
     auto desc = self->app_.report_info().descriptor;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): Zephyr API takes non-const pointer
     return bt_gatt_attr_read(conn, attr, buf, len, offset, const_cast<uint8_t*>(desc.data()),
                              desc.size());
 }
@@ -84,7 +107,7 @@ ssize_t service::get_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, 
 }
 
 ssize_t service::set_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void const* buf,
-                                   uint16_t len, uint16_t offset, uint8_t flags)
+                                   uint16_t len, uint16_t offset, [[maybe_unused]] uint8_t flags)
 {
     auto* self = static_cast<service*>(attr->user_data);
     if (offset > 0)
@@ -106,8 +129,10 @@ ssize_t service::set_protocol_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, 
     return len;
 }
 
-ssize_t service::control_point_request(::bt_conn* conn, const ::bt_gatt_attr* attr, void const* buf,
-                                       uint16_t len, uint16_t offset, uint8_t flags)
+ssize_t service::control_point_request([[maybe_unused]] ::bt_conn* conn,
+                                       [[maybe_unused]] const ::bt_gatt_attr* attr, void const* buf,
+                                       uint16_t len, uint16_t offset,
+                                       [[maybe_unused]] uint8_t flags)
 {
     if (offset > 0)
     {
@@ -131,7 +156,7 @@ ssize_t service::control_point_request(::bt_conn* conn, const ::bt_gatt_attr* at
         }
 #endif
         return len;
-#if defined(CONFIG_C2USB_HOGP_SCI)
+#ifdef CONFIG_C2USB_HOGP_SCI
     case uint8_t(sci_mode::DEFAULT):
     case uint8_t(sci_mode::FAST):
     case uint8_t(sci_mode::FULL_RANGE):
@@ -155,18 +180,24 @@ hid::report::properties service::report_attr_props(const gatt::attribute* attr)
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     if (attr->uuid == &uuid16<BT_UUID_HIDS_BOOT_KB_IN_REPORT_VAL>())
     {
-        return hid::report::properties{hid::report::selector(report::type::INPUT),
-                                       sizeof(hid::app::keyboard::boot_input_report)};
+        return hid::report::properties{
+            .selector = hid::report::selector(report::type::INPUT),
+            .size = sizeof(hid::app::keyboard::boot_input_report),
+        };
     }
     if (attr->uuid == &uuid16<BT_UUID_HIDS_BOOT_KB_OUT_REPORT_VAL>())
     {
-        return hid::report::properties{hid::report::selector(report::type::OUTPUT),
-                                       sizeof(hid::app::keyboard::boot_output_report)};
+        return hid::report::properties{
+            .selector = hid::report::selector(report::type::OUTPUT),
+            .size = sizeof(hid::app::keyboard::boot_output_report),
+        };
     }
     if (attr->uuid == &uuid16<BT_UUID_HIDS_BOOT_MOUSE_IN_REPORT_VAL>())
     {
-        return hid::report::properties{hid::report::selector(report::type::INPUT),
-                                       sizeof(hid::app::mouse::boot_report)};
+        return hid::report::properties{
+            .selector = hid::report::selector(report::type::INPUT),
+            .size = sizeof(hid::app::mouse::boot_report),
+        };
     }
 #endif
     assert(false and "unknown report attribute");
@@ -208,14 +239,14 @@ ssize_t service::get_report_data(hid::session& sess, hid::report::properties pro
     {
         return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
     }
-    auto begin = data.data() + report_offset + offset;
+    const auto* begin = data.data() + report_offset + offset;
     len = std::min<uint16_t>(len, data.size() - report_offset - offset);
     std::move(begin, begin + len, buf);
     return static_cast<ssize_t>(len);
 }
 
 ssize_t service::set_report(::bt_conn* conn, const gatt::attribute* attr, const uint8_t* buf,
-                            uint16_t len, uint16_t offset, gatt::write_flags flag)
+                            uint16_t len, uint16_t offset, [[maybe_unused]] gatt::write_flags flag)
 {
     auto props = report_attr_props(attr);
     LOG_DBG("set report %x, size:%u, offset:%u", std::bit_cast<uint16_t>(props.selector), len,
@@ -293,7 +324,8 @@ ssize_t service::get_boot_report(::bt_conn* conn, const gatt::attribute* attr, u
 }
 
 ssize_t service::set_boot_report(::bt_conn* conn, const gatt::attribute* attr, const uint8_t* buf,
-                                 uint16_t len, uint16_t offset, gatt::write_flags flag)
+                                 uint16_t len, uint16_t offset,
+                                 [[maybe_unused]] gatt::write_flags flag)
 {
     auto props = report_attr_props(attr);
     LOG_DBG("set boot report %x, size:%u, offset:%u", std::bit_cast<uint16_t>(props.selector), len,
@@ -414,8 +446,9 @@ c2usb::result service::send_report(session& sess, const std::span<const uint8_t>
     {
         return c2usb::result::connection_reset;
     }
-    if (::bt_conn_info info{}; (bt_conn_get_info(conn, &info) != 0) or
-                               (info.state != BT_CONN_STATE_CONNECTED))
+    // NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): Zephyr output struct
+    if (::bt_conn_info info{};
+        (bt_conn_get_info(conn, &info) != 0) or (info.state != BT_CONN_STATE_CONNECTED))
     {
         return c2usb::result::connection_reset;
     }
@@ -436,7 +469,7 @@ c2usb::result service::send_report(session& sess, const std::span<const uint8_t>
         payload,
         [](::bt_conn* conn, void* user_data)
         {
-            auto* attr = static_cast<const gatt::attribute*>(user_data);
+            const auto* attr = static_cast<const gatt::attribute*>(user_data);
             auto* self = static_cast<service*>(attr->user_data);
             self->notify_callback(conn, attr);
         },
@@ -512,12 +545,12 @@ ssize_t service::get_sci_mode(::bt_conn* conn, const ::bt_gatt_attr* attr, void*
     auto it = std::ranges::find_if(self->sessions_, [&](const auto& s) { return s.conn == conn; });
     if (it == self->sessions_.end())
     {
-        uint8_t mode = uint8_t(sci_mode::NONE);
+        auto mode = uint8_t(sci_mode::NONE);
         return bt_gatt_attr_read(conn, attr, buf, len, offset, &mode, sizeof(mode));
     }
     return bt_gatt_attr_read(conn, attr, buf, len, offset,
-                             c2usb::std_layout_cast<const uint8_t*>(&it->active_sci_mode_),
-                             sizeof(it->active_sci_mode_));
+                             c2usb::std_layout_cast<const uint8_t*>(&it->active_sci_mode),
+                             sizeof(it->active_sci_mode));
 }
 
 bool service::set_sci_mode(::bt_conn* conn, sci_mode mode)
@@ -539,22 +572,22 @@ bool service::set_sci_mode(::bt_conn* conn, sci_mode mode)
         it->conn = conn;
     }
 
-    auto params = std::find_if(sci_mode_params_.begin(), sci_mode_params_.end(),
-                               [mode](const auto& p) { return p.mode == mode; });
+    auto params =
+        std::ranges::find_if(sci_mode_params_, [mode](const auto& p) { return p.mode == mode; });
     if (params == sci_mode_params_.end())
     {
         assert((mode == sci_mode::LOW_POWER) and "Missing mandatory SCI mode parameters");
         return false;
     }
 
-    auto& sci_params = *params;
+    const auto& sci_params = *params;
     if (auto ret = bt_conn_le_conn_rate_request(conn, &sci_params); ret != 0)
     {
         LOG_ERR("Failed to request connection rate change: %d", ret);
         return false;
     }
 
-    it->pending_sci_mode_ = mode;
+    it->pending_sci_mode = mode;
     return true;
 }
 
@@ -573,7 +606,8 @@ void service::fetch_sci_attributes()
     constexpr size_t header_size = offsetof(attributes_type, groups);
 
     struct net_buf* rsp = nullptr;
-    if (auto ret = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MIN_SUPPORTED_CONN_INTERVAL, nullptr, &rsp);
+    if (auto ret =
+            bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MIN_SUPPORTED_CONN_INTERVAL, nullptr, &rsp);
         ret != 0)
     {
         // the response buffer is released by the stack on failure
@@ -582,6 +616,7 @@ void service::fetch_sci_attributes()
     }
 
     attributes_type attrs{};
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-union-access): Zephyr net_buf API
     if (rsp->len >= (offset + header_size))
     {
         const uint8_t* data = rsp->data + offset;
@@ -607,6 +642,7 @@ void service::fetch_sci_attributes()
     {
         LOG_ERR("Min supported connection interval response too short: %u", rsp->len);
     }
+    // NOLINTEND(cppcoreguidelines-pro-type-union-access)
     net_buf_unref(rsp);
 
     // only publish complete information, a non-zero min_supported_conn_interval
@@ -621,7 +657,7 @@ void service::connection_rate_callback(::bt_conn* conn, uint8_t status,
     {
         return;
     }
-    auto change_params = connection_rate_params{conn, params};
+    auto change_params = connection_rate_params{.conn = conn, .params = params};
     for_each<const connection_rate_params, &service::connection_rate_changed>(&change_params);
 }
 
@@ -632,12 +668,12 @@ void service::connection_rate_changed(const connection_rate_params* p)
     {
         return;
     }
-    auto new_mode = it->pending_sci_mode_;
-    it->pending_sci_mode_ = sci_mode::NONE;
+    auto new_mode = it->pending_sci_mode;
+    it->pending_sci_mode = sci_mode::NONE;
     if (new_mode != sci_mode::NONE)
     {
-        auto mode_params = std::find_if(sci_mode_params_.begin(), sci_mode_params_.end(),
-                                        [new_mode](const auto& p) { return p.mode == new_mode; });
+        auto mode_params = std::ranges::find_if(sci_mode_params_, [new_mode](const auto& p)
+                                                { return p.mode == new_mode; });
         if ((mode_params == sci_mode_params_.end()) or !mode_params->match(*p->params))
         {
             LOG_WRN("Connection %p rate change does not match requested SCI mode %u", p->conn,
@@ -648,16 +684,15 @@ void service::connection_rate_changed(const connection_rate_params* p)
     if (new_mode == sci_mode::NONE)
     {
         // no pending SCI mode change request, find a matching mode
-        auto matching_params =
-            std::find_if(sci_mode_params_.begin(), sci_mode_params_.end(),
-                         [in = p->params](const auto& p) { return p.match(*in); });
+        auto matching_params = std::ranges::find_if(
+            sci_mode_params_, [in = p->params](const auto& p) { return p.match(*in); });
         new_mode =
             (matching_params != sci_mode_params_.end()) ? matching_params->mode : sci_mode::NONE;
     }
 
-    if (new_mode != it->active_sci_mode_)
+    if (new_mode != it->active_sci_mode)
     {
-        it->active_sci_mode_ = new_mode;
+        it->active_sci_mode = new_mode;
         LOG_INF("Connection %p SCI mode changed to %u", p->conn, uint8_t(new_mode));
         sci_mode_attr()->notify(
             std::span<const uint8_t>(c2usb::std_layout_cast<const uint8_t*>(&new_mode),
@@ -697,8 +732,9 @@ void service::connect_callback(::bt_conn* conn, uint8_t err)
     }
 }
 
-#if defined(CONFIG_BT_SMP)
-void service::security_changed_callback(::bt_conn* conn, bt_security_t level, bt_security_err err)
+#ifdef CONFIG_BT_SMP
+void service::security_changed_callback(::bt_conn* conn, [[maybe_unused]] bt_security_t level,
+                                        bt_security_err err)
 {
     if (err == BT_SECURITY_ERR_SUCCESS)
     {
@@ -717,7 +753,7 @@ void service::disconnected(::bt_conn* conn)
     }
 }
 
-void service::disconnect_callback(::bt_conn* conn, uint8_t reason)
+void service::disconnect_callback(::bt_conn* conn, [[maybe_unused]] uint8_t reason)
 {
     for_each<::bt_conn, &service::disconnected>(conn);
 }
@@ -727,7 +763,7 @@ void service::disconnect_callback(::bt_conn* conn, uint8_t reason)
 BT_CONN_CB_DEFINE(hid_over_gatt_conn_callbacks) = {
     .connected = &bluetooth::hid_over_gatt::service::connect_callback,
     .disconnected = &bluetooth::hid_over_gatt::service::disconnect_callback,
-#if defined(CONFIG_BT_SMP)
+#ifdef CONFIG_BT_SMP
     .security_changed = &bluetooth::hid_over_gatt::service::security_changed_callback,
 #endif
 #if CONFIG_C2USB_HOGP_SCI

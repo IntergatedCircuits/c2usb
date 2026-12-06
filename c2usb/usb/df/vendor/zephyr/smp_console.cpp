@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include "usb/df/class/cdc_acm.hpp"
 #include "usb/df/vendor/zephyr/smp_console.hpp"
 #include <mgmt/mcumgr/transport/smp_internal.h>
+#include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net_buf.h>
@@ -33,6 +40,8 @@ smp_console::smp_console(const std::span<uint8_t>& tx_buffer, const std::span<ui
       rx_buffer_{rx_buffer}
 {
     smp_.functions.output = smp_tx_packet;
+    // still called by older Zephyr versions
+    // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
     smp_.functions.get_mtu = smp_get_mtu;
     [[maybe_unused]] int ret = ::smp_transport_init(&smp_);
     assert(ret == 0);
@@ -89,7 +98,7 @@ void smp_console::data_received(const std::span<uint8_t>& rx)
     for (size_t offset = 0; offset < rx.size();)
     {
         auto remaining = rx.subspan(offset);
-        auto newline = std::find(remaining.begin(), remaining.end(), '\n');
+        auto newline = std::ranges::find(remaining, '\n');
         size_t length = newline == remaining.end()
                             ? remaining.size()
                             : static_cast<size_t>(newline - remaining.begin()) + 1;
@@ -117,14 +126,14 @@ void smp_console::process_rx_range(const std::span<uint8_t>& rx)
     }
 
     // append the received fragment to the buffer
-    std::copy(rx.begin(), rx.end(), smp_rx_fragment_.begin() + smp_rx_fragment_size_);
+    std::ranges::copy(rx, smp_rx_fragment_.begin() + smp_rx_fragment_size_);
     smp_rx_fragment_size_ += rx.size();
 
     if (delimited)
     {
         // process the complete fragment
         if (auto* packet = ::mcumgr_serial_process_frag(&smp_rx_ctxt_, smp_rx_fragment_.data(),
-                                                        smp_rx_fragment_size_);
+                                                        static_cast<int>(smp_rx_fragment_size_));
             packet != nullptr)
         {
             ::smp_rx_req(&smp_, packet);
@@ -172,7 +181,7 @@ int smp_console::smp_tx_raw(const void* data, int len)
         {
             return -ENOTCONN;
         }
-        size_t count = static_cast<size_t>(len);
+        auto count = static_cast<size_t>(len);
         if (auto to_consume =
                 self->tx_buffer_.write(reinterpret_cast<const uint8_t*>(data), &count);
             to_consume)
@@ -203,6 +212,7 @@ int smp_console::smp_tx_packet(::net_buf* buf)
     if (auto* self = &handle(); self->get_line_config().data_terminal_ready())
     {
         self->tx_signal_.try_acquire();
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): Zephyr net_buf API
         ret = mcumgr_serial_tx_pkt(buf->data, buf->len, smp_tx_raw);
     }
 

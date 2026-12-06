@@ -20,21 +20,21 @@ class udc_mac : public df::mac
   public:
     static constexpr usb::speeds supported_speeds()
     {
-        return usb::speeds(usb::speed::FULL
+        return {usb::speed::FULL
 #if CONFIG_UDC_DRIVER_HIGH_SPEED_SUPPORT_ENABLED
-                           ,
-                           usb::speed::HIGH
+                ,
+                usb::speed::HIGH
 #endif
-        );
+        };
     }
 
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size);
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state power_state);
     ~udc_mac() override;
 
-    const ::device* driver_device() const { return dev_; }
+    [[nodiscard]] const ::device* driver_device() const { return dev_; }
 
-    static void worker(void*, void*, void*);
+    static void worker(void* p1, void* p2, void* p3);
 
   private:
     /// @brief  The bits of a MAC in the event group shared by all MACs.
@@ -80,9 +80,9 @@ class udc_mac : public df::mac
     [[nodiscard]] unsigned slot_shift() const { return slot_shift(slot_); }
 
     const ::device* dev_;
-    usb::df::ep_flags stall_flags_{};
-    usb::df::ep_flags busy_flags_{};
-    std::span<::net_buf*> ep_bufs_{};
+    usb::df::ep_flags stall_flags_;
+    usb::df::ep_flags busy_flags_;
+    std::span<::net_buf*> ep_bufs_;
     ::net_buf* ctrl_buf_{};
     ::net_buf* setup_buf_{};
     ::net_buf* status_buf_{};
@@ -105,7 +105,7 @@ class udc_mac : public df::mac
     size_t take_ep_events(endpoint::address addr, ::zephyr::slist& dest);
     bool is_ep_event_pending(::net_buf* buf);
     void discard_ep_events();
-    void discard_ep_event(::net_buf* buf);
+    static void discard_ep_event(::net_buf* buf);
 
     void process_events(uint32_t events);
     /// @brief  Processes the transfers and resets of the FIFO, in their order.
@@ -126,17 +126,17 @@ class udc_mac : public df::mac
     void disable();
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;
-    usb::df::ep_handle ep_address_to_handle(endpoint::address addr) const override;
-    endpoint::address ep_handle_to_address(usb::df::ep_handle eph) const;
-    usb::df::ep_handle ep_config_to_handle(const usb::df::config::endpoint& ep) const override;
-    ::net_buf* const& ep_handle_to_buf(usb::df::ep_handle eph) const;
-    usb::df::ep_handle ep_buf_to_handle(const ::net_buf* buf) const;
+    [[nodiscard]] usb::df::ep_handle ep_address_to_handle(endpoint::address addr) const override;
+    [[nodiscard]] endpoint::address ep_handle_to_address(usb::df::ep_handle eph) const;
+    [[nodiscard]] usb::df::ep_handle ep_config_to_handle(const usb::df::config::endpoint& ep) const override;
+    [[nodiscard]] ::net_buf* const& ep_handle_to_buf(usb::df::ep_handle eph) const;
+    [[nodiscard]] usb::df::ep_handle ep_buf_to_handle(const ::net_buf* buf) const;
 
     void init(const usb::speeds& speeds) override;
     void deinit() override;
     usb::result signal_remote_wakeup() override;
-    usb::speed speed() const override;
-    uint16_t control_ep_max_packet_size(usb::speed speed) const override;
+    [[nodiscard]] usb::speed speed() const override;
+    [[nodiscard]] uint16_t control_ep_max_packet_size(usb::speed speed) const override;
 
     bool is_in_control_buffer(const uint8_t* data, size_t size);
     static ::net_buf* move_data_out(::net_buf* buf, usb::df::transfer t);
@@ -157,7 +157,7 @@ class udc_mac : public df::mac
     usb::result ep_receive(const usb::df::transfer& xfer) override;
     usb::result ep_close(usb::df::ep_handle& eph) override;
     usb::result ep_cancel(usb::df::ep_handle eph) override;
-    bool ep_is_stalled(usb::df::ep_handle eph) const override;
+    [[nodiscard]] bool ep_is_stalled(usb::df::ep_handle eph) const override;
     usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
 
     bool setup_test_mode(uint8_t mode_selector) override;

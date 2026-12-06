@@ -11,6 +11,7 @@
 
 namespace usb::df::zephyr
 {
+// NOLINTNEXTLINE(cppcoreguidelines-virtual-class-destructor): singleton, see handle()
 class shell : public usb::df::cdc::acm::function
 {
   public:
@@ -67,10 +68,9 @@ class shell : public usb::df::cdc::acm::function
         size_type read(uint8_t* data, size_type length, bool restore);
         bool set_produced(const std::span<uint8_t>& data, uint8_t restored_byte);
     } rx_buffer_;
-    ::smp_transport smp_;
+    ::smp_transport smp_{};
     ::mcumgr_serial_rx_ctxt smp_rx_ctxt_{};
     std::array<uint8_t, MCUMGR_SERIAL_MAX_FRAME> smp_rx_fragment_{};
-    uint8_t smp_rx_restore_byte_{};
     size_t smp_rx_fragment_size_{};
 
     static int smp_tx_packet(::net_buf* buf);

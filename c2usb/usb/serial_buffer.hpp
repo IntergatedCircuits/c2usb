@@ -14,7 +14,7 @@ class double_buffer
 {
   public:
     using size_type = TSize;
-    constexpr double_buffer(const std::span<T>& space)
+    constexpr explicit double_buffer(const std::span<T>& space)
         : buffer_{space.data()}, size_{space.size() / 2}
     {}
 
@@ -64,7 +64,7 @@ class serial_tx_buffer : public double_buffer<uint8_t>
     using base::size;
     using base::size_type;
 
-    static constexpr size_type consuming_flag = (std::numeric_limits<size_type>::max() / 2) + 1;
+    static constexpr size_type CONSUMING_FLAG = (std::numeric_limits<size_type>::max() / 2) + 1;
     std::array<std::atomic<size_type>, 2> pos_{};
 
   public:

@@ -20,6 +20,7 @@ class enum_iterator
     using reference = value_type;
 
     constexpr enum_iterator() = default;
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr enum_iterator(value_type v)
         : value_(v)
     {}

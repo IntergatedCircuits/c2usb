@@ -1,3 +1,7 @@
+# etl's option(NO_SYSTEM_INCLUDE) only respects a cache variable (its policy CMP0077 is unset), and
+# etl is configured later than c2usb (modules are processed in alphabetical order)
+set(NO_SYSTEM_INCLUDE ON CACHE BOOL "Do not include etl with -isystem")
+
 if(CONFIG_C2USB)
     # hid-rp and etl are west modules, built by their own zephyr CMakeLists.txt
     set(C2USB_SDK_PROVIDED_DEPENDENCIES hid-rp etl)
@@ -16,6 +20,9 @@ if(CONFIG_C2USB)
     add_subdirectory(drivers/usb/udc_vbus)
 
     zephyr_include_directories(${CMAKE_CURRENT_LIST_DIR})
+
+    include(${CMAKE_CURRENT_LIST_DIR}/../cmake/clang_tidy.cmake)
+    c2usb_clang_tidy(c2usb)
 
     # set the standard compiler flag based on zephyr Kconfig, so e.g. assert() works as intended,
     # after all modules and the application have added their compiler flags

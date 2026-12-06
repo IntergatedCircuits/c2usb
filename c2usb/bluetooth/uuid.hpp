@@ -12,7 +12,7 @@
 
 namespace bluetooth
 {
-#if defined(BT_UUID_INIT_16)
+#ifdef BT_UUID_INIT_16
 using uuid = ::bt_uuid;
 
 inline bool operator==(const uuid& u1, const uuid& u2)
@@ -26,8 +26,8 @@ inline bool operator==(const uuid& u1, const uuid& u2)
 template <uint16_t UUID_CODE>
 inline C2USB_STATIC_CONSTEXPR const uuid& uuid16()
 {
-    static C2USB_STATIC_CONSTEXPR const ::bt_uuid_16 u BT_UUID_INIT_16(UUID_CODE);
-    return u.uuid;
+    static C2USB_STATIC_CONSTEXPR const ::bt_uuid_16 value BT_UUID_INIT_16(UUID_CODE);
+    return value.uuid;
 }
 
 /// @brief  128-bit UUID structure definition
@@ -40,8 +40,9 @@ inline C2USB_STATIC_CONSTEXPR const uuid& uuid16()
 template <uint32_t W32, uint16_t W1, uint16_t W2, uint16_t W3, uint64_t W48>
 inline C2USB_STATIC_CONSTEXPR const uuid& uuid128()
 {
-    static C2USB_STATIC_CONSTEXPR const ::bt_uuid_128 u BT_UUID_INIT_128(BT_UUID_128_ENCODE(W32, W1, W2, W3, W48));
-    return u.uuid;
+    static C2USB_STATIC_CONSTEXPR const ::bt_uuid_128 value BT_UUID_INIT_128(
+        BT_UUID_128_ENCODE(W32, W1, W2, W3, W48));
+    return value.uuid;
 }
 #elif defined(BLE_UUID16_INIT)
 

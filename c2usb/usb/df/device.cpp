@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/device.hpp"
+#include <cassert>
+#include <cstdint>
+#include <span>
+#include <variant>
+#include "usb/base.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/function.hpp"
+#include "usb/endpoint.hpp"
 #include "usb/standard/descriptors.hpp"
+#include "usb/standard/requests.hpp"
+#include <string_view>
 
 
 namespace usb::df
@@ -82,7 +91,7 @@ void device::on_control_data(message& msg)
         {
             return msg.confirm();
         }
-        else if (extension_.control_data(*this, msg))
+        if (extension_.control_data(*this, msg))
         {
             return;
         }

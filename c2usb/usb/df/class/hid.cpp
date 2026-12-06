@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/hid.hpp"
+#include <cassert>
+#include <cstdint>
+#include <span>
+#include "c2usb.hpp"
+#include "hid/application.hpp"
+#include "hid/transport.hpp"
+#include "usb/base.hpp"
+#include "usb/class/hid.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/transfer.hpp"
 #include "usb/standard/descriptors.hpp"
+#include "usb/standard/requests.hpp"
+#include <hid/report.hpp>
 #include <magic_enum/magic_enum.hpp>
 
 using namespace ::hid;
@@ -204,7 +216,8 @@ void function::control_setup_request(message& msg, const config::interface& ifac
     }
 }
 
-void function::set_protocol(message& msg, const config::interface& iface)
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static): uses members with boot protocol
+void function::set_protocol(message& msg, [[maybe_unused]] const config::interface& iface)
 {
 #if CONFIG_C2USB_HID_BOOT_PROTOCOL
     auto prot = static_cast<protocol>(msg.request().wValue.low_byte());

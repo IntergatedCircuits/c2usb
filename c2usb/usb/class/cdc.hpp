@@ -228,14 +228,14 @@ enum class code : uint8_t
 
 struct header : public usb::control::request
 {
-    constexpr header(notification::code c, uint16_t value = 0, uint16_t len = 0)
+    constexpr explicit header(notification::code c, uint16_t value = 0, uint16_t len = 0)
         : request(direction::IN, type::CLASS, recipient::INTERFACE, c, value, len)
     {}
 };
 
 struct network_connection : public header
 {
-    constexpr network_connection(bool connected)
+    constexpr explicit network_connection(bool connected)
         : header(code::NETWORK_CONNECTION, uint16_t(connected))
     {}
 };
@@ -254,7 +254,7 @@ struct speed_change : public header
           DLBitRate(downlink_bitrate_bps),
           ULBitRate(uplink_bitrate_bps)
     {}
-    constexpr speed_change(uint32_t bitrate_bps)
+    constexpr explicit speed_change(uint32_t bitrate_bps)
         : speed_change(bitrate_bps, bitrate_bps)
     {}
 
@@ -264,7 +264,7 @@ struct speed_change : public header
 
 struct aux_jack_hook_state : public header
 {
-    constexpr aux_jack_hook_state(bool off_hook)
+    constexpr explicit aux_jack_hook_state(bool off_hook)
         : header(code::AUX_JACK_HOOK_STATE, uint16_t(off_hook))
     {}
 };
@@ -278,7 +278,8 @@ struct ring_detect : public header
 
 struct serial_state : public header
 {
-    serial_state(serial::state s) // NOLINT(performance-unnecessary-value-param)
+    // NOLINTNEXTLINE(performance-unnecessary-value-param)
+    explicit serial_state(serial::state s)
         : header(code::SERIAL_STATE, 0, sizeof(serial_state) - sizeof(header)), SerialState(s)
     {}
 
@@ -481,23 +482,23 @@ enum class type : uint8_t
     MBIM_FUNCTIONAL = 0x1B,
     MBIM_EXTENDED_FUNCTIONAL = 0x1C,
     NCM_EXTENDED_CAPABILITY = 0x1D,
-    NCM_EXTENDED_FEATURE = 0x1E
+    NCM_EXTENDED_FEATURE = 0x1E,
 };
-}
+} // namespace comm
 namespace data
 {
 enum class type : uint8_t
 {
     HEADER = 0x00,
 };
-}
+} // namespace data
 
 template <class T, typename TEnum = comm::type>
 struct descriptor : public usb::descriptor<T>
 {
     constexpr static auto TYPE_CODE = cdc::descriptor::type::INTERFACE;
 
-    constexpr static TEnum functional_type() { return (T::FUNC_TYPE_CODE); }
+    constexpr static TEnum functional_type() { return T::FUNC_TYPE_CODE; }
 
     uint8_t bDescriptorSubtype{static_cast<uint8_t>(functional_type())};
 };
@@ -519,7 +520,7 @@ struct union_ : public descriptor<union_<SIZE>>
     std::array<uint8_t, SIZE> bSubordinateInterfaces{};
 
     constexpr union_() = default;
-    constexpr union_(uint8_t first_if)
+    constexpr explicit union_(uint8_t first_if)
         : bControlInterface(first_if)
     {
         for (auto& next_if : bSubordinateInterfaces)

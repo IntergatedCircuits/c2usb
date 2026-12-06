@@ -83,10 +83,5 @@ target_compile_options(${PROJECT_NAME}
         >
 )
 
-if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    find_program(CLANG_TIDY_EXE NAMES "clang-tidy-23" "clang-tidy" REQUIRED)
-    set_target_properties(${PROJECT_NAME}
-        PROPERTIES
-            CXX_CLANG_TIDY "${CLANG_TIDY_EXE}"
-    )
-endif()
+include(${PROJECT_SOURCE_DIR}/cmake/clang_tidy.cmake)
+c2usb_clang_tidy(${PROJECT_NAME})

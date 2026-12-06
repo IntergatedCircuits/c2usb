@@ -58,7 +58,7 @@ class function : public cdc::function
     /// @param name: the name of the function
     constexpr function(const usb::cdc::mac_address& if_address, network_interface& netif,
                        const ntb_buffer& ntb_buf, const char_t* name = {})
-        : cdc::function(name, extra_string_count),
+        : cdc::function(name, EXTRA_STRING_COUNT),
           if_address_(if_address),
           netif_(netif),
           ntb_in_{ntb_buf.in},
@@ -160,7 +160,7 @@ class function : public cdc::function
     void get_msos2_subset(const config::interface& iface, uint8_t iface_index,
                           df::buffer& buffer) const override;
 
-    static constexpr unsigned extra_string_count = 1; // MAC address as string descriptor
+    static constexpr unsigned EXTRA_STRING_COUNT = 1; // MAC address as string descriptor
     using flag_type = uint16_t;
     using page_type = uint8_t;
     c2usb::result try_send(flag_type flags_to_clear = 0);
@@ -171,15 +171,15 @@ class function : public cdc::function
         return flag << flag_type(page);
     }
 
-    static constexpr flag_type ntb_pending_flag = 0x1;
-    static constexpr flag_type ntb_manipulate_flag = 0x4;
-    static constexpr flag_type ntb_connected_flag = 0x10;
-    static constexpr flag_type ntb_clear_to_send_flag = 0x40;
-    static constexpr flag_type ntb_receiving_flag = 0x40;
-    static constexpr flag_type ntb_notify_flag = 0x100;
+    static constexpr flag_type NTB_PENDING_FLAG = 0x1;
+    static constexpr flag_type NTB_MANIPULATE_FLAG = 0x4;
+    static constexpr flag_type NTB_CONNECTED_FLAG = 0x10;
+    static constexpr flag_type NTB_CLEAR_TO_SEND_FLAG = 0x40;
+    static constexpr flag_type NTB_RECEIVING_FLAG = 0x40;
+    static constexpr flag_type NTB_NOTIFY_FLAG = 0x100;
 
-    static constexpr flag_type ntb_all_rx_flags =
-        (ntb_receiving_flag << flag_type(0)) | (ntb_receiving_flag << flag_type(1));
+    static constexpr flag_type NTB_ALL_RX_FLAGS = static_cast<flag_type>(NTB_RECEIVING_FLAG << 0) |
+                                                  static_cast<flag_type>(NTB_RECEIVING_FLAG << 1);
 
     bool pop_datagram_from(page_type page, std::span<const uint8_t>& dg);
     bool ntb_receive(page_type page, bool raised_flag = false);

@@ -2,10 +2,17 @@
 #include "usb/class/cdc_ncm_ntb.hpp"
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
+#include "c2usb.hpp"
 #include "test_framework.hpp"
+#include "usb/class/cdc.hpp"
+#include <type_traits>
 
 // ---------------------------------------------------------------------------
 // NTB byte-level builder helpers
@@ -202,7 +209,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_ndp_at_end()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     idx_t dg_off = static_cast<idx_t>(T::header_size);
     idx_t ndp_off = static_cast<idx_t>(T::header_size + DG_SIZE);
@@ -222,7 +229,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_ndp_at_front()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     idx_t ndp_off = static_cast<idx_t>(T::header_size);
     size_t ndp_len = T::ndp_datagram_offset + 2 * T::datagram_ptr_size; // 1 dg + terminator
@@ -242,7 +249,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_ndp_in_middle()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     idx_t dg0_off = static_cast<idx_t>(T::header_size);
     idx_t ndp_off = static_cast<idx_t>(dg0_off + DG_SIZE);
@@ -266,7 +273,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_two_ndps()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     size_t ndp_single_len = T::ndp_datagram_offset + 2 * T::datagram_ptr_size; // 1 dg + terminator
 
@@ -294,7 +301,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_circular_ndps()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     size_t ndp_single_len = T::ndp_datagram_offset + 2 * T::datagram_ptr_size; // 1 dg + terminator
 
@@ -322,7 +329,7 @@ template <size_t BIT_SIZE>
 std::vector<uint8_t> make_ntb_empty_ndp()
 {
     using T = ntb_traits<BIT_SIZE>;
-    using idx_t = typename T::index_t;
+    using idx_t = T::index_t;
 
     idx_t ndp_off = static_cast<idx_t>(T::header_size);
     size_t ndp_len = T::ndp_datagram_offset + T::datagram_ptr_size; // 0 dgs + terminator
@@ -344,7 +351,7 @@ auto make_rx_ctx(const std::vector<uint8_t>& ntb)
     auto storage = std::make_shared<std::vector<uint32_t>>(page_bytes * 2 / sizeof(uint32_t), 0u);
     ctx_t ctx(std::span<uint32_t>(storage->data(), storage->size()));
     std::memcpy(ctx.data(false), ntb.data(), ntb.size());
-    ctx.length[0] = static_cast<typename ctx_t::size_type>(ntb.size());
+    ctx.length[0] = static_cast<ctx_t::size_type>(ntb.size());
     ctx.set_header(ctx.data(false));
     return std::pair{ctx, storage};
 }
@@ -510,7 +517,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_end<BIT_SIZE>();
         // Corrupt BlockLength at [8..] to be non-aligned; grow span to match
         auto bl = static_cast<index_t>(buf.size() + 1);
@@ -536,7 +543,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_end<BIT_SIZE>();
         // set NdpIndex to 4, which is < header_size
         write_le<index_t>(buf.data() + T::ndp_index_offset, 4);
@@ -548,7 +555,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_end<BIT_SIZE>();
         // Point NdpIndex to the very last byte - NDP base won't fit
         write_le<index_t>(buf.data() + T::ndp_index_offset, static_cast<index_t>(buf.size() - 1));
@@ -605,7 +612,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_front<BIT_SIZE>();
         // NDP right after the header, Datagram[0] at NDP + ndp_datagram_offset
         constexpr size_t dg_ptr_off = T::header_size + T::ndp_datagram_offset;
@@ -619,7 +626,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_front<BIT_SIZE>();
         constexpr size_t dg_ptr_off = T::header_size + T::ndp_datagram_offset;
         // DatagramLength follows DatagramIndex
@@ -633,7 +640,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
-        using index_t = typename T::index_t;
+        using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_front<BIT_SIZE>();
         constexpr size_t dg_ptr_off = T::header_size + T::ndp_datagram_offset;
         // 8 < DG_MIN=14

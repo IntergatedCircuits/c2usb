@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "raw_to_hex_string.hpp"
+#include <array>
+#include <cstdint>
+#include <span>
 #include "test_framework.hpp"
+#include <string_view>
 
 using namespace std::literals;
 

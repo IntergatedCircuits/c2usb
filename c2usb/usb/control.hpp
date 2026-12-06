@@ -44,8 +44,8 @@ struct request_id : public request_base
     template <typename T>
     constexpr request_id(usb::direction dir, request_base::type t, request_base::recipient rec,
                          T code)
-        : bmRequestType((static_cast<uint8_t>(dir) << 7) | (static_cast<uint8_t>(t) << 5) |
-                        (static_cast<uint8_t>(rec))),
+        : bmRequestType((static_cast<unsigned>(dir) << 7) | (static_cast<unsigned>(t) << 5) |
+                        static_cast<unsigned>(rec)),
           bRequest(static_cast<uint8_t>(code))
     {}
 
@@ -55,7 +55,7 @@ struct request_id : public request_base
     }
     [[nodiscard]] constexpr auto type() const
     {
-        return static_cast<request_base::type>((bmRequestType >> 5) & 3);
+        return static_cast<request_base::type>((static_cast<unsigned>(bmRequestType) >> 5) & 3);
     }
     [[nodiscard]] constexpr auto recipient() const
     {
@@ -65,6 +65,7 @@ struct request_id : public request_base
 
     constexpr bool operator==(const request_id&) const = default;
 
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator uint16_t() const
     {
 #ifdef __cpp_lib_bit_cast
@@ -97,6 +98,7 @@ struct request : public request_id
     struct splittable_uint16_t : public le_uint16_t
     {
         constexpr splittable_uint16_t() = default;
+        // NOLINTNEXTLINE(*-explicit-constructor)
         constexpr splittable_uint16_t(uint16_t value)
             : le_uint16_t(value)
         {}
@@ -111,6 +113,7 @@ struct request : public request_id
         {
             return static_cast<uint16_t>(*this) == static_cast<uint16_t>(rhs);
         }
+        // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method): returns derived type
         constexpr splittable_uint16_t& operator=(uint16_t value)
         {
             static_cast<le_uint16_t&>(*this) = value;

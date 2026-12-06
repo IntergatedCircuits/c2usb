@@ -115,7 +115,7 @@ class function : public polymorphic
     {}
     virtual void disable([[maybe_unused]] const config::interface& iface) {}
 
-    constexpr function(istring istr_count)
+    constexpr explicit function(istring istr_count)
         : istr_count_(istr_count)
     {}
 
@@ -153,7 +153,7 @@ class named_function : public function
     [[nodiscard]] constexpr const char_t* name() const { return name_; }
 
   protected:
-    constexpr named_function(const char_t* name = {})
+    constexpr explicit named_function(const char_t* name = {})
         : function(static_cast<istring>(name != nullptr)), name_(name)
     {}
     constexpr named_function(const char_t* name, istring istr_extra_count)

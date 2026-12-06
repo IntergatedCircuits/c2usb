@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/cdc_acm.hpp"
+#include <cassert>
+#include <cstdint>
+#include <span>
+#include "c2usb.hpp"
+#include "usb/base.hpp"
+#include "usb/class/cdc.hpp"
+#include "usb/df/class/cdc.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
 
 namespace usb::df::cdc::acm

@@ -13,25 +13,27 @@ struct function_traits<TRet (*)(Args...)>
 {
     using return_type = TRet;
     using arg_types = std::tuple<Args...>;
-    static constexpr std::size_t arg_count = sizeof...(Args);
+    static constexpr std::size_t ARG_COUNT = sizeof...(Args);
 };
 
 template <typename Func>
-constexpr auto function_arg_count(Func func)
+constexpr auto function_arg_count([[maybe_unused]] Func func)
 {
-    return function_traits<Func>::arg_count;
+    return function_traits<Func>::ARG_COUNT;
 }
 
 template <typename Func, typename... Args>
 auto invoke_function(Func func, Args&&... args)
 {
-    constexpr std::size_t func_arg_count = function_traits<Func>::arg_count;
+    constexpr std::size_t func_arg_count = function_traits<Func>::ARG_COUNT;
     auto args_tuple = std::forward_as_tuple(std::forward<Args>(args)...);
 
-    return []<typename Tuple, std::size_t... Indices>(Func func, Tuple&& args_tuple,
-                                                      std::index_sequence<Indices...>)
+    // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): forwarded in the body
+    return []<typename Tuple, std::size_t... INDICES>(Func func, Tuple&& args_tuple,
+                                                      std::index_sequence<INDICES...>)
     {
-        return func(std::get<Indices>(std::forward<Tuple>(args_tuple))...);
+        // NOLINTNEXTLINE(bugprone-use-after-move): each element is forwarded once
+        return func(std::get<INDICES>(std::forward<Tuple>(args_tuple))...);
     }(func, std::move(args_tuple), std::make_index_sequence<func_arg_count>{});
 }
 

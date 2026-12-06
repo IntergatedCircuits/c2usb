@@ -19,11 +19,12 @@ struct remote_wakeup_tag
     constexpr explicit remote_wakeup_tag(bool enabled = false)
         : enabled_(enabled)
     {}
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator bool() const { return enabled_; }
 
   private:
     bool enabled_;
-} constexpr inline remote_wakeup{true};
+} constexpr inline remote_wakeup{true}; // NOLINT(readability-identifier-naming): reads as a flag
 
 /// @brief  Contains all power-related configuration data.
 class power
@@ -48,12 +49,12 @@ class power
 
     [[nodiscard]] constexpr auto power_source() const
     {
-        return static_cast<usb::power::source>((value_ >> 6) & 1);
+        return static_cast<usb::power::source>((static_cast<unsigned>(value_) >> 6) & 1);
     }
     [[nodiscard]] constexpr bool self_powered() const { return static_cast<bool>(power_source()); }
     [[nodiscard]] constexpr auto remote_wakeup() const
     {
-        return static_cast<bool>((value_ >> 5) & 1);
+        return static_cast<bool>((static_cast<unsigned>(value_) >> 5) & 1);
     }
     [[nodiscard]] constexpr unsigned max_power_mA() const { return value_ >> 7; }
     [[nodiscard]] constexpr bool valid() const { return value_ != 0; }
@@ -63,10 +64,10 @@ class power
     [[nodiscard]] constexpr uint8_t desc_attributes() const { return 0x80 | value_; }
 
   protected:
-    constexpr power(source src = source::BUS, uint16_t max_current_mA = 100,
-                    remote_wakeup_tag remote_wake = remote_wakeup_tag())
-        : value_((static_cast<uint16_t>(bool(remote_wake)) << 5) |
-                 (static_cast<uint16_t>(src) << 6) | (max_current_mA << 7))
+    constexpr explicit power(source src = source::BUS, uint16_t max_current_mA = 100,
+                             remote_wakeup_tag remote_wake = remote_wakeup_tag())
+        : value_((static_cast<unsigned>(bool(remote_wake)) << 5) |
+                 (static_cast<unsigned>(src) << 6) | (static_cast<unsigned>(max_current_mA) << 7))
     {}
 
   private:
@@ -82,7 +83,7 @@ class alignas(std::uintptr_t) header : public power
     /// @brief  Constructs the header for a configuration.
     /// @param  p: the power settings for the given configuration
     /// @param  name: an optional name that will be used as the iConfiguration string descriptor
-    constexpr header(const power& p, const char_t* name = {})
+    constexpr explicit header(const power& p, const char_t* name = {})
         : power(p), name_(name)
     {}
     [[nodiscard]] constexpr const char_t* name() const { return name_; }
@@ -117,8 +118,8 @@ class alignas(std::uintptr_t) interface
     /// @param  function_index: relative index of this interface in the function's interface set
     /// @param  alt_settings: the number of alternate settings supported by this interface
     /// @param  sof_notify: whether the function requires start-of-frame notifications
-    constexpr interface(df::function& func, uint8_t function_index = 0, uint8_t alt_settings = 0,
-                        bool sof_notify = false)
+    constexpr explicit interface(df::function& func, uint8_t function_index = 0,
+                                 uint8_t alt_settings = 0, bool sof_notify = false)
         : alt_settings_(alt_settings), function_index_(function_index), function_(&func)
     {
         // only first byte is guaranteed to exist on all platforms
@@ -161,6 +162,7 @@ class alignas(std::uintptr_t) endpoint : public standard::descriptor::endpoint
     /// @param  desc: the endpoint descriptor to use for this endpoint
     /// @param  unused: set to true if this endpoint doesn't transfer data,
     ///         but is required to be present in the configuration descriptor
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr endpoint(const standard::descriptor::endpoint& desc, bool unused = false)
         : standard::descriptor::endpoint(desc)
     {
@@ -176,6 +178,7 @@ class alignas(std::uintptr_t) endpoint : public standard::descriptor::endpoint
     endpoint& operator=(const endpoint&) = delete;
     endpoint(endpoint&&) = delete;
     endpoint& operator=(endpoint&&) = delete;
+    // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method): destructor, not a method
     ~endpoint() = default;
 
   private:
@@ -191,9 +194,11 @@ class alignas(std::uintptr_t) element
         : raw_()
     {}
 #ifdef __cpp_lib_bit_cast
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr element(const header& h)
         : raw_(std::bit_cast<decltype(raw_)>(h))
     {}
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr element(const endpoint& e)
         : raw_(std::bit_cast<decltype(raw_)>(e))
     {}
@@ -205,6 +210,7 @@ class alignas(std::uintptr_t) element
         : element(&e)
     {}
 #endif
+    // NOLINTNEXTLINE(*-explicit-constructor)
     element(const interface& i)
         : element(&i)
     {}
@@ -226,6 +232,7 @@ class alignas(std::uintptr_t) element
   private:
     std::array<std::uintptr_t, sizeof(header) / sizeof(std::uintptr_t)> raw_;
     template <class T>
+    // NOLINTNEXTLINE(*-explicit-constructor)
     element(const T* in) // NOLINTNEXTLINE(*-type-reinterpret-cast)
         : raw_(*reinterpret_cast<const decltype(raw_)*>(in))
     {
@@ -258,7 +265,7 @@ using valid_test_method = bool (*)(const T&);
 // NOLINTBEGIN(*-type-reinterpret-cast)
 
 /// @brief  View type that allows iterating through the different configuration elements.
-template <class T, bool (*valid_test)(const T&), bool CONTINUE_ON_INVALID = true>
+template <class T, bool (*VALID_TEST)(const T&), bool CONTINUE_ON_INVALID = true>
 class view_base
 {
   public:
@@ -306,16 +313,16 @@ class view_base
                 ++(*this);
                 return retval;
             }
-            reference operator*() const { return *(ptr_); }
+            reference operator*() const { return *ptr_; }
             pointer operator->() const { return ptr_; }
             bool operator==(const iterator& rhs) const
             {
-                return (ptr_ == rhs.ptr_) or (is_footer() and (rhs.is_footer()));
+                return (ptr_ == rhs.ptr_) or (is_footer() and rhs.is_footer());
             }
             bool operator!=(const iterator& rhs) const { return not(*this == rhs); }
 
           private:
-            [[nodiscard]] bool valid() const { return valid_test(*ptr_); }
+            [[nodiscard]] bool valid() const { return VALID_TEST(*ptr_); }
             [[nodiscard]] constexpr bool is_footer() const
             {
                 return reinterpret_cast<const element*>(ptr_)->is_footer();
@@ -335,7 +342,7 @@ class view_base
 
       private:
         friend class view_base;
-        constexpr reverse_view(const_pointer ptr)
+        constexpr explicit reverse_view(const_pointer ptr)
             : ptr_(ptr)
         {}
 
@@ -356,7 +363,7 @@ class view_base
         iterator()
             : ptr_(reinterpret_cast<pointer>(&footer()))
         {}
-        iterator(pointer data)
+        explicit iterator(pointer data)
             : ptr_(data)
         {
             if (skip_position())
@@ -393,12 +400,12 @@ class view_base
         pointer operator->() const { return ptr_; }
         bool operator==(const iterator& rhs) const
         {
-            return (ptr_ == rhs.ptr_) or (is_footer() and (rhs.is_footer()));
+            return (ptr_ == rhs.ptr_) or (is_footer() and rhs.is_footer());
         }
         bool operator!=(const iterator& rhs) const { return not(*this == rhs); }
 
       private:
-        [[nodiscard]] bool valid() const { return valid_test(*ptr_); }
+        [[nodiscard]] bool valid() const { return VALID_TEST(*ptr_); }
         [[nodiscard]] bool is_footer() const
         {
             return reinterpret_cast<const element*>(ptr_)->is_footer();
@@ -409,13 +416,16 @@ class view_base
     };
     using sentinel = iterator;
 
-    [[nodiscard]] iterator begin() const { return safe_ptr(1); }
-    [[nodiscard]] iterator end() const { return reinterpret_cast<decltype(safe_ptr())>(&footer()); }
+    [[nodiscard]] auto begin() const { return iterator(safe_ptr(1)); }
+    [[nodiscard]] auto end() const
+    {
+        return sentinel(reinterpret_cast<decltype(safe_ptr())>(&footer()));
+    }
 
     [[nodiscard]] const reverse_view& reverse() const
-        requires(CONTINUE_ON_INVALID)
+        requires CONTINUE_ON_INVALID
     {
-        return (const reverse_view&)(*this);
+        return reinterpret_cast<const reverse_view&>(*this);
     }
 
     template <class Predicate>
@@ -451,15 +461,15 @@ class view_base
     constexpr bool operator==(const view_base&) const = default;
 
   protected:
-    constexpr view_base(const element* ptr)
+    constexpr explicit view_base(const element* ptr)
         : ptr_(ptr)
     {}
-    view_base(reference& ref)
+    explicit view_base(reference& ref)
         : view_base(std::bit_cast<decltype(ptr_)>(&ref))
     {}
 
     [[nodiscard]] const config::header& info() const
-        requires(CONTINUE_ON_INVALID)
+        requires CONTINUE_ON_INVALID
     {
         return *reinterpret_cast<const config::header*>(safe_ptr());
     }
@@ -492,24 +502,24 @@ class interface_view : public view_base<interface, &element::is_interface, true>
 {
     using base = view_base<interface, element::is_interface, true>;
     friend class view;
-    constexpr interface_view(const element& elem)
+    constexpr explicit interface_view(const element& elem)
         : base(&elem)
     {}
 
   public:
-    using pointer = base::pointer;
-    using reference = base::reference;
+    using base::pointer;
+    using base::reference;
 
     reference operator[](size_t n) const;
 };
 
 /// @brief  Allows iterating through a configuration's all endpoints.
-template <bool (*valid_test)(const endpoint&)>
-class endpoint_view_base : public view_base<endpoint, valid_test, true>
+template <bool (*VALID_TEST)(const endpoint&)>
+class endpoint_view_base : public view_base<endpoint, VALID_TEST, true>
 {
-    using base = view_base<endpoint, valid_test, true>;
+    using base = view_base<endpoint, VALID_TEST, true>;
     friend class view;
-    constexpr endpoint_view_base(const element& elem)
+    constexpr explicit endpoint_view_base(const element& elem)
         : base(&elem)
     {}
     using pointer = base::pointer;
@@ -562,7 +572,7 @@ class interface_endpoint_view : public view_base<endpoint, &element::is_endpoint
 {
     using base = view_base<endpoint, &element::is_endpoint, false>;
     friend class interface;
-    interface_endpoint_view(const interface& iface)
+    explicit interface_endpoint_view(const interface& iface)
         : base(reinterpret_cast<const element*>(&iface))
     {}
 
@@ -586,6 +596,7 @@ class view : protected view_base<header, &element::is_header, true>
     [[nodiscard]] const active_endpoint_view& active_endpoints() const;
 
     template <size_t N>
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr view(const elements<N>& config)
         : base(config.data())
     {}
@@ -626,10 +637,12 @@ class view_list : public reference_array_view<const element, const view>
 {
   public:
     template <std::size_t SIZE>
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr view_list(const std::array<const element*, SIZE>& arr)
         : reference_array_view(arr)
     {}
     template <std::size_t SIZE>
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr view_list(const std::array<view, SIZE>& arr)
         : view_list(*reinterpret_cast<const std::array<const element*, SIZE>*>(&arr))
     {}

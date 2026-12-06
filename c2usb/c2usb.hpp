@@ -30,18 +30,18 @@
 
 namespace c2usb
 {
-using nullptr_t = std::nullptr_t;
+using std::nullptr_t;
 
-using size_t = std::size_t;
+using std::size_t;
 
-using uint8_t = std::uint8_t;
-using uint16_t = std::uint16_t;
-using uint32_t = std::uint32_t;
-using uint64_t = std::uint64_t;
-using int8_t = std::int8_t;
-using int16_t = std::int16_t;
-using int32_t = std::int32_t;
-using int64_t = std::int64_t;
+using std::int16_t;
+using std::int32_t;
+using std::int64_t;
+using std::int8_t;
+using std::uint16_t;
+using std::uint32_t;
+using std::uint64_t;
+using std::uint8_t;
 template <std::size_t BIT_SIZE>
 using le_uint_t = bitfilled::packed_integer<std::endian::little, BIT_SIZE / 8>;
 using le_uint8_t = std::uint8_t;
@@ -88,6 +88,7 @@ class result
 
   public:
     using enum std::errc;
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr result(std::errc err)
         : code_(-static_cast<int>(err))
     {}
@@ -100,6 +101,7 @@ class result
 
     [[nodiscard]] constexpr bool success() const { return code_ == 0; }
 
+    // NOLINTNEXTLINE(readability-identifier-naming): lower case, as std::errc values
     static constexpr std::errc ok = static_cast<std::errc>(0);
     static constexpr std::errc INVALID = static_cast<std::errc>(EINVAL);
     static constexpr std::errc NO_TRANSPORT = static_cast<std::errc>(ENODEV);
@@ -139,13 +141,13 @@ class polymorphic
     polymorphic& operator=(polymorphic&&) = delete;
 };
 
-template <typename Type, std::size_t... sizes>
-constexpr auto join(const std::array<Type, sizes>&... arrays)
+template <typename Type, std::size_t... SIZES>
+constexpr auto join(const std::array<Type, SIZES>&... arrays)
 {
     // https://stackoverflow.com/a/42774523
-    std::array<Type, (sizes + ...)> result;
+    std::array<Type, (SIZES + ...)> result;
     std::size_t index{};
-    ((std::copy_n(arrays.begin(), sizes, result.begin() + index), index += sizes), ...);
+    ((std::copy_n(arrays.begin(), SIZES, result.begin() + index), index += SIZES), ...);
     return result;
 }
 

@@ -17,6 +17,7 @@
 
 namespace bluetooth::att
 {
+// NOLINTNEXTLINE(cppcoreguidelines-use-enum-class): ATT error codes are used as raw values
 enum error : uint8_t
 {
     SUCCESS = 0x00,
@@ -42,13 +43,13 @@ enum error : uint8_t
     WRITE_REQ_REJECTED = 0xfc,
     CCC_IMPROPER_CONF = 0xfd,
     PROCEDURE_IN_PROGRESS = 0xfe,
-    OUT_OF_RANGE = 0xff
+    OUT_OF_RANGE = 0xff,
 };
 
 inline ssize_t error_to_ssize(std::optional<error> err, size_t len)
 {
-    return err.value_or(att::error::SUCCESS) == att::error::SUCCESS ? static_cast<ssize_t>(len)
-                                                                    : BT_GATT_ERR(err.value());
+    return (err.has_value() and (*err != att::error::SUCCESS)) ? BT_GATT_ERR(*err)
+                                                               : static_cast<ssize_t>(len);
 }
 
 } // namespace bluetooth::att
@@ -148,8 +149,9 @@ enum class write_flags : uint8_t
 };
 MAGIC_ENUM_DEFINE_BITWISE_OPERATORS(write_flags);
 
-class attribute;
+struct attribute;
 
+// NOLINTNEXTLINE(performance-enum-size): matches Zephyr's CCC value type
 enum class ccc_flags : uint16_t
 {
     NONE = 0,
@@ -170,30 +172,30 @@ struct ccc_store : ccc_store_base
 {
     constexpr ccc_store() = default;
 
-    template <void (*Changed)(const ::bt_gatt_attr*, ccc_flags) = nullptr,
-              std::optional<att::error> (*CfgWrite)(::bt_conn*, const ::bt_gatt_attr*,
-                                                    ccc_flags) = nullptr,
-              bool (*CfgMatch)(::bt_conn*, const ::bt_gatt_attr*) = nullptr>
+    template <void (*CHANGED)(const ::bt_gatt_attr*, ccc_flags) = nullptr,
+              std::optional<att::error> (*CFG_WRITE)(::bt_conn*, const ::bt_gatt_attr*,
+                                                     ccc_flags) = nullptr,
+              bool (*CFG_MATCH)(::bt_conn*, const ::bt_gatt_attr*) = nullptr>
     static constexpr ccc_store create()
     {
         ccc_store store{};
-        store.cfg_changed = Changed == nullptr ? nullptr
+        store.cfg_changed = CHANGED == nullptr ? nullptr
                                                : [](const ::bt_gatt_attr* attr, uint16_t flags)
         {
-            return Changed(attr, static_cast<ccc_flags>(flags));
+            return CHANGED(attr, static_cast<ccc_flags>(flags));
         };
-        store.cfg_write = CfgWrite == nullptr
+        store.cfg_write = CFG_WRITE == nullptr
                               ? nullptr
                               : [](::bt_conn* conn, const ::bt_gatt_attr* attr, uint16_t flags)
         {
-            return error_to_ssize(CfgWrite(conn, attr, static_cast<ccc_flags>(flags)),
+            return error_to_ssize(CFG_WRITE(conn, attr, static_cast<ccc_flags>(flags)),
                                   sizeof(flags));
         };
-        store.cfg_match = CfgMatch;
+        store.cfg_match = CFG_MATCH;
         return store;
     }
 
-    constexpr size_t cfg_size() const { return sizeof(cfg) / sizeof(cfg[0]); }
+    [[nodiscard]] constexpr size_t cfg_size() const { return sizeof(cfg) / sizeof(cfg[0]); }
 };
 
 /// @brief This class stores the GATT characteristic declaration information.
@@ -201,19 +203,20 @@ class char_decl : public ::bt_gatt_chrc
 {
   public:
     constexpr char_decl(const bluetooth::uuid& id, gatt::properties props, uint16_t handle = 0)
-        : bt_gatt_chrc{.uuid = &id,
-                       .value_handle = handle,
-                       .properties =
-                           static_cast<decltype(std::declval<::bt_gatt_chrc>().properties)>(props)}
+        : bt_gatt_chrc{
+              .uuid = &id,
+              .value_handle = handle,
+              .properties = static_cast<decltype(std::declval<::bt_gatt_chrc>().properties)>(props),
+          }
     {}
 };
 
 /// @brief Values that can be stored by value in a pointer-sized context
 ///        (e.g. an opaque @c void* user data field).
 template <typename T>
-concept PointerStorable = std::is_trivially_copyable_v<T> and (not std::is_pointer_v<T>) and
-                          (sizeof(T) <= sizeof(std::uintptr_t)) and
-                          requires { typename sized_unsigned_t<sizeof(T)>; };
+concept PointerStorable =
+    std::is_trivially_copyable_v<T> and (not std::is_pointer_v<T>) and
+    (sizeof(T) <= sizeof(std::uintptr_t)) and requires { typename sized_unsigned_t<sizeof(T)>; };
 
 /// @brief Stores a small value inside a pointer, instead of pointing to it.
 ///        The value is zero-extended to pointer size, so it can be narrowed back to any
@@ -252,53 +255,62 @@ struct attribute : ::bt_gatt_attr
 
     constexpr attribute() = default;
 
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-member-init,cppcoreguidelines-pro-type-const-cast):
+    // the C struct base is initialized with designated initializers, user_data is non-const in C
     template <typename T>
     constexpr attribute(const bluetooth::uuid& uuid, gatt::permissions perm,
                         ::bt_gatt_attr_read_func_t read, ::bt_gatt_attr_write_func_t write,
                         T* user_data = nullptr)
-        : bt_gatt_attr{.uuid = &uuid,
-                       .read = read,
-                       .write = write,
-                       .user_data =
-                           static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data)),
-                       .handle = 0,
-                       .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm)}
+        : bt_gatt_attr{
+              .uuid = &uuid,
+              .read = read,
+              .write = write,
+              .user_data = static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data)),
+              .handle = 0,
+              .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm),
+          }
     {}
 
     template <typename T>
     attribute(const bluetooth::uuid& uuid, gatt::permissions perm, read_fn read, write_fn write,
               T* user_data = nullptr)
-        : bt_gatt_attr{.uuid = &uuid,
-                       .read = reinterpret_cast<::bt_gatt_attr_read_func_t>(read),
-                       .write = reinterpret_cast<::bt_gatt_attr_write_func_t>(write),
-                       .user_data =
-                           static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data)),
-                       .handle = 0,
-                       .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm)}
+        : bt_gatt_attr{
+              .uuid = &uuid,
+              .read = reinterpret_cast<::bt_gatt_attr_read_func_t>(read),
+              .write = reinterpret_cast<::bt_gatt_attr_write_func_t>(write),
+              .user_data = static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data)),
+              .handle = 0,
+              .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm),
+          }
     {}
 
     template <typename T>
     constexpr attribute(const bluetooth::uuid& uuid, gatt::permissions perm, T user_value)
         requires PointerStorable<T>
-        : bt_gatt_attr{.uuid = &uuid,
-                       .read = &attribute::read_value<T>,
-                       .write = nullptr,
-                       .user_data = value_to_pointer(user_value),
-                       .handle = 0,
-                       .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm)}
+        : bt_gatt_attr{
+              .uuid = &uuid,
+              .read = &attribute::read_value<T>,
+              .write = nullptr,
+              .user_data = value_to_pointer(user_value),
+              .handle = 0,
+              .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm),
+          }
     {}
 
     constexpr attribute(const bluetooth::uuid& uuid, gatt::permissions perm, const char* user_value)
-        : bt_gatt_attr{.uuid = &uuid,
-                       .read = &attribute::read_string,
-                       .write = nullptr,
-                       .user_data = static_cast<void*>(const_cast<char*>(user_value)),
-                       .handle = 0,
-                       .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm)}
+        : bt_gatt_attr{
+              .uuid = &uuid,
+              .read = &attribute::read_string,
+              .write = nullptr,
+              .user_data = static_cast<void*>(const_cast<char*>(user_value)),
+              .handle = 0,
+              .perm = static_cast<std::underlying_type_t<decltype(perm)>>(perm),
+          }
     {}
+    // NOLINTEND(cppcoreguidelines-pro-type-member-init,cppcoreguidelines-pro-type-const-cast)
 
     template <typename T>
-    T user_value() const
+    [[nodiscard]] T user_value() const
     {
         return pointer_to_value<T>(user_data);
     }
@@ -307,6 +319,8 @@ struct attribute : ::bt_gatt_attr
     static ssize_t read_value(::bt_conn* conn, const ::bt_gatt_attr* attr, void* buf, uint16_t len,
                               uint16_t offset)
     {
+        // attributes are created as gatt::attribute
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
         auto value = static_cast<const attribute*>(attr)->user_value<T>();
         return bt_gatt_attr_read(conn, attr, buf, len, offset, &value, sizeof(T));
     }
@@ -316,8 +330,7 @@ struct attribute : ::bt_gatt_attr
                               uint16_t offset)
     {
         auto* range = static_cast<T*>(attr->user_data);
-        return bt_gatt_attr_read(conn, attr, static_cast<void*>(buf), len, offset, range->data(),
-                                 range->size());
+        return bt_gatt_attr_read(conn, attr, buf, len, offset, range->data(), range->size());
     }
 
     template <size_t SIZE>
@@ -352,7 +365,8 @@ struct attribute : ::bt_gatt_attr
             .data = static_cast<const void*>(data.data()),
             .len = static_cast<uint16_t>(data.size()),
             .func = cb,
-            .user_data = static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data))};
+            .user_data = static_cast<void*>(const_cast<std::remove_const_t<T>*>(user_data)),
+        };
         return bt_gatt_notify_cb(conn, &params);
     }
 
@@ -457,6 +471,8 @@ struct attribute : ::bt_gatt_attr
         }
 
       protected:
+        // used by derived builders
+        // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
         gatt::attribute* attr_;
     };
 };
@@ -470,8 +486,11 @@ class optional_service : public ::bt_gatt_service
 #endif
 
   public:
-    constexpr optional_service(const std::span<gatt::attribute>& attrs)
-        : bt_gatt_service{.attrs = attrs.data(), .attr_count = attrs.size()}
+    constexpr explicit optional_service(const std::span<gatt::attribute>& attrs)
+        : bt_gatt_service{
+              .attrs = attrs.data(),
+              .attr_count = attrs.size(),
+          }
     {}
     // the stack links the registered object into its service list, so it must stay in place
     optional_service(const optional_service&) = delete;
@@ -479,7 +498,7 @@ class optional_service : public ::bt_gatt_service
     optional_service(optional_service&&) = delete;
     optional_service& operator=(optional_service&&) = delete;
 #if CONFIG_BT_GATT_DYNAMIC_DB
-    bool active() const { return registered_; }
+    [[nodiscard]] bool active() const { return registered_; }
     bool start()
     {
         if (!registered_)
@@ -498,7 +517,10 @@ class optional_service : public ::bt_gatt_service
     }
     ~optional_service() { stop(); }
 #else
-    bool active() const { return true; }
+    ~optional_service() = default;
+    // not static with CONFIG_BT_GATT_DYNAMIC_DB
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    [[nodiscard]] bool active() const { return true; }
 #endif
 };
 

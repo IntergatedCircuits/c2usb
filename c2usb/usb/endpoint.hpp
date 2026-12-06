@@ -11,7 +11,7 @@ enum class type : uint8_t
     CONTROL = 0,
     ISOCHRONOUS = 1,
     BULK = 2,
-    INTERRUPT = 3
+    INTERRUPT = 3,
 };
 
 namespace isochronous
@@ -21,7 +21,7 @@ enum class sync : uint8_t
     NONE = 0,
     ASYNCHRONOUS = 1,
     ADAPTIVE = 2,
-    SYNCHRONOUS = 3
+    SYNCHRONOUS = 3,
 };
 
 enum class usage : uint8_t
@@ -45,7 +45,7 @@ C2USB_STATIC_CONSTEXPR inline uint16_t packet_size_limit(type t, speed s)
         {  8,    64,   64 }, // CONTROL
         {  0,  1023, 1024 }, // ISOCHRONOUS
         {  0,    64,  512 }, // BULK
-        {  8,    64, 1024 }  // INTERRUPT
+        {  8,    64, 1024 }, // INTERRUPT
         // clang-format on
     };
     return sizes[static_cast<uint8_t>(t)]
@@ -55,14 +55,16 @@ C2USB_STATIC_CONSTEXPR inline uint16_t packet_size_limit(type t, speed s)
 class address
 {
   public:
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator uint8_t() const { return value_; }
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator uint8_t&() { return value_; }
 
     constexpr explicit address(uint8_t value)
         : value_(value /* & 0x8F */)
     {}
     constexpr address(usb::direction dir, uint8_t number)
-        : value_((static_cast<uint8_t>(dir) << 7) | (number & 0xF))
+        : value_((static_cast<unsigned>(dir) << 7) | (number & 0xFU))
     {}
     [[nodiscard]] constexpr uint8_t number() const { return value_ & 0xF; }
 
@@ -91,7 +93,7 @@ class interval
     /// @return The interval value (1 to 16), or 0 if the input is invalid
     [[nodiscard]] static constexpr uint8_t from_microframes(uint16_t microframes)
     {
-        if ((microframes <= 0) or (microframes & (microframes - 1)) != 0)
+        if ((microframes <= 0) or (microframes & (microframes - 1U)) != 0)
         {
             assert(false && "microframes must be a power of 2");
             return 0;
@@ -135,9 +137,11 @@ class interval
         return max_nak_rate;
     }
 
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator uint8_t() const { return value_; }
 
   private:
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr interval(uint8_t value)
         : value_(value)
     {}

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/dfu.hpp"
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include "usb/class/dfu.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
 #include "usb/df/vendor/microsoft/os_extension.hpp"
 #include "usb/standard/descriptors.hpp"

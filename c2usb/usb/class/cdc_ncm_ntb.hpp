@@ -144,8 +144,8 @@ struct ntb_tx_ctx : public ntb_ctx<BIT_SIZE>
     using base::base;
     using base::data;
     using base::size;
-    using size_type = typename base::size_type;
-    using page_type = typename base::page_type;
+    using size_type = base::size_type;
+    using page_type = base::page_type;
 
   private:
     // reflect the layout of a datagram pointer
@@ -428,7 +428,7 @@ struct ntb_rx_ctx : public ntb_ctx<BIT_SIZE>
     using base::base;
     using base::data;
     using base::size;
-    using size_type = typename base::size_type;
+    using size_type = base::size_type;
     std::array<size_type, 2> length{};
     const usb::cdc::ncm::ntb::header<BIT_SIZE>* hdr{};
     const usb::cdc::ncm::ntb::datagram_pointer_table<BIT_SIZE>* dpt{};

@@ -32,7 +32,7 @@ class session : public c2usb::polymorphic
         hid::boot::mode boot_protocol{};
     };
 
-    constexpr session(const params& p)
+    constexpr explicit session(const params& p)
         : tp_(p.transport), channel_(p.channel), boot_mode_(p.boot_protocol)
     {}
 

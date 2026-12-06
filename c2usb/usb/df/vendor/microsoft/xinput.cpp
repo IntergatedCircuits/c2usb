@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/microsoft/xinput.hpp"
+#include <cassert>
+#include <cstdint>
+#include <tuple>
+#include "usb/base.hpp"
+#include "usb/df/class/hid.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
 #include "usb/df/vendor/microsoft/os_extension.hpp"
+#include "usb/standard/descriptors.hpp"
+#include "usb/vendor/microsoft_xusb.hpp"
 
 using namespace ::hid;
 using namespace usb::microsoft;

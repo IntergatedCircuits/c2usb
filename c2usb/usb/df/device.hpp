@@ -186,7 +186,8 @@ class device : public polymorphic
     const usb::speeds speeds_;
     const uint8_t max_config_count_;
     const uint8_t istr_config_base_{
-        static_cast<uint8_t>(ISTR_GLOBAL_BASE - (max_config_count_ * speeds_.count()))};
+        static_cast<uint8_t>(ISTR_GLOBAL_BASE - (max_config_count_ * speeds_.count())),
+    };
 };
 
 /// @brief  The device_instance class is the high level controller of the USB link on the device
@@ -230,7 +231,7 @@ class device_instance : public device
     /// @brief  Simplification of @ref set_configs_for_speed() when only one speed is supported.
     /// @param  configs: configuration list to use
     void set_configs(const config::view_list& configs)
-        requires((SPEEDS.count() == 1))
+        requires(SPEEDS.count() == 1)
     {
         return set_configs_for_speed(configs, SPEEDS.min);
     }
@@ -240,6 +241,7 @@ class device_instance : public device
     /// @param  config: single configuration to use
     /// @param  speed: bus speed for which the configuration is intended
     void set_config_for_speed(config::view config, usb::speed speed)
+        // NOLINTNEXTLINE(readability-redundant-parentheses): required in a requires-clause
         requires(single_config())
     {
         assert(SPEEDS.includes(speed));
@@ -272,8 +274,8 @@ class device_instance : public device
     /// @param msg: the control message to reply to
     void get_descriptor(message& msg) const override
     {
-        return get_descriptor_by_speed_support<(
-            SPEEDS.includes(usb::speeds(speed::FULL, speed::HIGH)))>(msg);
+        return get_descriptor_by_speed_support<SPEEDS.includes(
+            usb::speeds(speed::FULL, speed::HIGH))>(msg);
     }
 
     bool set_speed_dependent_feature(message& msg) override

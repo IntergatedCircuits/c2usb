@@ -14,7 +14,7 @@ class slave : public polymorphic
     class module : public polymorphic
     {
       public:
-        constexpr module(i2c::address slave_addr)
+        constexpr explicit module(i2c::address slave_addr)
             : slave_addr_(slave_addr)
         {}
         virtual bool on_start(direction dir, size_t data_length) = 0;

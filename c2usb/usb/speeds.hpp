@@ -20,6 +20,7 @@ class speeds
         assert(min <= max);
         assert(speed::NONE < min);
     }
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr speeds(speed single)
         : min(single), max(single)
     {

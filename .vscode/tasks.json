@@ -62,7 +62,7 @@
 				"runOn": "folderOpen"
 			},
 			"type": "shell",
-			"command": "west config manifest.file west4${config:c2usb.startupSdk}.yml && west config manifest.path c2usb && west update && west patch"
+			"command": "west config manifest.file west4${config:c2usb.startupSdk}.yml && west config manifest.path c2usb"
 		}
 	]
 }

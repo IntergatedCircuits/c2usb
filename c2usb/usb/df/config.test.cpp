@@ -1,16 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/config.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <ios>
+#include <iterator>
+#include <ostream>
 #include "hid/example/high_resolution_mouse.hpp"
 #include "hid/example/simple_keyboard.hpp"
 #include "test_framework.hpp"
-#include "usb/df/class/cdc.hpp"
+#include "usb/base.hpp"
+#include "usb/class/cdc.hpp"
+#include "usb/class/hid.hpp"
 #include "usb/df/class/cdc_acm.hpp"
 #include "usb/df/class/dfu.hpp"
 #include "usb/df/class/hid.hpp"
 #include "usb/df/config_factory.hpp"
+#include "usb/df/message.hpp"
 #include "usb/df/vendor/microsoft/xinput.hpp"
-#include "usb/df/vendor/webusb.hpp"
-#include "usb/standard/descriptor_set.hpp"
+#include "usb/endpoint.hpp"
+#include "usb/standard/descriptors.hpp"
 
 namespace usb::df::config
 {

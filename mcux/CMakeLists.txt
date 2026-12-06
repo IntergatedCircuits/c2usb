@@ -11,4 +11,10 @@ if(CONFIG_C2USB)
     target_link_libraries(${MCUX_SDK_PROJECT_NAME} PRIVATE c2usb)
     add_subdirectory(../c2usb/usb/df/vendor/lwip c2usb/usb/df/vendor/lwip)
     add_subdirectory(../c2usb/usb/df/vendor/nxp c2usb/usb/df/vendor/nxp)
+
+    include(${CMAKE_CURRENT_LIST_DIR}/../cmake/clang_tidy.cmake)
+    # the CPU flags are target options in the SDK, they select the toolchain's multilib directories
+    get_target_property(options ${MCUX_SDK_PROJECT_NAME} COMPILE_OPTIONS)
+    list(FILTER options INCLUDE REGEX "^-m(cpu|arch|float-abi|fpu|thumb)")
+    c2usb_clang_tidy(c2usb COMPILER_FLAGS ${options})
 endif()

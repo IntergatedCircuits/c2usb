@@ -144,6 +144,8 @@ class mac : public polymorphic
     [[nodiscard]] bool control_in_zlp(const transfer& t) const
     {
         return (request().wLength > t.size()) and
+               // the speed is known during control transfers
+               // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
                ((t.size() % control_ep_max_packet_size(speed())) == 0);
     }
 
@@ -155,7 +157,7 @@ class mac : public polymorphic
     /// @brief  The size of the buffer passed to @ref set_control_buffer().
     [[nodiscard]] auto control_buffer_capacity() const { return ctrl_msg_.buffer_.max_size(); }
 
-    constexpr mac(power::state power_state = power::state::L3_OFF)
+    constexpr explicit mac(power::state power_state = power::state::L3_OFF)
         : power_state_{power_state}
     {}
 
@@ -193,12 +195,12 @@ class mac : public polymorphic
     };
     message_control ctrl_msg_{};
     // the raw standard::device::status, which isn't trivially copyable
-    std::atomic<uint16_t> std_status_{};
+    std::atomic<uint16_t> std_status_;
     std::atomic<power::state> power_state_;
     // the application's intent, set before acting on it, so the USB thread follows it
-    std::atomic<bool> active_{};
+    std::atomic<bool> active_;
     // start() or stop() is running, only to detect overlapping calls
-    std::atomic<bool> transitioning_{};
+    std::atomic<bool> transitioning_;
     config::view active_config_;
     device* dev_if_{};
 };

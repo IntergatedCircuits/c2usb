@@ -19,6 +19,8 @@ using c2usb_cdc_ncm_ethernet_function = usb::df::cdc::ncm::function;
 typedef struct c2usb_cdc_ncm_ethernet_function c2usb_cdc_ncm_ethernet_function;
 #endif
 
+/* private base of the C++ class, the members follow its naming */
+// NOLINTBEGIN(readability-identifier-naming)
 struct c2usb_cdc_ncm_ethernet
 {
     const struct c2usb_cdc_ncm_ethernet_config* config_;
@@ -33,6 +35,7 @@ struct c2usb_cdc_ncm_ethernet
     } rx_dg_;
     uint8_t mac_address[6];
 };
+// NOLINTEND(readability-identifier-naming)
 
 /* use identical memory layout in C as the final c2usb_cdc_ncm_ethernet class */
 struct c2usb_cdc_ncm_ethernet_driver_data

@@ -1,34 +1,113 @@
-Checks: >
-  modernize-*,
-  -modernize-use-trailing-return-type,
-  bugprone-*,
-  -bugprone-crtp-constructor-accessibility,
-  -bugprone-easily-swappable-parameters,
-  performance-*,
-  readability*,
-  -readability-avoid-return-with-void-value,
-  -readability-avoid-unconditional-preprocessor-if,
-  -readability-magic-numbers,
-  -readability-static-accessed-through-instance,
-  cppcoreguidelines*,
-  -cppcoreguidelines-avoid-const-or-ref-data-members,
-  -cppcoreguidelines-avoid-magic-numbers,
-  -cppcoreguidelines-macro-usage,
-  -cppcoreguidelines-owning-memory,
-  -cppcoreguidelines-pro-bounds-constant-array-index,
-  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
-  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
-  clang-analyzer-*,
-  -clang-analyzer-optin.core.EnumCastOutOfRange
+Checks:
+  - bugprone-*
+  - -bugprone-crtp-constructor-accessibility
+  - -bugprone-easily-swappable-parameters
+  - modernize-*
+  - -modernize-avoid-c-style-cast
+  - -modernize-avoid-c-arrays # Zephyr LOG_* macros
+  - -modernize-use-integer-sign-comparison # Zephyr LOG_* macros
+  - -modernize-use-trailing-return-type
+  - performance-*
+  - portability-*
+  - -portability-avoid-pragma-once
+  - readability*
+  - -readability-avoid-return-with-void-value
+  - -readability-avoid-unconditional-preprocessor-if
+  - -readability-magic-numbers
+  - -readability-math-missing-parentheses # Zephyr LOG_* macros
+  - -readability-static-accessed-through-instance
+  - -readability-trivial-switch
+  - cppcoreguidelines*
+  - -cppcoreguidelines-avoid-const-or-ref-data-members
+  - -cppcoreguidelines-avoid-c-arrays # Zephyr LOG_* macros
+  - -cppcoreguidelines-avoid-magic-numbers
+  - -cppcoreguidelines-macro-usage
+  - -cppcoreguidelines-owning-memory
+  - -cppcoreguidelines-pro-bounds-array-to-pointer-decay
+  - -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access
+  - -cppcoreguidelines-pro-bounds-constant-array-index
+  - -cppcoreguidelines-pro-bounds-pointer-arithmetic
+  - -cppcoreguidelines-pro-type-reinterpret-cast
+  - -cppcoreguidelines-pro-type-cstyle-cast # Zephyr LOG_* macros
+  - -cppcoreguidelines-pro-type-vararg
+  - clang-analyzer-*
+  - -clang-analyzer-optin.core.EnumCastOutOfRange
+  - -clang-diagnostic-vla-cxx-extension
+  - misc-*
+  - -misc-const-correctness
+  - -misc-non-private-member-variables-in-classes
+  - -misc-redundant-expression # Zephyr LOG_* macros
+  - -misc-use-anonymous-namespace
 
 HeaderFilterRegex: '.*'
 FormatStyle: file
 CheckOptions:
-  - key:             readability-braces-around-statements.ShortStatementLines
-    value:           '0'
-  - key:             readability-identifier-length.MinimumVariableNameLength
-    value:           '2'
-  - key:             readability-identifier-length.MinimumParameterNameLength
-    value:           '1'
-  - key:             readability-simplify-boolean-expr.IgnoreMacros
-    value:           true
+  readability-braces-around-statements.ShortStatementLines: '0'
+  readability-simplify-boolean-expr.IgnoreMacros: true
+  readability-implicit-bool-conversion.AllowIntegerConditions: true
+  readability-implicit-bool-conversion.AllowPointerConditions: true
+  readability-identifier-length.MinimumVariableNameLength: '2'
+  readability-identifier-length.MinimumParameterNameLength: '1'
+  # types: snake_case, like the standard library
+  readability-identifier-naming.NamespaceCase: lower_case
+  readability-identifier-naming.ClassCase: lower_case
+  readability-identifier-naming.StructCase: lower_case
+  readability-identifier-naming.StructIgnoredRegexp: '^[a-z]+_$' # keyword clash, e.g. union_
+  readability-identifier-naming.UnionCase: lower_case
+  readability-identifier-naming.EnumCase: lower_case
+  readability-identifier-naming.TypeAliasCase: lower_case
+  readability-identifier-naming.TypedefCase: lower_case
+  readability-identifier-naming.ConceptCase: CamelCase
+  # template parameters: typename T / MinRatio, size_t BIT_SIZE
+  readability-identifier-naming.TypeTemplateParameterCase: CamelCase
+  readability-identifier-naming.TypeTemplateParameterIgnoredRegexp: '^T[a-z]+[0-9]*$'
+  readability-identifier-naming.TemplateTemplateParameterCase: CamelCase
+  readability-identifier-naming.ValueTemplateParameterCase: UPPER_CASE
+  # functions
+  readability-identifier-naming.FunctionCase: lower_case
+  readability-identifier-naming.FunctionIgnoredRegexp: '.*_[munp]?A$' # unit suffix, e.g. max_power_mA
+  readability-identifier-naming.MethodCase: lower_case
+  readability-identifier-naming.MethodIgnoredRegexp: '.*_[munp]?A$'
+  # variables
+  readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.ParameterIgnoredRegexp: '.*_[munp]?A$'
+  readability-identifier-naming.LocalConstantCase: lower_case
+  readability-identifier-naming.StaticConstantCase: lower_case
+  readability-identifier-naming.GlobalConstantCase: UPPER_CASE
+  readability-identifier-naming.ClassConstantCase: UPPER_CASE
+  # data members: public without, non-public with trailing underscore
+  readability-identifier-naming.MemberCase: lower_case
+  readability-identifier-naming.PublicMemberCase: lower_case
+  # descriptor fields keep the specification names, e.g. bmAttributes, dwNtbInMaxSize, Signature
+  readability-identifier-naming.PublicMemberIgnoredRegexp: '^(b|bm|bw|bcd|w|dw|i|id)?[A-Z][A-Za-z0-9_]*$|^[a-z]+_$'
+  readability-identifier-naming.PrivateMemberCase: lower_case
+  readability-identifier-naming.PrivateMemberSuffix: _
+  readability-identifier-naming.ProtectedMemberCase: lower_case
+  readability-identifier-naming.ProtectedMemberSuffix: _
+  readability-identifier-naming.ClassMemberCase: lower_case
+  readability-identifier-naming.ClassMemberSuffix: _
+  # enumerators and macros
+  readability-identifier-naming.EnumConstantCase: UPPER_CASE
+  # specification values, e.g. _1p5 (stop bits), USB_2p0_EXTENSION; DEBUG_ avoids macro clash
+  readability-identifier-naming.EnumConstantIgnoredRegexp: '^_[0-9].*|.*[0-9A-Z]p[0-9].*|^[A-Z]+_$'
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  # Zephyr generated headers (devicetree, Kconfig, offsets)
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^(DT_|CONFIG_|_).*'
+  # copy and move are deleted by base classes (e.g. c2usb::polymorphic)
+  cppcoreguidelines-special-member-functions.AllowImplicitlyDeletedCopyOrMove: true
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: true
+  cppcoreguidelines-avoid-do-while.IgnoreMacros: true
+  cppcoreguidelines-avoid-non-const-global-variables.IgnoreMacros: true
+  cppcoreguidelines-avoid-non-const-global-variables.AllowInternalLinkage: true
+  modernize-use-designated-initializers.IgnoreMacros: true
+  modernize-use-using.IgnoreMacros: true
+  readability-function-cognitive-complexity.IgnoreMacros: true
+  readability-function-size.IgnoreMacros: true
+  readability-function-size.StatementThreshold: 2000
+  # uint8_t operands are promoted to int, only flag the remaining signed operands
+  bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true
+  misc-include-cleaner.IgnoreHeaders: 'zephyr/.*;mcux_config\.h;bits/.*;st/stm32hal\.h;stm32[^/]*\.h'
+  # std::array iterators are only raw pointers in some standard libraries
+  readability-qualified-auto.AllowedTypes: 'bluetooth::hid_over_gatt::service::conn_session'
+  misc-override-with-different-visibility.DisallowedVisibilityChange: widening

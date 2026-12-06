@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp"
+#include <cerrno>
+#include <chrono> // NOLINT(misc-include-cleaner): std::chrono_literals
+#include <cstdint>
+#include <span>
+#include "c2usb.hpp"
+#include "usb/df/class/cdc_ncm.hpp"
 #include <magic_enum/magic_enum.hpp>
+#include <system_error>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/net_core.h>
 #include <zephyr/net/net_pkt.h>
 
+// Zephyr logging macro
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-use-internal-linkage)
 LOG_MODULE_REGISTER(cdc_ncm_eth, CONFIG_C2USB_CDC_NCM_ETHERNET_LOG_LEVEL);
 
 extern "C" int c2usb_cdc_ncm_ethernet_init(const ::device* dev)
@@ -39,6 +48,8 @@ cdc_ncm_ethernet* cdc_ncm_ethernet::from_device(const ::device* dev)
 
 void cdc_ncm_ethernet::destruct(cdc::ncm::function& function)
 {
+    // the function's network interface
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
     auto& self = static_cast<cdc_ncm_ethernet&>(function.cleanup());
     ::net_if_carrier_off(self.netif_);
     self.function_ = nullptr;
@@ -69,9 +80,12 @@ void cdc_ncm_ethernet::driver_iface_init(::net_if* netif)
     LOG_DBG("network interface initialized");
 }
 
-void cdc_ncm_ethernet::state_change(cdc::ncm::function& function, cdc::ncm::state old_state,
+void cdc_ncm_ethernet::state_change([[maybe_unused]] cdc::ncm::function& function,
+                                    [[maybe_unused]] cdc::ncm::state old_state,
                                     cdc::ncm::state new_state)
 {
+    // magic_enum names are null-terminated
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     LOG_DBG("USB interface %s", magic_enum::enum_name(new_state).data());
     events_handle().set(NEW_STATE_FLAG);
     if (new_state == cdc::ncm::state::DISABLED)
@@ -227,7 +241,7 @@ void cdc_ncm_ethernet::tx_buffer_available([[maybe_unused]] cdc::ncm::function& 
     events_handle().set(TX_DONE_FLAG);
 }
 
-::ethernet_hw_caps cdc_ncm_ethernet::driver_capabilities([[maybe_unused]] const ::device*)
+::ethernet_hw_caps cdc_ncm_ethernet::driver_capabilities([[maybe_unused]] const ::device* dev)
 {
     return ::ethernet_hw_caps(int(::ethernet_hw_caps::ETHERNET_LINK_10BASE)
 #if CONFIG_C2USB_CDC_NCM_ETHERNET_PROMISC_MODE
@@ -245,8 +259,10 @@ int cdc_ncm_ethernet::driver_set_config(const ::device* dev, ::ethernet_config_t
     case ::ethernet_config_type::ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
         if (self.netif_ != nullptr)
         {
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-union-access): Zephyr ethernet_config API
             net_if_set_link_addr(self.netif_, config->mac_address.addr,
                                  sizeof(config->mac_address.addr), NET_LINK_ETHERNET);
+            // NOLINTEND(cppcoreguidelines-pro-type-union-access)
         }
         else
         {
@@ -267,9 +283,12 @@ int cdc_ncm_ethernet::driver_set_config(const ::device* dev, ::ethernet_config_t
 
 using namespace usb::df::zephyr;
 
+namespace
+{
 template <auto FUNC, typename TApiFunc>
 struct ethernet_api_adapter
 {
+    // NOLINTNEXTLINE(readability-identifier-naming): same name as the specialization's function
     static constexpr auto call = FUNC;
 };
 template <auto FUNC, typename TRet, typename... Args>
@@ -277,11 +296,16 @@ struct ethernet_api_adapter<FUNC, TRet (*)(const ::device*, ::net_if*, Args...)>
 {
     // Zephyr 4.5 added a net_if* argument to the ethernet_api callbacks,
     // this wrapper drops it, so the same driver functions fit both API versions
-    static TRet call(const ::device* dev, ::net_if*, Args... args) { return FUNC(dev, args...); }
+    static TRet call(const ::device* dev, [[maybe_unused]] ::net_if* iface, Args... args)
+    {
+        return FUNC(dev, args...);
+    }
 };
+} // namespace
 #define ETHERNET_API_FUNC(member, func)                                                            \
     ethernet_api_adapter<func, decltype(::ethernet_api::member)>::call
 
+// NOLINTNEXTLINE(readability-identifier-naming): referenced from C
 extern const ::ethernet_api c2usb_cdc_ncm_ethernet_api = {
     .iface_api = {.init = cdc_ncm_ethernet::driver_iface_init},
     .start = ETHERNET_API_FUNC(start, cdc_ncm_ethernet::driver_start),

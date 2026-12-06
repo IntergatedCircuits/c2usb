@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/speeds.hpp"
 #include <algorithm>
+#include <concepts>
+#include <cstddef>
+#include <iterator>
 #include <ranges>
 #include <vector>
 #include "test_framework.hpp"
+#include "usb/base.hpp"
 
 using namespace usb;
 

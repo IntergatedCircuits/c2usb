@@ -16,8 +16,10 @@ struct product_info
     version product_version;
 
     // not for direct access, but necessary to be public to be used as a template parameter
+    // NOLINTBEGIN(readability-identifier-naming)
     int16_t _serial_number_signed_size{};
     const void* _serial_number{};
+    // NOLINTEND(readability-identifier-naming)
 
     constexpr product_info(uint16_t vend_id, uint16_t pr_id, version pr_ver)
         : vendor_id(vend_id), product_id(pr_id), product_version(pr_ver)
@@ -43,7 +45,7 @@ struct product_info
           vendor_id(vend_id),
           product_id(pr_id),
           product_version(pr_ver),
-          _serial_number_signed_size(int16_t(-(serial_number.size()))),
+          _serial_number_signed_size(int16_t(-serial_number.size())),
           _serial_number(static_cast<const void*>(serial_number.data()))
     {}
 

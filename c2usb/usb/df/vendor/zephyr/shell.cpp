@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/shell.hpp"
-#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include "c2usb.hpp"
+#include "usb/df/class/cdc_acm.hpp"
+#include "usb/serial_buffer.hpp"
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
 #include <mgmt/mcumgr/transport/smp_internal.h>
 #include <zephyr/net_buf.h>
 #endif
 
 extern "C" const struct shell* c2usb_shell_handle();
+// defined by the Zephyr shell macros
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 extern struct shell_transport c2usb_shell_transport;
 
 namespace usb::df::zephyr
@@ -93,6 +103,8 @@ shell::shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_b
 
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
     smp_.functions.output = &smp_tx_packet;
+    // still called by older Zephyr versions
+    // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
     smp_.functions.get_mtu = &smp_get_mtu;
 
     [[maybe_unused]] auto ret = smp_transport_init(&smp_);
@@ -104,21 +116,22 @@ shell::~shell()
     ::shell_uninit(c2usb_shell_handle(), nullptr);
 }
 
-int shell::shell_tp_init(const ::shell_transport* transport, const void* config,
+int shell::shell_tp_init([[maybe_unused]] const ::shell_transport* transport, const void* config,
                          ::shell_transport_handler_t evt_handler, void* context)
 {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): the config is the shell instance
     auto* self = static_cast<shell*>(const_cast<void*>(config));
     self->tp_handler_ = evt_handler;
     self->shell_context_ = context;
     return 0;
 }
 
-int shell::shell_tp_uninit(const ::shell_transport* transport)
+int shell::shell_tp_uninit([[maybe_unused]] const ::shell_transport* transport)
 {
     return 0;
 }
 
-int shell::shell_tp_enable(const ::shell_transport* transport, bool blocking_tx)
+int shell::shell_tp_enable([[maybe_unused]] const ::shell_transport* transport, bool blocking_tx)
 {
     // shell thread start: false
     // shell log backend enable, with CONFIG_LOG_MODE_IMMEDIATE=y: true
@@ -194,7 +207,7 @@ int shell::shell_tp_read(const struct shell_transport* transport, void* data, si
 void shell::receive_buffer_data()
 {
     auto read_to = rx_buffer_.empty_side();
-    if (read_to.size())
+    if (!read_to.empty())
     {
         receive_data(read_to);
     }
@@ -219,7 +232,8 @@ void shell::data_received(const std::span<uint8_t>& rx)
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
 bool shell::rx_buffer::set_produced(const std::span<uint8_t>& data, uint8_t restored_byte)
 {
-    auto produce_idx = (data.data() - buffer()) >= static_cast<std::intptr_t>(size());
+    const size_t produce_idx =
+        ((data.data() - buffer()) >= static_cast<std::intptr_t>(size())) ? 1 : 0;
     produce_pos_[produce_idx].store(data.data() - buffer() + data.size());
     restored_bytes_[produce_idx] = restored_byte;
     // return true if the other side is free
@@ -231,7 +245,7 @@ serial_rx_buffer::size_type shell::rx_buffer::read(uint8_t* data, size_type leng
     if (restore)
     {
         auto consume_pos = consume_pos_.load();
-        auto consume_idx = consume_pos >= size();
+        const size_t consume_idx = (consume_pos >= size()) ? 1 : 0;
         auto produce_pos = produce_pos_[consume_idx].load();
 
         // current side is empty, and restored byte is present
@@ -246,6 +260,7 @@ serial_rx_buffer::size_type shell::rx_buffer::read(uint8_t* data, size_type leng
     return read(data, length);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): byte stream demultiplexer
 std::optional<uint8_t> shell::consume_smp_data(std::span<uint8_t>& rx)
 {
     std::optional<uint8_t> restored_byte{};
@@ -315,7 +330,7 @@ std::optional<uint8_t> shell::consume_smp_data(std::span<uint8_t>& rx)
             {
                 // payload delimiter, process the fragment and reset state
                 auto* nb = mcumgr_serial_process_frag(&smp_rx_ctxt_, smp_rx_fragment_.data(),
-                                                      smp_rx_fragment_size_);
+                                                      static_cast<int>(smp_rx_fragment_size_));
                 if (nb != nullptr)
                 {
                     smp_rx_req(&smp_, nb);
@@ -330,7 +345,7 @@ std::optional<uint8_t> shell::consume_smp_data(std::span<uint8_t>& rx)
     return restored_byte;
 }
 
-uint16_t shell::smp_get_mtu(const ::net_buf* buf)
+uint16_t shell::smp_get_mtu([[maybe_unused]] const ::net_buf* buf)
 {
     return CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT_MTU;
 }
@@ -339,6 +354,7 @@ int shell::smp_tx_packet(::net_buf* buf)
 {
     const auto* sh = c2usb_shell_handle();
     ::k_sem_take(&sh->ctx->lock_sem, K_FOREVER);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): Zephyr net_buf API
     int ret = mcumgr_serial_tx_pkt(buf->data, buf->len, &smp_tx_raw);
     ::k_sem_give(&sh->ctx->lock_sem);
     smp_packet_free(buf);
@@ -355,7 +371,7 @@ int shell::smp_tx_raw(const void* data, int len)
 
     const auto* bytes = static_cast<const uint8_t*>(data);
     size_t offset{};
-    const size_t length = static_cast<size_t>(len);
+    const auto length = static_cast<size_t>(len);
     while (offset < length)
     {
         size_t count{};

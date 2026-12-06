@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/mac.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include "c2usb.hpp"
+#include "usb/base.hpp"
+#include "usb/df/config.hpp"
 #include "usb/df/device.hpp"
 #include "usb/df/function.hpp"
+#include "usb/df/transfer.hpp"
+#include "usb/endpoint.hpp"
+#include "usb/speeds.hpp"
 #include "usb/standard/requests.hpp"
 
 namespace usb::df
@@ -91,10 +100,7 @@ uint32_t mac::granted_bus_current_uA() const
         {
             return active_config().info().max_power_mA() * 1'000;
         }
-        else
-        {
-            return 100'000;
-        }
+        return 100'000;
     }
 }
 

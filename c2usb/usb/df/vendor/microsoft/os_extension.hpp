@@ -92,6 +92,7 @@ class alternate_enumeration : public alternate_enumeration_base
     }
 
     void set_config_for_speed(config::view config, usb::speed speed)
+        // NOLINTNEXTLINE(readability-redundant-parentheses): required in a requires-clause
         requires(single_config())
     {
         assert(SPEEDS.includes(speed));

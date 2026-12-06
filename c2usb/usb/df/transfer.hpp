@@ -10,13 +10,14 @@ class ep_handle
 {
   public:
     constexpr ep_handle() = default;
+    // NOLINTNEXTLINE(*-explicit-constructor)
     constexpr operator auto() const { return id_; }
     [[nodiscard]] constexpr bool valid() const { return id_ != 0; }
     constexpr auto operator<=>(const ep_handle& rhs) const = default;
 
   private:
     friend class mac;
-    constexpr ep_handle(uint8_t i)
+    constexpr explicit ep_handle(uint8_t i)
         : id_(i)
     {}
     uint8_t id_{};
@@ -59,7 +60,7 @@ class transfer
                                        data_))
     {}
     template <typename T>
-    transfer(const T& view)
+    transfer(const T& view) // NOLINT(*-explicit-constructor)
         : transfer(view.begin(), view.end())
     {}
     [[nodiscard]] constexpr uint8_t* data() const { return data_; }

@@ -17,7 +17,7 @@ class version : public le_uint16_t
     constexpr version(uint8_t majo, uint8_t mino, uint8_t subminor)
     {
         major() = majo;
-        minor() = (mino << 4) | (subminor & 0xF);
+        minor() = (static_cast<unsigned>(mino) << 4) | (subminor & 0xFU);
     }
     [[nodiscard]] constexpr uint8_t major() const { return storage[1]; }
     [[nodiscard]] constexpr uint8_t minor() const { return storage[0]; }
@@ -26,6 +26,7 @@ class version : public le_uint16_t
 
     /// @brief Constructs the version from an inline string, which can contain [0;2] '.' characters.
     /// @param vstr: the version string to convert
+    // NOLINTNEXTLINE(*-explicit-constructor)
     consteval version(const char* vstr)
         : version()
     {
@@ -43,7 +44,8 @@ class version : public le_uint16_t
             return;
         }
         dpoint2++;
-        minor() = minor() << 4 | (0xF & str2bcd(dpoint2, decpoint(dpoint2)));
+        minor() =
+            (static_cast<unsigned>(minor()) << 4) | (0xFU & str2bcd(dpoint2, decpoint(dpoint2)));
     }
 
   private:
@@ -65,7 +67,7 @@ class version : public le_uint16_t
             {
                 return 0;
             }
-            result |= (dchar - '0') << (4 * decimals);
+            result |= static_cast<unsigned>(dchar - '0') << (4U * static_cast<unsigned>(decimals));
         }
         return result;
     }

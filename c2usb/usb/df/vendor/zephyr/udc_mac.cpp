@@ -1,8 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/udc_mac.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <cassert>
+#include <cerrno>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ranges>
+#include <span>
+#include <tuple>
 #include <utility>
+#include "c2usb.hpp"
 #include "compatibility_helper.hpp"
+#include "usb/base.hpp"
+#include "usb/control.hpp"
+#include "usb/df/config.hpp"
+#include "usb/df/mac.hpp"
+#include "usb/df/transfer.hpp"
+#include "usb/endpoint.hpp"
+#include "usb/speeds.hpp"
 #include <zephyr/event_group.hpp>
 #include <zephyr/logging/log.h>
 extern "C"
@@ -11,7 +31,12 @@ extern "C"
 #include <zephyr/drivers/usb/udc.h>
 }
 
+// Zephyr logging macro
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-use-internal-linkage)
 LOG_MODULE_REGISTER(c2usb, CONFIG_C2USB_UDC_MAC_LOG_LEVEL);
+
+// Zephyr's net_buf and udc_event APIs use unions
+// NOLINTBEGIN(cppcoreguidelines-pro-type-union-access)
 
 // keeping compatibility with multiple Zephyr versions
 #define UDC_CAPS_FLAG(tret, name, defvalue)                                                        \
@@ -20,12 +45,12 @@ LOG_MODULE_REGISTER(c2usb, CONFIG_C2USB_UDC_MAC_LOG_LEVEL);
         { t.name } -> std::convertible_to<tret>;                                                   \
     };                                                                                             \
     template <Concept_##name T>                                                                    \
-    constexpr auto name(const T& obj)                                                              \
+    static constexpr auto name(const T& obj)                                                       \
     {                                                                                              \
-        return obj.name;                                                                           \
+        return static_cast<tret>(obj.name);                                                        \
     }                                                                                              \
     template <typename T>                                                                          \
-    constexpr auto name(const T&)                                                                  \
+    static constexpr auto name(const T&)                                                           \
     {                                                                                              \
         return defvalue;                                                                           \
     }
@@ -41,6 +66,8 @@ namespace usb::df::zephyr
 // a group of bits, see udc_mac::evt.
 constexpr size_t MAX_SLOTS = 2; // increase if more UDC instances are used at once
 
+// Zephyr macro
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-use-internal-linkage)
 K_EVENT_DEFINE(udc_mac_events);
 static auto& events()
 {
@@ -49,16 +76,17 @@ static auto& events()
 
 static std::array<std::atomic<udc_mac*>, MAX_SLOTS> mac_slots;
 
-constexpr bool udc_init_has_ctx = c2usb::function_arg_count(udc_init) == 3;
+constexpr bool UDC_INIT_HAS_CTX = c2usb::function_arg_count(udc_init) == 3;
 template <typename T>
-udc_mac* get_event_ctx(T* dev)
-    requires(udc_init_has_ctx)
+static udc_mac* get_event_ctx(T* dev)
+    requires UDC_INIT_HAS_CTX
 {
-    return static_cast<udc_mac*>(const_cast<void*>(udc_get_event_ctx(dev)));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): the UDC API stores it as const void*
+    return const_cast<udc_mac*>(static_cast<const udc_mac*>(udc_get_event_ctx(dev)));
 }
 template <typename T>
-udc_mac* get_event_ctx(T* dev)
-    requires(!udc_init_has_ctx)
+static udc_mac* get_event_ctx(T* dev)
+    requires(!UDC_INIT_HAS_CTX)
 {
     for (auto& mac : mac_slots)
     {
@@ -73,13 +101,16 @@ udc_mac* get_event_ctx(T* dev)
 
 // https://github.com/zephyrproject-rtos/zephyr/pull/103493
 template <typename T>
-concept udc_data_has_setup_valid = requires(T t) { t.setup_valid; };
-constexpr bool udc_managed_ctrl = !udc_data_has_setup_valid<::udc_data>;
+concept UdcDataHasSetupValid = requires(T t) { t.setup_valid; };
+constexpr bool UDC_MANAGED_CTRL = !UdcDataHasSetupValid<::udc_data>;
+// weak declarations, so it also links with Zephyr versions that don't provide these functions
+// NOLINTBEGIN(readability-redundant-declaration)
 extern "C"
 {
     int udc_purge_queues(const ::device* dev) __attribute__((weak));
-    bool udc_ep_queue_is_empty(const ::device* dev, const uint8_t ep) __attribute__((weak));
+    bool udc_ep_queue_is_empty(const ::device* dev, uint8_t ep) __attribute__((weak));
 }
+// NOLINTEND(readability-redundant-declaration)
 
 static k_thread udc_mac_thread;
 
@@ -137,9 +168,9 @@ udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size)
 udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state power_state)
     : mac(power_state), dev_(dev)
 {
-    if constexpr (not udc_managed_ctrl)
+    if constexpr (not UDC_MANAGED_CTRL)
     {
-        size_t ctrl_ep_min_rx = control_ep_max_packet_size(speed::HIGH);
+        size_t ctrl_ep_min_rx = udc_mac::control_ep_max_packet_size(speed::HIGH);
 
         setup_buf_ = udc_ep_buf_alloc(dev_, endpoint::address::control_out(), ctrl_ep_min_rx);
         assert(setup_buf_ != nullptr);
@@ -150,14 +181,14 @@ udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state
         set_ctrl_stage(status_buf_, control::stage::STATUS);
 
         // TODO: size this according to worst case endpoint usage
-        constexpr size_t buf_pool_reserve = 15 * 2 * sizeof(void*);
+        constexpr size_t buf_pool_reserve = sizeof(void*) * 15 * 2;
         ctrl_ep_buf_size =
             CONFIG_UDC_BUF_POOL_SIZE - setup_buf_->size - status_buf_->size - buf_pool_reserve;
     }
     // permanently allocate a buffer for control IN endpoint
     ctrl_buf_ = udc_ep_buf_alloc(dev_, endpoint::address::control_in(), ctrl_ep_buf_size);
     assert(ctrl_buf_ != nullptr);
-    if constexpr (not udc_managed_ctrl)
+    if constexpr (not UDC_MANAGED_CTRL)
     {
         set_ctrl_stage(ctrl_buf_, control::stage::DATA);
     }
@@ -168,12 +199,12 @@ udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state
 
 void udc_mac::register_slot(usb::power::state power_state)
 {
-    for (uint8_t slot = 0; slot < mac_slots.size(); ++slot)
+    for (size_t slot = 0; slot < mac_slots.size(); ++slot)
     {
         udc_mac* expected = nullptr;
         if (mac_slots[slot].compare_exchange_strong(expected, this))
         {
-            slot_ = slot;
+            slot_ = static_cast<uint8_t>(slot);
             // the bus is suspended until it's reset or resumed, and without VBUS detection
             // VBUS is assumed to be present
             uint32_t levels = evt::SUSPENDED;
@@ -198,7 +229,7 @@ void udc_mac::unregister_slot()
 
 udc_mac::~udc_mac()
 {
-    if constexpr (not udc_managed_ctrl)
+    if constexpr (not UDC_MANAGED_CTRL)
     {
         setup_buf_->ref = 1;
         status_buf_->ref = 1;
@@ -232,7 +263,7 @@ void udc_mac::mark_reset(uint8_t kind)
 
 int udc_mac::push_ep_event(::net_buf* buf)
 {
-    bool linked;
+    bool linked = false;
     {
         const ::zephyr::critical_section cs{fifo_lock_};
         // The FIFO links the buffers through net_buf::node, linking one twice would corrupt it.
@@ -285,7 +316,7 @@ void udc_mac::discard_ep_event(::net_buf* buf)
 {
     // control buffers are allocated by the driver, or the frozen ones of c2usb,
     // other endpoints' buffers are kept for the next transfer
-    if constexpr (udc_managed_ctrl)
+    if constexpr (UDC_MANAGED_CTRL)
     {
         if (endpoint::address(udc_get_buf_info(buf)->ep).number() == 0)
         {
@@ -339,6 +370,7 @@ int udc_mac::post_event(const ::udc_event& event)
     case UDC_EVT_VBUS_REMOVED:
         // The power loss is processed at its place in the transfer FIFO, the level is only
         // recorded here. A detached device is also suspended.
+        // NOLINTNEXTLINE(readability-suspicious-call-argument): the level and its mask
         post_bus_levels(evt::SUSPENDED, evt::LEVELS, false);
         mark_reset(reset_kind::POWER_LOSS);
         return 0;
@@ -363,7 +395,8 @@ int udc_mac::post_event(const ::udc_event& event)
     }
 }
 
-void udc_mac::worker(void*, void*, void*)
+void udc_mac::worker([[maybe_unused]] void* p1, [[maybe_unused]] void* p2,
+                     [[maybe_unused]] void* p3)
 {
     static_assert(slot_shift(MAX_SLOTS) <= 32, "the event group is too small for MAX_SLOTS");
     constexpr uint32_t all_edges = []
@@ -475,7 +508,7 @@ void udc_mac::process_resets(uint8_t resets)
         }
         // control endpoints are opened in udc_init
 
-        if constexpr (udc_managed_ctrl)
+        if constexpr (UDC_MANAGED_CTRL)
         {
             // clear leftover pending ctrl data
             std::ignore = udc_ep_dequeue(dev_, USB_CONTROL_EP_IN);
@@ -560,7 +593,7 @@ void udc_mac::deinit()
     // the driver doesn't report anymore, the reported transfers are obsolete
     discard_ep_events();
 
-    if constexpr (not udc_managed_ctrl)
+    if constexpr (not UDC_MANAGED_CTRL)
     {
         ctrl_buf_->ref = 2;
         setup_buf_->ref = 2;
@@ -573,6 +606,7 @@ void udc_mac::deinit()
     {
         // Vbus changes are not reported while the driver is shut down,
         // the next udc_init() reports Vbus if it is present by then
+        // NOLINTNEXTLINE(readability-suspicious-call-argument): the level and its mask
         post_bus_levels(evt::SUSPENDED, evt::LEVELS, false);
         set_power_state(power::state::L3_OFF);
     }
@@ -586,7 +620,7 @@ void udc_mac::disable()
 
 void udc_mac::enable()
 {
-    if constexpr (not udc_managed_ctrl)
+    if constexpr (not UDC_MANAGED_CTRL)
     {
         bool start_setup = udc_ep_queue_is_empty(dev_, USB_CONTROL_EP_OUT);
 
@@ -677,7 +711,7 @@ uint16_t udc_mac::control_ep_max_packet_size(usb::speed speed) const
     switch (speed)
     {
     case usb::speed::FULL:
-        return 8 << mps0(udc_caps(dev_));
+        return static_cast<uint16_t>(8U << static_cast<unsigned>(mps0(udc_caps(dev_))));
     default:
         return mac::control_ep_max_packet_size(speed);
     }
@@ -688,7 +722,7 @@ void udc_mac::ctrl_stall(net_buf* buf, direction dir)
     auto addr = endpoint::address::control(dir);
     [[maybe_unused]] auto ret = ep_set_stall(addr);
 
-    if constexpr (udc_managed_ctrl)
+    if constexpr (UDC_MANAGED_CTRL)
     {
         if (buf)
         {
@@ -732,6 +766,7 @@ net_buf* udc_mac::move_data_out(net_buf* buf, usb::df::transfer t)
     return buf;
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
 void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
 {
     endpoint::address addr{info.ep};
@@ -893,6 +928,7 @@ void udc_mac::ctrl_status(usb::direction dir)
     ctrl_setup();
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
 void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
 {
     direction dir = endpoint::address(info.ep).direction();
@@ -950,6 +986,8 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
                 // and DMA based UDC drivers rely on it, writing whole packets to the buffer.
                 // When the target isn't sized to whole packets, receive into the control buffer
                 // and copy the bounded length out when the DATA stage completes.
+                // the speed is known during control transfers
+                // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
                 size_t rx_size = ROUND_UP(transfer.size(), control_ep_max_packet_size(speed()));
                 if (rx_size != transfer.size() and
                     not is_in_control_buffer(transfer.data(), rx_size))
@@ -1010,12 +1048,10 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
             return ok ? ctrl_status(direction::IN) // initiate STATUS IN stage / stall
                       : ctrl_stall(nullptr, direction::IN);
         }
-        else
-        {
-            // status OUT was provided early
-            [[maybe_unused]] bool ok = control_ep_data(dir, {buf->data, buf->len});
-            assert(ok and "DATA IN stage rejected");
-        }
+
+        // status OUT was provided early
+        [[maybe_unused]] bool ok = control_ep_data(dir, {buf->data, buf->len});
+        assert(ok and "DATA IN stage rejected");
     }
     else if (info.status)
     {
@@ -1047,7 +1083,7 @@ void udc_mac::process_ep_event(net_buf* buf)
     endpoint::address addr{info.ep};
     if (addr.number() == 0)
     {
-        if constexpr (udc_managed_ctrl)
+        if constexpr (UDC_MANAGED_CTRL)
         {
             process_ctrl_ep_event(buf, info);
         }
@@ -1061,7 +1097,7 @@ void udc_mac::process_ep_event(net_buf* buf)
         auto eph = ep_buf_to_handle(buf);
         if (not eph.valid()) [[unlikely]]
         {
-            assert(ep_bufs_.size() == 0); // a net_buf was issued out of c2usb scope
+            assert(ep_bufs_.empty()); // a net_buf was issued out of c2usb scope
             return;
         }
         if (info.owner == nullptr) [[unlikely]]
@@ -1105,9 +1141,8 @@ void udc_mac::allocate_endpoints(config::active_endpoint_view config,
         LOG_ERR("SOF notification is requested, but CONFIG_UDC_ENABLE_SOF is not enabled");
     }
     // first clean up the previous allocation
-    for (auto it = ep_bufs_.rbegin(); it != ep_bufs_.rend(); ++it)
+    for (auto* buf : std::views::reverse(ep_bufs_))
     {
-        auto* buf = *it;
 #ifndef NDEBUG
         {
             // closing the endpoints took their transfers, this is only a safety net
@@ -1139,8 +1174,9 @@ void udc_mac::allocate_endpoints(config::active_endpoint_view config,
     // abuse the buffer pool to allocate the pointer array storage
     // on the first buffer
     size_t alloc_size = ep_bufs_count * sizeof(void*);
-    uint8_t i = 0;
-    for (auto& ep : config)
+    static_assert(alignof(decltype(::net_buf::__buf)) == alignof(void*));
+    size_t ep_index = 0;
+    for (const auto& ep : config)
     {
         auto* buf = udc_ep_buf_alloc(dev_, ep.address(), alloc_size);
         assert(buf != nullptr);
@@ -1148,24 +1184,23 @@ void udc_mac::allocate_endpoints(config::active_endpoint_view config,
 
         if (alloc_size != 0)
         {
-            assert(alignof(buf->__buf) == alignof(void*));
             ep_bufs_ = {reinterpret_cast<::net_buf**>(buf->__buf), ep_bufs_count};
             alloc_size = 0;
         }
 
         // save each buf pointer
-        ep_bufs_[i] = buf;
-        i++;
+        ep_bufs_[ep_index] = buf;
+        ep_index++;
     }
 }
 
 usb::df::ep_handle udc_mac::ep_address_to_handle(endpoint::address addr) const
 {
-    for (uint8_t i = 0; i < ep_bufs_.size(); ++i)
+    for (size_t i = 0; i < ep_bufs_.size(); ++i)
     {
         if (udc_get_buf_info(ep_bufs_[i])->ep == addr)
         {
-            return create_ep_handle(i + 1);
+            return create_ep_handle(static_cast<uint8_t>(i + 1));
         }
     }
     return {};
@@ -1189,11 +1224,11 @@ usb::endpoint::address udc_mac::ep_handle_to_address(ep_handle eph) const
 
 usb::df::ep_handle udc_mac::ep_buf_to_handle(const ::net_buf* buf) const
 {
-    for (uint8_t i = 0; i < ep_bufs_.size(); ++i)
+    for (size_t i = 0; i < ep_bufs_.size(); ++i)
     {
         if (ep_bufs_[i] == buf)
         {
-            return create_ep_handle(i + 1);
+            return create_ep_handle(static_cast<uint8_t>(i + 1));
         }
     }
     return {};
@@ -1380,10 +1415,8 @@ usb::result udc_mac::ep_change_stall(usb::df::ep_handle eph, bool stall)
     {
         return ep_set_stall(addr);
     }
-    else
-    {
-        return ep_clear_stall(addr);
-    }
+
+    return ep_clear_stall(addr);
 }
 
 bool udc_mac::setup_test_mode(uint8_t mode_selector)
@@ -1393,3 +1426,4 @@ bool udc_mac::setup_test_mode(uint8_t mode_selector)
 }
 
 } // namespace usb::df::zephyr
+// NOLINTEND(cppcoreguidelines-pro-type-union-access)

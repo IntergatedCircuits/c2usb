@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/cdc.hpp"
+#include <cstdint>
 #include "usb/class/cdc.hpp"
 #include "usb/df/message.hpp"
 #include "usb/standard/descriptors.hpp"

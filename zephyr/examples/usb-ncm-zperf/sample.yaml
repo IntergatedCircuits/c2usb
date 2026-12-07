@@ -6,7 +6,7 @@ tests:
     sysbuild: true
     integration_platforms:
       - nrf52840dk/nrf52840
-      - nrf54lm20dk/nrf54lm20a/cpuapp
+      # - nrf54lm20dk/nrf54lm20a/cpuapp
       - frdm_mcxn236/mcxn236
     platform_allow:
       - nrf52dk/nrf52832

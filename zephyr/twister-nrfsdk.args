@@ -1,5 +1,3 @@
 --integration
 --platform=nrf52840dk/nrf52840
 --platform=nrf54lm20dk/nrf54lm20a/cpuapp
---platform=native_sim/native/64
---platform=qemu_cortex_m3

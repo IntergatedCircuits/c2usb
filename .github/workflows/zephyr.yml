@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  # Each SDK builds the samples and tests for its own platforms,
-  # as listed in zephyr/twister-<sdk>.args, and runs the native_sim and qemu tests.
-  # The hardware tests need fixtures (e.g. i2c_bus_short), so they are only built here.
+  # Each SDK builds the samples and tests for its own platforms, as listed in zephyr/twister-<sdk>.args.
+  # nrfsdk only builds for the nRF boards, the zephyr job also runs the native_sim and qemu tests
+  # (with coverage). The hardware tests need fixtures (e.g. i2c_bus_short), so they are only built here.
   twister:
     name: twister (${{ matrix.sdk }})
     strategy:
@@ -36,11 +36,6 @@ jobs:
           manifest-file-name: west4${{ matrix.sdk }}.yml
           toolchains: arm-zephyr-eabi
 
-      - name: Workspace setup
-        uses: ./.github/template/west-update
-        with:
-          manifest: west4${{ matrix.sdk }}.yml
-
       - name: Install clang-tidy
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -60,17 +55,21 @@ jobs:
         working-directory: zephyr
         shell: bash
         env:
-          # clang-tidy checks the c2usb sources in every build, see cmake/clang_tidy.cmake
-          USE_CLANG_TIDY: ON
+          # clang-tidy multiplies the build time, so it only checks the c2usb sources in the scenarios
+          # that set USE_CLANG_TIDY=ON in their extra_args (overriding this), see cmake/clang_tidy.cmake
+          USE_CLANG_TIDY: OFF
         run: |
+          coverage=()
+          if [ "${{ matrix.sdk }}" = zephyr ]; then
+            coverage=(--coverage --coverage-platform native_sim/native/64
+              --gcov-tool "$(gcc -print-prog-name=gcov)" --coverage-basedir ../c2usb)
+          fi
           west twister +twister-${{ matrix.sdk }}.args -T . -O build/twister \
-            --coverage --coverage-platform native_sim/native/64 \
-            --gcov-tool "$(gcc -print-prog-name=gcov)" \
-            --coverage-basedir ../c2usb \
+            "${coverage[@]}" \
             --inline-logs -v
 
       - name: Upload coverage report
-        if: always()
+        if: always() && matrix.sdk == 'zephyr'
         uses: actions/upload-artifact@v4
         with:
           name: zephyr-coverage-${{ matrix.sdk }}

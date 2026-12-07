@@ -4,6 +4,8 @@ common:
     - i2c
     - hid
     - c2usb
+  modules:
+    - hal_stm32
   harness: ztest
   harness_config:
     # the two I2C buses of the chip are shorted, see boards/<board>.overlay

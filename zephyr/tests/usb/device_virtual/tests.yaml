@@ -12,6 +12,8 @@ tests:
       - CONFIG_COMPILER_WARNINGS_AS_ERRORS=n
     extra_args:
       - EXTRA_CXXFLAGS=-Wno-error
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
     tags:
       - usb
       - c2usb
@@ -39,6 +41,8 @@ tests:
       - CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=4096
     extra_args:
       - EXTRA_CXXFLAGS=-Wno-error
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
     tags:
       - usb
       - c2usb
@@ -68,6 +72,8 @@ tests:
       - CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=4096
     extra_args:
       - EXTRA_CXXFLAGS=-Wno-error
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
     tags:
       - usb
       - c2usb

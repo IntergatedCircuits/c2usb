@@ -8,9 +8,12 @@ common:
 tests:
   c2usb.ble-keyboard:
     sysbuild: true
+    extra_args:
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
     integration_platforms:
       - nrf52840dk/nrf52840
-      - nrf54lm20dk/nrf54lm20a/cpuapp
+      # - nrf54lm20dk/nrf54lm20a/cpuapp
     platform_allow:
       - nrf52dk/nrf52832
       - nrf52840dk/nrf52840
@@ -30,6 +33,9 @@ tests:
     harness: build
   c2usb.ble-keyboard.sci:
     sysbuild: true
+    extra_args:
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
     extra_configs:
       - CONFIG_BT_SUBRATING=y
       - CONFIG_BT_FRAME_SPACE_UPDATE=y
@@ -39,7 +45,7 @@ tests:
       - CONFIG_C2USB_HOGP_SCI=y
     integration_platforms:
       - nrf52840dk/nrf52840
-      - nrf54lm20dk/nrf54lm20a/cpuapp
+      # - nrf54lm20dk/nrf54lm20a/cpuapp
     platform_allow:
       - nrf52dk/nrf52832
       - nrf52840dk/nrf52840

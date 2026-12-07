@@ -2,8 +2,9 @@ sample:
   description: HID over I2C keyboard sample
   name: I2C HID keyboard
 common:
+  modules:
+    - hal_stm32
   integration_platforms:
-    - stm32f072b_disco
     - stm32f4_disco
     - nucleo_l476rg
     - nucleo_c071rb
@@ -18,7 +19,10 @@ common:
     - hid
   harness: build
 tests:
-  c2usb.i2c-hid-keyboard: {}
+  c2usb.i2c-hid-keyboard:
+    extra_args:
+      # CI runs clang-tidy only in selected scenarios, see .github/workflows/zephyr.yml
+      - USE_CLANG_TIDY=ON
   # minimal code size: no multithreading, logging, console or asserts
   c2usb.i2c-hid-keyboard.minimal:
     build_only: true

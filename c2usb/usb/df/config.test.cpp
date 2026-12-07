@@ -304,6 +304,7 @@ SUITE(usb_df_config)
         static dfu::runtime_function dfu_runtime{"dfu", [](std::chrono::milliseconds) {}};
 
         builder<> cfg{config_header, usb::speed::HIGH};
+        auto cfg_view = cfg.view();
 
         CHECK(cfg.empty());
         CHECK(cfg.speed() == usb::speed::HIGH);
@@ -311,31 +312,86 @@ SUITE(usb_df_config)
         cfg.append(serial.config_entry(cfg.speed(), usb::endpoint::address(0x01),
                                        usb::endpoint::address(0x81), usb::endpoint::address(0x8f)));
         CHECK(!cfg.empty());
-        CHECK(cfg.view().interfaces().count() == 2);
-        CHECK(cfg.view().endpoints().count() == 3);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 2);
+        CHECK(cfg_view.endpoints().count() == 3);
 
         cfg.append(hid_kb.config_entry(cfg.speed(), usb::endpoint::address(0x82), 1,
                                        usb::endpoint::address(0x02), 1));
         CHECK(!cfg.empty());
-        CHECK(cfg.view().interfaces().count() == 3);
-        CHECK(cfg.view().endpoints().count() == 5);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 3);
+        CHECK(cfg_view.endpoints().count() == 5);
 
         cfg.append(dfu_runtime.config_entry());
         CHECK(!cfg.empty());
-        CHECK(cfg.view().interfaces().count() == 4);
-        CHECK(cfg.view().endpoints().count() == 5);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 4);
+        CHECK(cfg_view.endpoints().count() == 5);
 
         cfg.remove(hid_kb);
         CHECK(!cfg.empty());
-        CHECK(cfg.view().interfaces().count() == 3);
-        CHECK(cfg.view().endpoints().count() == 3);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 3);
+        CHECK(cfg_view.endpoints().count() == 3);
 
         cfg.remove(serial);
         CHECK(!cfg.empty());
-        CHECK(cfg.view().interfaces().count() == 1);
-        CHECK(cfg.view().endpoints().count() == 0);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 1);
+        CHECK(cfg_view.endpoints().count() == 0);
 
         cfg.clear();
+        CHECK(cfg.empty());
+    };
+
+    TEST_CASE("removing functions with endpoints")
+    {
+        constexpr auto config_header = header(power::bus(500, remote_wakeup));
+        static cdc::acm::function serial{};
+        static usb::df::hid::function hid_kb{simple_keyboard::instance(),
+                                             usb::hid::boot_protocol_mode::KEYBOARD};
+        static dfu::runtime_function dfu_runtime{"dfu", [](std::chrono::milliseconds) {}};
+
+        builder<> cfg{config_header, usb::speed::HIGH};
+        auto cfg_view = cfg.view();
+
+        // removing a function followed by another function with endpoints
+        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01),
+                    usb::endpoint::address(0x81), usb::endpoint::address(0x8f));
+        cfg.emplace(hid_kb, cfg.speed(), usb::endpoint::address(0x82), 1,
+                    usb::endpoint::address(0x02), 1);
+        cfg.emplace(dfu_runtime);
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 4);
+        CHECK(cfg_view.endpoints().count() == 5);
+
+        CHECK(cfg.remove(serial));
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 2);
+        CHECK(cfg_view.endpoints().count() == 2);
+        CHECK(&cfg_view.interfaces()[0].function() == &hid_kb);
+        CHECK(cfg_view.interfaces()[0].endpoints().count() == 2);
+        CHECK(cfg_view.interfaces()[0].endpoints()[0].address() == 0x82);
+        CHECK(cfg_view.interfaces()[0].endpoints()[1].address() == 0x02);
+        CHECK(&cfg_view.interfaces()[1].function() == &dfu_runtime);
+        CHECK(!cfg.remove(serial));
+
+        // removing the last function, which has endpoints
+        cfg.clear();
+        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01),
+                    usb::endpoint::address(0x81), usb::endpoint::address(0x8f));
+        cfg.emplace(hid_kb, cfg.speed(), usb::endpoint::address(0x82), 1,
+                    usb::endpoint::address(0x02), 1);
+        CHECK(cfg.remove(hid_kb));
+        cfg_view = cfg.view();
+        CHECK(cfg_view.interfaces().count() == 2);
+        CHECK(cfg_view.endpoints().count() == 3);
+        CHECK(&cfg_view.interfaces()[1].function() == &serial);
+        CHECK(cfg_view.interfaces()[1].endpoints().count() == 2);
+        CHECK(cfg_view.interfaces()[1].endpoints()[1].address() == 0x81);
+
+        CHECK(cfg.remove(serial));
         CHECK(cfg.empty());
     };
 

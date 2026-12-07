@@ -31,10 +31,26 @@ constexpr usb::product_info product_info{CONFIG_DEMO_MANUFACTURER_ID,
 #endif
 };
 
+// observing device state
+void power_event_handler(usb::df::device& dev, usb::df::device::event ev)
+{
+    if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
+    {
+        LOG_INF("USB configured: %u, speed: %s, granted current: %uuA", (unsigned)dev.configured(),
+                magic_enum::enum_name(dev.bus_speed()).data(), dev.granted_bus_current_uA());
+    }
+    else
+    {
+        LOG_INF("USB power state: %s, granted current: %uuA",
+                magic_enum::enum_name(dev.power_state()).data(), dev.granted_bus_current_uA());
+    }
+}
+
 auto& device()
 {
     static usb::df::zephyr::udc_mac mac{DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)), 128};
-    static usb::df::device_instance<mac.supported_speeds()> device{mac, product_info};
+    static usb::df::device_instance<mac.supported_speeds()> device{
+        mac, product_info, usb::df::device::power_event_delegate::create<power_event_handler>()};
     return device;
 }
 
@@ -45,25 +61,6 @@ int main(void)
     // use HW info as serial number
     hwinfo_get_device_id(serial_number, sizeof(serial_number));
 #endif
-
-    // observing device state
-    device().set_power_event_delegate(
-        [](usb::df::device& dev, usb::df::device::event ev)
-        {
-            using event = enum usb::df::device::event;
-            if ((ev & event::CONFIGURATION_CHANGE) != event::NONE)
-            {
-                LOG_INF("USB configured: %u, speed: %s, granted current: %uuA",
-                        (unsigned)dev.configured(), magic_enum::enum_name(dev.bus_speed()).data(),
-                        dev.granted_bus_current_uA());
-            }
-            else
-            {
-                LOG_INF("USB power state: %s, granted current: %uuA",
-                        magic_enum::enum_name(dev.power_state()).data(),
-                        dev.granted_bus_current_uA());
-            }
-        });
 
     using namespace usb::df::config;
 

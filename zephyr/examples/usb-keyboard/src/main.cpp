@@ -44,10 +44,26 @@ constexpr usb::product_info product_info{CONFIG_DEMO_MANUFACTURER_ID,
 #endif
 };
 
+// observing device state
+void power_event_handler(usb::df::device& dev, usb::df::device::event ev)
+{
+    if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
+    {
+        LOG_INF("USB configured: %u, speed: %s, granted current: %uuA", (unsigned)dev.configured(),
+                magic_enum::enum_name(dev.bus_speed()).data(), dev.granted_bus_current_uA());
+    }
+    else
+    {
+        LOG_INF("USB power state: %s, granted current: %uuA",
+                magic_enum::enum_name(dev.power_state()).data(), dev.granted_bus_current_uA());
+    }
+}
+
 auto& device()
 {
     static usb::df::zephyr::udc_mac mac{DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)), 400};
-    static usb::df::device_instance<mac.supported_speeds()> device{mac, product_info};
+    static usb::df::device_instance<mac.supported_speeds()> device{
+        mac, product_info, usb::df::device::power_event_delegate::create<power_event_handler>()};
     return device;
 }
 
@@ -62,24 +78,6 @@ int main(void)
     simple_keyboard::instance().set_leds_callback(
         [](keyboard_leds_data leds)
         { board_leds::set(caps_led, leds.test(hid::page::leds::CAPS_LOCK)); });
-
-    // observing device state
-    device().set_power_event_delegate(
-        [](usb::df::device& dev, usb::df::device::event ev)
-        {
-            if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
-            {
-                LOG_INF("USB configured: %u, speed: %s, granted current: %uuA",
-                        (unsigned)dev.configured(), magic_enum::enum_name(dev.bus_speed()).data(),
-                        dev.granted_bus_current_uA());
-            }
-            else
-            {
-                LOG_INF("USB power state: %s, granted current: %uuA",
-                        magic_enum::enum_name(dev.power_state()).data(),
-                        dev.granted_bus_current_uA());
-            }
-        });
 
     // keyboard layout localization, using country code and extended attributes
     auto& kb_attrs = simple_keyboard::instance().attributes;

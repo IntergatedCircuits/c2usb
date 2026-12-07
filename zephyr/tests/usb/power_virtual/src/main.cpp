@@ -311,7 +311,7 @@ device_type& dev()
     return *test_device();
 }
 
-void power_event(usb::df::device& d, device_event ev)
+void power_event_handler(usb::df::device& d, device_event ev)
 {
     put({.k = kind::EVENT, .flags = uint8_t(ev), .power = d.power_state(),
          .configured = d.configured()});
@@ -319,13 +319,14 @@ void power_event(usb::df::device& d, device_event ev)
 
 void create_device()
 {
-    auto& d = test_device().emplace(usb_mac(), PRODUCT_INFO);
+    auto& d =
+        test_device().emplace(usb_mac(), PRODUCT_INFO,
+                              usb::df::device::power_event_delegate::create<power_event_handler>());
     d.set_config_for_speed(test_config<usb::speed::FULL>(), usb::speed::FULL);
     if constexpr (usb::df::zephyr::udc_mac::supported_speeds().includes(usb::speed::HIGH))
     {
         d.set_config_for_speed(test_config<usb::speed::HIGH>(), usb::speed::HIGH);
     }
-    d.set_power_event_delegate(usb::df::device::power_event_delegate::create<power_event>());
 }
 
 // --- the host side -----------------------------------------------------------------------------

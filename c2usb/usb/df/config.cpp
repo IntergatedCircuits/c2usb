@@ -8,11 +8,6 @@ using namespace usb::df;
 // NOLINTBEGIN(*-type-reinterpret-cast)
 namespace usb::df::config
 {
-interface_endpoint_view interface::endpoints() const
-{
-    return interface_endpoint_view(*this);
-}
-
 interface_endpoint_view::reference interface_endpoint_view::operator[](size_t n) const
 {
     assert(n < size());
@@ -40,21 +35,6 @@ interface_view::reference interface_view::operator[](size_t n) const
         n--;
     }
     return *reinterpret_cast<pointer>(&footer());
-}
-
-const interface_view& view::interfaces() const
-{
-    return reinterpret_cast<const interface_view&>(*this);
-}
-
-const endpoint_view& view::endpoints() const
-{
-    return reinterpret_cast<const endpoint_view&>(*this);
-}
-
-const active_endpoint_view& view::active_endpoints() const
-{
-    return reinterpret_cast<const active_endpoint_view&>(*this);
 }
 // NOLINTEND(*-type-reinterpret-cast)
 

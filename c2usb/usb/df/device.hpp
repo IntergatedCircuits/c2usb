@@ -51,11 +51,12 @@ class device : public polymorphic
         CONFIGURATION_CHANGE = 2,
     };
     MAGIC_ENUM_DEFINE_FRIEND_BITWISE_OPERATORS(event);
+    /// @brief  Notifies the application of power state and configuration changes.
+    ///         Called from the MAC context (the c2usb thread on Zephyr, the USB ISR on MCUX).
+    ///         It's set at construction, so it receives every event from the first one on.
+    ///         A delegate bound to a lambda only stores a pointer to it, so the lambda object
+    ///         must outlive the device: use create<free_function>(), or a static lambda.
     using power_event_delegate = etl::delegate<void(device&, event)>;
-    void set_power_event_delegate(const power_event_delegate& delegate)
-    {
-        power_event_delegate_ = delegate;
-    }
 
     [[nodiscard]] virtual config::view_list configs_by_speed(usb::speed speed) const = 0;
 
@@ -115,10 +116,12 @@ class device : public polymorphic
     bool set_hs_feature(message& msg);
 
     device(usb::df::mac& mac, const product_info& prodinfo, usb::speeds speeds,
-           uint8_t max_configs_count, vendor::extension& ext)
+           uint8_t max_configs_count, vendor::extension& ext,
+           const power_event_delegate& power_event_delegate)
         : mac_(mac),
           product_info_(prodinfo),
           extension_(ext),
+          power_event_delegate_(power_event_delegate),
           speeds_(speeds),
           max_config_count_(max_configs_count)
     {
@@ -176,7 +179,8 @@ class device : public polymorphic
     usb::df::mac& mac_;
     const product_info& product_info_;
     vendor::extension& extension_;
-    power_event_delegate power_event_delegate_;
+    // only set at construction, before the MAC is started, so the MAC context reads it safely
+    const power_event_delegate power_event_delegate_;
 
     static constexpr istring ISTR_VENDOR_NAME = 0xFF;
     static constexpr istring ISTR_PRODUCT_NAME = 0xFE;
@@ -212,8 +216,14 @@ class device_instance : public device
 
   public:
     device_instance(usb::df::mac& mac, const product_info& prodinfo,
-                    vendor::extension& ext = vendor::extension::instance())
-        : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, ext)
+                    vendor::extension& ext = vendor::extension::instance(),
+                    const power_event_delegate& power_event_delegate = {})
+        : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, ext, power_event_delegate)
+    {}
+    device_instance(usb::df::mac& mac, const product_info& prodinfo,
+                    const power_event_delegate& power_event_delegate)
+        : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, vendor::extension::instance(),
+                 power_event_delegate)
     {}
 
     /// @brief  Sets the configuration list for a given bus speed.

@@ -31,20 +31,26 @@ void mac::deinit([[maybe_unused]] device& dev_if)
 
 void mac::start()
 {
+#ifndef NDEBUG
     [[maybe_unused]] const bool overlapping = transitioning_.exchange(true);
     assert(not overlapping and "start() and stop() must not be called concurrently");
+#endif
     // the intent is published first, so that a VBUS event processed meanwhile attaches
     if (not active_.exchange(true))
     {
         set_attached(true);
     }
+#ifndef NDEBUG
     transitioning_.store(false);
+#endif
 }
 
 void mac::stop()
 {
+#ifndef NDEBUG
     [[maybe_unused]] const bool overlapping = transitioning_.exchange(true);
     assert(not overlapping and "start() and stop() must not be called concurrently");
+#endif
     // the intent is published first, so that a VBUS event processed meanwhile doesn't attach
     if (active_.exchange(false))
     {
@@ -52,7 +58,9 @@ void mac::stop()
         // the host forgets the device on detach, a new connection starts without remote wakeup
         set_remote_wakeup(false);
     }
+#ifndef NDEBUG
     transitioning_.store(false);
+#endif
 }
 
 void mac::detached()
@@ -109,7 +117,8 @@ void mac::set_config(config::view config)
     const bool notify_sof = std::ranges::any_of(
         config.interfaces(), [](const config::interface& iface) { return iface.sof_notify(); });
     allocate_endpoints(config.active_endpoints(), notify_sof);
-    active_config_ = config;
+    // publish after the endpoints are allocated
+    active_config_.store(config, std::memory_order_release);
 }
 
 usb::result mac::remote_wakeup()
@@ -167,7 +176,8 @@ void mac::sof_trigger() const
     // it is only correct to deliver SOF notifications if the device is configured and the function
     // has requested them, however this call is no-op if not configured
     // assert(configured());
-    for (const auto& iface : active_config().interfaces())
+    const auto config = active_config();
+    for (const auto& iface : config.interfaces())
     {
         if (iface.sof_notify())
         {
@@ -190,7 +200,8 @@ bool mac::is_test_mode_message() const
 
 const config::endpoint& mac::ep_address_to_config(endpoint::address addr) const
 {
-    return active_config().endpoints().at(addr);
+    const auto config = active_config();
+    return config.endpoints().at(addr);
 }
 
 ep_handle index_handle_mac::ep_address_to_handle(endpoint::address addr) const
@@ -205,7 +216,8 @@ ep_handle index_handle_mac::ep_address_to_handle(endpoint::address addr) const
 
 ep_handle index_handle_mac::ep_config_to_handle(const config::endpoint& ep) const
 {
-    return create_ep_handle(active_config().endpoints().indexof(ep));
+    const auto config = active_config();
+    return create_ep_handle(config.endpoints().indexof(ep));
 }
 
 ep_handle address_handle_mac::ep_address_to_handle(endpoint::address addr) const

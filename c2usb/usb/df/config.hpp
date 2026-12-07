@@ -580,6 +580,11 @@ class interface_endpoint_view : public view_base<endpoint, &element::is_endpoint
     reference operator[](size_t n) const;
 };
 
+inline interface_endpoint_view interface::endpoints() const
+{
+    return interface_endpoint_view(*this);
+}
+
 /// @brief  The view provides a view of a single configuration
 ///         (or indicates no configuration, when its base pointer is null).
 class view : protected view_base<header, &element::is_header, true>
@@ -591,9 +596,22 @@ class view : protected view_base<header, &element::is_header, true>
     [[nodiscard]] bool valid() const { return (info().config_size() > 0); }
 
     using base::info;
-    [[nodiscard]] const interface_view& interfaces() const;
-    [[nodiscard]] const endpoint_view& endpoints() const;
-    [[nodiscard]] const active_endpoint_view& active_endpoints() const;
+    // the returned views alias this object, so they must not be taken from a temporary
+    [[nodiscard]] const interface_view& interfaces() const&
+    {
+        return reinterpret_cast<const interface_view&>(*this);
+    }
+    [[nodiscard]] const endpoint_view& endpoints() const&
+    {
+        return reinterpret_cast<const endpoint_view&>(*this);
+    }
+    [[nodiscard]] const active_endpoint_view& active_endpoints() const&
+    {
+        return reinterpret_cast<const active_endpoint_view&>(*this);
+    }
+    [[nodiscard]] const interface_view& interfaces() const&& = delete;
+    [[nodiscard]] const endpoint_view& endpoints() const&& = delete;
+    [[nodiscard]] const active_endpoint_view& active_endpoints() const&& = delete;
 
     template <size_t N>
     // NOLINTNEXTLINE(*-explicit-constructor)

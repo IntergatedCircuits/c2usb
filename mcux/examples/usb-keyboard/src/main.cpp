@@ -127,6 +127,12 @@ extern "C" void USB_DeviceClockInit(void)
 #endif
 }
 
+void power_event_handler(usb::df::device& dev, [[maybe_unused]] usb::df::device::event ev)
+{
+    GPIO_PinWrite(BOARD_LED_GREEN_GPIO, BOARD_LED_GREEN_GPIO_PIN,
+                  dev.power_state() != usb::power::state::L0_ON);
+}
+
 auto& device()
 {
     static constexpr usb::product_info prinfo{0x1FC9, "NXP", 0x0091, "c2usb keyboard",
@@ -138,7 +144,7 @@ auto& device()
         usb::speed::FULL
 #endif
         >
-        device{mac(), prinfo};
+        device{mac(), prinfo, usb::df::device::power_event_delegate::create<power_event_handler>()};
     return device;
 }
 
@@ -222,12 +228,6 @@ int main(void)
     kb_attrs.ietf_lang_tag_index = usb_kb.string_index(0);
 
     device().open();
-    device().set_power_event_delegate(
-        [](usb::df::device& dev, usb::df::device::event ev)
-        {
-            GPIO_PinWrite(BOARD_LED_GREEN_GPIO, BOARD_LED_GREEN_GPIO_PIN,
-                          dev.power_state() != usb::power::state::L0_ON);
-        });
 
     while (true)
     {

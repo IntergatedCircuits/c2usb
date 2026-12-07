@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <concepts>
 #include <vector>
 #include "usb/df/config.hpp"
 #include "usb/speeds.hpp"
@@ -126,31 +127,55 @@ class builder
         update_config_size();
     }
 
+    /// @brief  Append a function to the configuration, using the elements created by its
+    ///         config_entry() method.
+    /// @param  func: The function to append
+    /// @param  args: The arguments to forward to the function's config_entry() method
+    template <class Function, typename... Args>
+        requires std::derived_from<Function, df::function> and
+                 requires(Function& f, Args&&... a) { f.config_entry(std::forward<Args>(a)...); }
+    void emplace(Function& func, Args&&... args)
+    {
+        append(func.config_entry(std::forward<Args>(args)...));
+    }
+
     /// @brief  Remove a function from the configuration, including all its interfaces and
     ///         endpoints.
     /// @param  func  The function to remove
     /// @return True if the function was successfully removed, false if not found.
     bool remove(function& func)
     {
+        using difference_type = typename std::vector<element, Allocator>::difference_type;
         auto view = config::view(storage_.data());
         auto first = storage_.end();
         auto last = storage_.end();
         for (const auto& iface : view.interfaces())
         {
-            if ((&iface.function() == &func) and (iface.primary()))
+            const bool owned = &iface.function() == &func;
+            if (first == storage_.end())
             {
-                assert(first == storage_.end());
-                auto* element_ptr = reinterpret_cast<element*>(const_cast<interface*>(&iface));
-                first = storage_.begin() + (element_ptr - storage_.data());
+                if (not owned or not iface.primary())
+                {
+                    continue;
+                }
             }
+            else if (not owned)
+            {
+                // the function's interfaces are contiguous, stop at the next function's
+                break;
+            }
+            // NOLINTNEXTLINE(*-type-reinterpret-cast,*-const-cast)
             auto* element_ptr = reinterpret_cast<element*>(const_cast<interface*>(&iface));
-            last = storage_.begin() + (element_ptr - storage_.data()) +
-                   static_cast<std::vector<element, Allocator>::difference_type>(
-                       iface.endpoints().count());
+            auto pos = storage_.begin() + (element_ptr - storage_.data());
+            if (first == storage_.end())
+            {
+                first = pos;
+            }
+            // the range ends after the interface and all of its endpoints
+            last = pos + 1 + static_cast<difference_type>(iface.endpoints().count());
         }
         if (first != storage_.end())
         {
-            assert(last != storage_.end());
             storage_.erase(first, last);
             update_config_size();
             return true;

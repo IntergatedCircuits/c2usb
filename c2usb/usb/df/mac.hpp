@@ -22,7 +22,12 @@ class mac : public polymorphic
 
     [[nodiscard]] virtual usb::speed speed() const { return speed::FULL; }
 
-    [[nodiscard]] const config::view& active_config() const { return active_config_; }
+    /// @brief  The active configuration, safe to read from any context.
+    ///         Returned by value: keep a local copy to iterate through it.
+    [[nodiscard]] config::view active_config() const
+    {
+        return active_config_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool configured() const { return active_config().valid(); }
 
     void set_config(config::view config);
@@ -41,10 +46,13 @@ class mac : public polymorphic
     }
     [[nodiscard]] message* get_pending_message([[maybe_unused]] const function* caller = nullptr)
     {
-        assert(
-            (caller == nullptr) or
-            (configured() and (request().recipient() == control::request::recipient::INTERFACE) and
-             (&(active_config().interfaces()[request().wIndex.low_byte()].function()) == caller)));
+#ifndef NDEBUG
+        const auto config = active_config();
+        assert((caller == nullptr) or
+               (config.valid() and
+                (request().recipient() == control::request::recipient::INTERFACE) and
+                (&(config.interfaces()[request().wIndex.low_byte()].function()) == caller)));
+#endif
         return ctrl_msg_.pending_ ? &ctrl_msg_ : nullptr;
     }
 
@@ -199,9 +207,12 @@ class mac : public polymorphic
     std::atomic<power::state> power_state_;
     // the application's intent, set before acting on it, so the USB thread follows it
     std::atomic<bool> active_;
+#ifndef NDEBUG
     // start() or stop() is running, only to detect overlapping calls
     std::atomic<bool> transitioning_;
-    config::view active_config_;
+#endif
+    // written by the MAC context, read by any context
+    std::atomic<config::view> active_config_;
     device* dev_if_{};
 };
 

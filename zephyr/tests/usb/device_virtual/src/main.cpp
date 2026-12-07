@@ -86,6 +86,20 @@ auto& mac()
     return loop_mac;
 }
 
+void power_event_handler(usb::df::device& dev, usb::df::device::event ev)
+{
+    if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
+    {
+        LOG_DBG("USB configured: %u, granted current: %uuA", (unsigned)dev.configured(),
+                dev.granted_bus_current_uA());
+    }
+    else
+    {
+        LOG_DBG("USB power state: %s, granted current: %uuA",
+                magic_enum::enum_name(dev.power_state()).data(), dev.granted_bus_current_uA());
+    }
+}
+
 auto& loop_device()
 {
     static std::optional<usb::df::device_instance<usb::speeds(usb::speed::FULL, usb::speed::HIGH)>>
@@ -521,7 +535,9 @@ static void* test_setup()
     int err = usb::test::host::start();
     zassert_equal(err, 0, "Failed to start USB host");
 
-    auto& dev = loop_device().emplace(mac(), product_info, device_extensions());
+    auto& dev =
+        loop_device().emplace(mac(), product_info, device_extensions(),
+                              usb::df::device::power_event_delegate::create<power_event_handler>());
 
     dev.set_config_for_speed(loop_config<usb::speed::FULL>("fs-cfg"), usb::speed::FULL);
     if constexpr (usb::df::zephyr::udc_mac::supported_speeds().includes(usb::speed::HIGH))
@@ -529,21 +545,6 @@ static void* test_setup()
         dev.set_config_for_speed(loop_config<usb::speed::HIGH>("hs-cfg"), usb::speed::HIGH);
     }
 
-    dev.set_power_event_delegate(
-        [](usb::df::device& dev, usb::df::device::event ev)
-        {
-            if ((ev & usb::df::device::event::CONFIGURATION_CHANGE) != usb::df::device::event::NONE)
-            {
-                LOG_DBG("USB configured: %u, granted current: %uuA", (unsigned)dev.configured(),
-                        dev.granted_bus_current_uA());
-            }
-            else
-            {
-                LOG_DBG("USB power state: %s, granted current: %uuA",
-                        magic_enum::enum_name(dev.power_state()).data(),
-                        dev.granted_bus_current_uA());
-            }
-        });
     dev.open();
 
     err = usb::test::host::bus_resume();

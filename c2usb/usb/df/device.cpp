@@ -28,7 +28,8 @@ void device::on_power_state_change(usb::power::state new_state)
     }
     else
     {
-        for (const auto& iface : mac_.active_config().interfaces())
+        const auto config = mac_.active_config();
+        for (const auto& iface : config.interfaces())
         {
             if (iface.primary())
             {
@@ -111,7 +112,8 @@ void device::on_control_data(message& msg)
 void device::interface_control(message& msg,
                                void (function::*handler)(message&, const config::interface&))
 {
-    auto ifaces = mac_.active_config().interfaces();
+    const auto config = mac_.active_config();
+    const auto& ifaces = config.interfaces();
     const auto& iface = ifaces[msg.request().wIndex.low_byte()];
     if (iface.valid())
     {
@@ -162,7 +164,8 @@ void device::set_address(message& msg) const
 void device::set_configuration(config::view config, event ev)
 {
     // reverse order to ensure consistency
-    for (const auto& iface : mac_.active_config().interfaces().reverse())
+    const auto old_config = mac_.active_config();
+    for (const auto& iface : old_config.interfaces().reverse())
     {
         iface.function().deinit(iface);
     }
@@ -170,7 +173,7 @@ void device::set_configuration(config::view config, event ev)
     mac_.set_config(config);
     delegate_power_event(ev | event::CONFIGURATION_CHANGE);
 
-    for (const auto& iface : mac_.active_config().interfaces())
+    for (const auto& iface : config.interfaces())
     {
         iface.function().init(iface, &mac_);
     }

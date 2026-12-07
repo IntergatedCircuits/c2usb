@@ -154,6 +154,26 @@ class endpoint_test_function : public usb::df::named_function
         return int16_t(cancel_ep(ephs_[in ? 1 : 0]).to_int());
     }
 
+    /// @brief Keeps the current endpoint handles, as an application thread that loaded them
+    ///        before the configuration changed.
+    void keep_handles() { kept_ephs_ = ephs_; }
+    [[nodiscard]] usb::df::ep_handle kept_handle(bool in) const { return kept_ephs_[in ? 1 : 0]; }
+    /// @brief Sends on the kept IN handle from the calling thread.
+    int16_t send_on_kept_handle()
+    {
+        return int16_t(
+            send_ep(kept_ephs_[1], std::span<const uint8_t>(tx_.data(), tx_len_)).to_int());
+    }
+    /// @brief Cancels the transfer of a kept handle from the calling thread.
+    int16_t cancel_on_kept_handle(bool in) { return int16_t(cancel_ep(kept_handle(in)).to_int()); }
+    /// @brief Halts the endpoint of a kept handle from the calling thread.
+    int16_t stall_on_kept_handle(bool in)
+    {
+        return int16_t(stall_ep(kept_handle(in), true).to_int());
+    }
+    [[nodiscard]] std::span<const uint8_t> text_data() const { return {tx_.data(), tx_len_}; }
+    [[nodiscard]] std::span<uint8_t> rx_data() { return rx_; }
+
     void reset()
     {
         caller_thread_ = nullptr;
@@ -312,6 +332,7 @@ class endpoint_test_function : public usb::df::named_function
     }
 
     std::array<usb::df::ep_handle, 2> ephs_{};
+    std::array<usb::df::ep_handle, 2> kept_ephs_{};
     std::array<uint8_t, 512> rx_{};
     std::array<uint8_t, 64> tx_{};
     size_t tx_len_{};
@@ -461,6 +482,25 @@ void reconfigure()
     zassert_true(host_device->set_configuration(1), "Failed to set configuration");
 }
 
+void deconfigure()
+{
+    zassert_true(host_device->set_configuration(0), "Failed to clear configuration");
+}
+
+/// @brief GET_CONFIGURATION: the configuration value, or -1 if the request fails.
+///        Like the vendor request, its reply tells that the transfers before it are processed,
+///        and it works while the device isn't configured.
+int host_configuration()
+{
+    using namespace usb::standard::device;
+    auto value = host_device->control_in<uint8_t>({GET_CONFIGURATION, 0, 0, 1});
+    if (not value.exact_size())
+    {
+        return -1;
+    }
+    return **value;
+}
+
 bool host_halt(usb::endpoint::address addr, bool halt)
 {
     using namespace usb::standard::endpoint;
@@ -537,6 +577,93 @@ ZTEST(c2usb_usb_endpoint_virtual, test_close_refuses_transfer_in_cancellation)
     host_write("reopened");
     expect_completion(false, "reopened");
     expect_no_completion("after the receive");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stale_handle_after_reconfigure)
+{
+    // An application thread loaded the IN handle, and the host reconfigured the device before
+    // the thread used it. The endpoint is reopened at the same address, for the same function,
+    // but the configuration changed: the stale handle mustn't submit on the new endpoint.
+    test_function().keep_handles();
+    reconfigure();
+    expect_cancelled(false);
+    expect_no_completion("after the cancelled receive");
+
+    test_function().set_text("stale-handle");
+    auto result = test_function().send_on_kept_handle();
+    zassert_equal(result, CONNECTION_RESET, "Send on a stale handle: %d", result);
+    expect_no_completion("after the stale send");
+
+    // the stale call left the endpoint free: the new handle sends
+    test_function().set_text("fresh-handle");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("fresh-handle");
+    expect_completion(true, "fresh-handle");
+    expect_no_completion("after the send");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stale_handle_cancel_and_stall)
+{
+    // As test_stale_handle_after_reconfigure, for the calls that act on the endpoint without
+    // a transfer: they mustn't cancel or halt the reopened endpoint.
+    test_function().keep_handles();
+    reconfigure();
+    expect_cancelled(false);
+    expect_no_completion("after the cancelled receive");
+
+    auto cancelled = test_function().cancel_on_kept_handle(false);
+    zassert_equal(cancelled, CONNECTION_RESET, "Cancel on a stale handle: %d", cancelled);
+    expect_no_completion("after the stale cancel");
+
+    auto stalled = test_function().stall_on_kept_handle(true);
+    zassert_equal(stalled, CONNECTION_RESET, "Stall on a stale handle: %d", stalled);
+    zassert_equal(host_halted(BULK_IN), 0, "The reopened IN endpoint is halted");
+
+    // the receive armed by enable() is intact
+    host_write("not-cancelled");
+    expect_completion(false, "not-cancelled");
+    expect_no_completion("after the receive");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_endpoint_calls_after_deconfigure)
+{
+    // An application thread passed the function's configured() check, then the host
+    // deconfigured the device before the thread reached the MAC. The MAC gets the handles of
+    // the closed endpoints, whose resources were released by the deconfiguration.
+    test_function().keep_handles();
+    deconfigure();
+    expect_cancelled(false);
+
+    auto& mac = static_cast<usb::df::mac&>(usb_mac());
+    test_function().set_text("deconfigured");
+    auto data = test_function().text_data();
+    auto sent = mac.ep_send(usb::df::transfer{test_function().kept_handle(true), data.data(),
+                                              static_cast<uint16_t>(data.size())});
+    zassert_equal(sent, usb::result::connection_reset, "Send after deconfiguring: %d",
+                  sent.to_int());
+    auto rx = test_function().rx_data();
+    auto received = mac.ep_receive(usb::df::transfer{test_function().kept_handle(false),
+                                                     rx.data(), static_cast<uint16_t>(rx.size())});
+    zassert_equal(received, usb::result::connection_reset, "Receive after deconfiguring: %d",
+                  received.to_int());
+    // nothing to cancel, but the call must not touch released resources either
+    std::ignore = mac.ep_cancel(test_function().kept_handle(true));
+    // the vendor request needs the interface, this one is answered while deconfigured
+    zassert_equal(host_configuration(), 0, "The device is configured");
+    completion c;
+    zassert_not_equal(k_msgq_get(&completions, &c, K_NO_WAIT), 0,
+                      "Unexpected completion after the calls on closed endpoints");
+
+    // the refused calls left the endpoints free: after configuring, both directions work
+    reconfigure();
+    expect_no_completion("after configuring");
+    host_write("configured");
+    expect_completion(false, "configured");
+    test_function().set_text("configured");
+    expect_ok(run_ops({op::SEND}));
+    host_read_expect("configured");
+    expect_completion(true, "configured");
+    expect_no_completion("after the transfers");
 }
 
 ZTEST(c2usb_usb_endpoint_virtual, test_cancel_idle_endpoint)
@@ -950,6 +1077,11 @@ static void* test_setup()
 
 static void test_before(void*)
 {
+    // a failed test may have left the device deconfigured
+    if (host_configuration() != 1)
+    {
+        reconfigure();
+    }
     // start every test with an idle IN endpoint, a pending receive, and no recorded completion
     test_function().reset();
     // and no halted endpoint

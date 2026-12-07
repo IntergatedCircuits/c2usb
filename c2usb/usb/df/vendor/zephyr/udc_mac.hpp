@@ -81,8 +81,10 @@ class udc_mac : public df::mac
 
     const ::device* dev_;
     usb::df::ep_flags stall_flags_;
+    // claimed by a sender, or a transfer is in flight: one direct transfer per endpoint
     usb::df::ep_flags busy_flags_;
-    std::span<::net_buf*> ep_bufs_;
+    // set when the endpoint is opened, cleared first when it's closed, checked after the claim
+    usb::df::ep_flags open_flags_;
     ::net_buf* ctrl_buf_{};
     ::net_buf* setup_buf_{};
     ::net_buf* status_buf_{};
@@ -105,7 +107,7 @@ class udc_mac : public df::mac
     size_t take_ep_events(endpoint::address addr, ::zephyr::slist& dest);
     bool is_ep_event_pending(::net_buf* buf);
     void discard_ep_events();
-    static void discard_ep_event(::net_buf* buf);
+    void discard_ep_event(::net_buf* buf);
 
     void process_events(uint32_t events);
     /// @brief  Processes the transfers and resets of the FIFO, in their order.
@@ -126,11 +128,6 @@ class udc_mac : public df::mac
     void disable();
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;
-    [[nodiscard]] usb::df::ep_handle ep_address_to_handle(endpoint::address addr) const override;
-    [[nodiscard]] endpoint::address ep_handle_to_address(usb::df::ep_handle eph) const;
-    [[nodiscard]] usb::df::ep_handle ep_config_to_handle(const usb::df::config::endpoint& ep) const override;
-    [[nodiscard]] ::net_buf* const& ep_handle_to_buf(usb::df::ep_handle eph) const;
-    [[nodiscard]] usb::df::ep_handle ep_buf_to_handle(const ::net_buf* buf) const;
 
     void init(const usb::speeds& speeds) override;
     void deinit() override;
@@ -143,14 +140,14 @@ class udc_mac : public df::mac
     void process_ctrl_ep_event(::net_buf* buf, const ::udc_buf_info& info);
     void process_ctrl_ep(::net_buf* buf, const ::udc_buf_info& info);
     void process_ep_event(::net_buf* buf);
-    void complete_ep_transfer(const ::net_buf* buf, usb::df::ep_handle eph,
-                              usb::df::transfer::outcome result) const;
+    void complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome result);
 
     usb::result abort_ep_transfers(endpoint::address addr);
 
     usb::result ep_set_stall(endpoint::address addr);
     usb::result ep_clear_stall(endpoint::address addr);
     usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
+    usb::result ep_submit(const usb::df::transfer& xfer, usb::direction dir);
 
     usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
     usb::result ep_send(const usb::df::transfer& xfer) override;

@@ -114,6 +114,10 @@ uint32_t mac::granted_bus_current_uA() const
 
 void mac::set_config(config::view config)
 {
+    // invalidate the handles of the previous configuration, before any endpoint is opened
+    ep_generation_.store(static_cast<uint8_t>(
+        (static_cast<unsigned>(ep_generation_.load()) + EP_HANDLE_GENERATION_STEP) &
+        EP_HANDLE_GENERATION_MASK));
     const bool notify_sof = std::ranges::any_of(
         config.interfaces(), [](const config::interface& iface) { return iface.sof_notify(); });
     allocate_endpoints(config.active_endpoints(), notify_sof);
@@ -164,6 +168,11 @@ bool mac::control_ep_data(direction ep_dir, const transfer& t)
 
 void mac::ep_transfer_complete(endpoint::address addr, const transfer& t) const
 {
+    if (not ep_handle_current(t.endpoint())) [[unlikely]]
+    {
+        // submitted with the handle of a previous configuration, after the endpoint was closed
+        return;
+    }
     assert(configured());
     if (const auto& ep = ep_address_to_config(addr); ep.valid())
     {
@@ -204,29 +213,15 @@ const config::endpoint& mac::ep_address_to_config(endpoint::address addr) const
     return config.endpoints().at(addr);
 }
 
-ep_handle index_handle_mac::ep_address_to_handle(endpoint::address addr) const
+ep_handle mac::ep_address_to_handle(endpoint::address addr) const
 {
-    const auto& ep = ep_address_to_config(addr);
-    if (ep.valid())
+    if ((addr.number() == 0) or not configured())
     {
-        return ep_config_to_handle(ep);
+        return {};
     }
-    return {};
-}
-
-ep_handle index_handle_mac::ep_config_to_handle(const config::endpoint& ep) const
-{
-    const auto config = active_config();
-    return create_ep_handle(config.endpoints().indexof(ep));
-}
-
-ep_handle address_handle_mac::ep_address_to_handle(endpoint::address addr) const
-{
-    if (configured())
-    {
-        return create_ep_handle(addr);
-    }
-    return {};
+    return ep_handle(static_cast<uint8_t>(
+        static_cast<unsigned>(ep_generation_.load()) |
+        (static_cast<unsigned>(static_cast<uint8_t>(addr)) & EP_HANDLE_ADDRESS_MASK)));
 }
 
 } // namespace usb::df

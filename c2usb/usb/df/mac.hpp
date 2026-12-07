@@ -97,8 +97,31 @@ class mac : public polymorphic
 
     [[nodiscard]] virtual const config::endpoint&
     ep_address_to_config(endpoint::address addr) const;
-    [[nodiscard]] virtual ep_handle ep_address_to_handle(endpoint::address addr) const = 0;
-    [[nodiscard]] virtual ep_handle ep_config_to_handle(const config::endpoint& ep) const = 0;
+
+    /// @brief  Endpoint handles encode the endpoint address and the configuration generation:
+    ///         - bits 0..3 and 7: the endpoint address (its number is never 0, the control
+    ///           endpoint has no handle), so masking the handle gives the address
+    ///         - bits 4..6: the generation, which changes on every configuration change
+    ///         A handle of a previous configuration is therefore rejected by the endpoint
+    ///         calls, and its transfers' completions are dropped. The generation doesn't change
+    ///         on SET_INTERFACE: an endpoint address belongs to the same function across the
+    ///         alternate settings of a configuration.
+    [[nodiscard]] ep_handle ep_address_to_handle(endpoint::address addr) const;
+    [[nodiscard]] ep_handle ep_config_to_handle(const config::endpoint& ep) const
+    {
+        return ep_address_to_handle(ep.address());
+    }
+    [[nodiscard]] static endpoint::address ep_handle_to_address(ep_handle eph)
+    {
+        return endpoint::address(
+            static_cast<uint8_t>(static_cast<unsigned>(eph) & EP_HANDLE_ADDRESS_MASK));
+    }
+    /// @brief  Tells whether the handle belongs to the current configuration.
+    [[nodiscard]] bool ep_handle_current(ep_handle eph) const
+    {
+        return (static_cast<unsigned>(eph) & EP_HANDLE_GENERATION_MASK) ==
+               ep_generation_.load();
+    }
 
     /// @brief  Check whether a high-speed test mode is supported.
     /// @param  mode_selector: high byte of request wIndex
@@ -139,7 +162,8 @@ class mac : public polymorphic
     [[nodiscard]] bool is_set_address_message() const;
     [[nodiscard]] bool is_test_mode_message() const;
 
-    [[nodiscard]] static auto create_ep_handle(uint8_t raw) { return ep_handle(raw); }
+    /// @brief  Restores a handle that a port stored as its raw value, e.g. along with a transfer.
+    [[nodiscard]] static ep_handle create_ep_handle(uint8_t raw) { return ep_handle(raw); }
 
     void bus_reset();
 
@@ -170,6 +194,12 @@ class mac : public polymorphic
     {}
 
   private:
+    // the bits of the endpoint address: direction (bit 7) and number (bits 0..3)
+    static constexpr uint8_t EP_HANDLE_ADDRESS_MASK = 0x8F;
+    // the bits the address leaves unused: bits 4..6
+    static constexpr uint8_t EP_HANDLE_GENERATION_MASK = 0x70;
+    static constexpr uint8_t EP_HANDLE_GENERATION_STEP = 0x10;
+
     using status_t = standard::device::status;
     static status_t to_std_status(uint16_t raw)
     {
@@ -213,37 +243,10 @@ class mac : public polymorphic
 #endif
     // written by the MAC context, read by any context
     std::atomic<config::view> active_config_;
+    // the generation of the endpoint handles, changed by every set_config(),
+    // kept in its handle bit positions (EP_HANDLE_GENERATION_MASK)
+    std::atomic<uint8_t> ep_generation_;
     device* dev_if_{};
 };
 
-/// @brief  MAC specialization that uses the config index of endpoints as handles.
-class index_handle_mac : public mac
-{
-  public:
-    using mac::mac;
-
-    [[nodiscard]] ep_handle ep_address_to_handle(endpoint::address addr) const override;
-
-  protected:
-    [[nodiscard]] ep_handle ep_config_to_handle(const config::endpoint& ep) const override;
-};
-
-/// @brief  MAC specialization that uses the endpoint addresses as handles.
-class address_handle_mac : public mac
-{
-  public:
-    using mac::mac;
-
-    [[nodiscard]] ep_handle ep_address_to_handle(endpoint::address addr) const override;
-
-  protected:
-    [[nodiscard]] static endpoint::address ep_handle_to_address(ep_handle eph)
-    {
-        return endpoint::address(eph);
-    }
-    [[nodiscard]] ep_handle ep_config_to_handle(const config::endpoint& ep) const override
-    {
-        return ep_address_to_handle(ep.address());
-    }
-};
 } // namespace usb::df

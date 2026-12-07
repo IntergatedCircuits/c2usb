@@ -16,7 +16,7 @@ namespace usb::df::nxp
 struct controller_interface;
 
 /// @brief  The mcux_mac implements the MAC interface to the NXP USB device stack.
-class mcux_mac : public df::address_handle_mac
+class mcux_mac : public df::mac
 {
   public:
     void process_notification(const ::_usb_device_callback_message_struct& message);
@@ -49,7 +49,7 @@ class mcux_mac : public df::address_handle_mac
   protected:
     constexpr mcux_mac(int usb_controller_index, const controller_interface& driver,
                        const std::span<uint8_t>& control_buffer)
-        : address_handle_mac(), driver_(driver), index_(usb_controller_index)
+        : driver_(driver), index_(usb_controller_index)
     {
         set_control_buffer(control_buffer);
     }
@@ -58,8 +58,10 @@ class mcux_mac : public df::address_handle_mac
     void* handle_{};
     const controller_interface& driver_;
     int index_; // usb_controller_index_t
+    // claimed by a sender, or a transfer is in flight: one transfer per endpoint
     ep_flags busy_flags_{};
-    ep_flags closing_flags_{};
+    // set when the endpoint is opened, cleared first when it's closed, checked after the claim
+    ep_flags open_flags_{};
 
     void* handle() const { return handle_; }
 
@@ -81,6 +83,12 @@ class mcux_mac : public df::address_handle_mac
     usb::speed speed() const override;
 
     usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
+    /// @brief  Masks the USB IRQ, so that the caller's checks and driver calls can't interleave
+    ///         with the MAC context (the USB ISR).
+    /// @return Whether the IRQ was enabled, to pass to @ref restore_usb_irq().
+    bool mask_usb_irq() const;
+    void restore_usb_irq(bool was_enabled) const;
+    usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
     usb::result ep_send(const usb::df::transfer& xfer) override;
     usb::result ep_receive(const usb::df::transfer& xfer) override;
     usb::result ep_close(usb::df::ep_handle& eph) override;

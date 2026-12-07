@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <atomic>
 #include "usb/df/config.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/standard/requests.hpp"
@@ -128,7 +129,7 @@ class function : public polymorphic
     [[nodiscard]] static uint8_t describe_endpoints(const config::interface& iface,
                                                     df::buffer& buffer);
 
-    [[nodiscard]] bool configured() const { return mac_ != nullptr; }
+    [[nodiscard]] bool configured() const { return mac_.load() != nullptr; }
 
     [[nodiscard]] bool suspended() const;
 
@@ -139,7 +140,8 @@ class function : public polymorphic
         enable(iface, alt_sel);
     }
 
-    mac* mac_ = nullptr;
+    // written by the MAC context, read by the endpoint calls from any context
+    std::atomic<mac*> mac_;
     const istring istr_count_{};
     istring istr_base_{};
 #if CONFIG_C2USB_FUNCTION_SUSPEND

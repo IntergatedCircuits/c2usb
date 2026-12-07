@@ -114,7 +114,7 @@ void function::handle_control_setup(message& msg, ep_handle eph)
         return msg.reject();
 
     case GET_STATUS:
-        ep_status.halt = mac_->ep_is_stalled(eph);
+        ep_status.halt = mac_.load()->ep_is_stalled(eph);
         return msg.send_value(ep_status);
 
     default:
@@ -129,7 +129,7 @@ void function::handle_control_data(message& msg, const config::interface& iface)
 
 void function::init(const config::interface& iface, mac* m)
 {
-    mac_ = m;
+    mac_.store(m);
 #if CONFIG_C2USB_FUNCTION_SUSPEND
     std_status_.remote_wakeup = false;
 #endif
@@ -141,80 +141,80 @@ void function::deinit(const config::interface& iface)
     disable(iface);
     if (iface.primary())
     {
-        mac_ = nullptr;
+        mac_.store(nullptr);
     }
 }
 
 ep_handle function::open_ep(const config::endpoint& ep)
 {
     assert(&ep.interface().function() == this);
-    if ((mac_ != nullptr) and not ep.unused())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and not ep.unused())
     {
-        return mac_->ep_open(ep);
+        return mac_ptr->ep_open(ep);
     }
     return {};
 }
 
 void function::close_ep(ep_handle& eph)
 {
-    if ((mac_ != nullptr) and eph.valid())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
-        mac_->ep_close(eph);
+        mac_ptr->ep_close(eph);
     }
 }
 
 usb::result function::send_ep(ep_handle eph, const std::span<const uint8_t>& data)
 {
-    if ((mac_ != nullptr) and eph.valid())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
         transfer xfer{eph, data.data(), uint16_t(data.size())};
-        return mac_->ep_send(xfer);
+        return mac_ptr->ep_send(xfer);
     }
     return usb::result::connection_reset;
 }
 
 usb::result function::receive_ep(ep_handle eph, const std::span<uint8_t>& data)
 {
-    if ((mac_ != nullptr) and eph.valid())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
         transfer xfer{eph, data.data(), uint16_t(data.size())};
-        return mac_->ep_receive(xfer);
+        return mac_ptr->ep_receive(xfer);
     }
     return usb::result::connection_reset;
 }
 
 usb::result function::stall_ep(ep_handle eph, bool stall)
 {
-    if ((mac_ != nullptr) and eph.valid())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
-        return mac_->ep_change_stall(eph, stall);
+        return mac_ptr->ep_change_stall(eph, stall);
     }
     return usb::result::connection_reset;
 }
 
 usb::result function::cancel_ep(ep_handle eph)
 {
-    if ((mac_ != nullptr) and eph.valid())
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
-        return mac_->ep_cancel(eph);
+        return mac_ptr->ep_cancel(eph);
     }
     return usb::result::connection_reset;
 }
 
 bool function::suspended() const
 {
-    if (mac_ != nullptr)
+    if (auto* mac_ptr = mac_.load(); mac_ptr != nullptr)
     {
-        return mac_->power_state() == power::state::L2_SUSPEND;
+        return mac_ptr->power_state() == power::state::L2_SUSPEND;
     }
     return true;
 }
 
 message* function::pending_message()
 {
-    if (mac_ != nullptr)
+    if (auto* mac_ptr = mac_.load(); mac_ptr != nullptr)
     {
-        return mac_->get_pending_message(this);
+        return mac_ptr->get_pending_message(this);
     }
     return nullptr;
 }

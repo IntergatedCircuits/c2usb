@@ -105,6 +105,9 @@ function(c2usb_clang_tidy target)
         --exclude-header-filter=^${build_regex}/
         # the zephyr headers aren't c2usb code, nor are the macros expanded from them
         --extra-arg=--system-header-prefix=zephyr/
+        # LOG_MODULE_REGISTER() declares its variable, then defines it in a section,
+        # which clang warns about (gcc doesn't)
+        --extra-arg=-Wno-section
     )
     _c2usb_get_setting(CLANG_TIDY_WERROR)
     if(CLANG_TIDY_WERROR)

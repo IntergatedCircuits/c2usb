@@ -2,8 +2,13 @@
 #include "i2c/vendor/stm32/zephyr_i2c_slave.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <new>
 #include <optional>
+#include <span>
+#include "i2c/slave.hpp"
 #include "i2c/vendor/stm32/hal_i2c_slave.hpp"
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
@@ -40,6 +45,8 @@ static_assert(!(IS_ENABLED(CONFIG_DMAMUX_STM32) and IS_ENABLED(CONFIG_DMA_STM32_
               "c2usb STM32 I2C target driver doesn't support DMAMUX with stream based DMA");
 
 namespace i2c::stm32::zephyr
+{
+namespace
 {
 /// @brief  The DMA controller channel that serves a devicetree DMA channel
 struct dma_route
@@ -106,11 +113,9 @@ struct device_data
     {}
 };
 
-namespace
-{
 /// @brief  The Zephyr device API pointer of this driver,
 ///         only used to identify the devices of this driver.
-constexpr int device_api_marker = 0;
+constexpr int DEVICE_API_MARKER = 0;
 
 /// @brief  Selects the HAL timing parameter for the current peripheral clock rate.
 std::optional<uint32_t> get_timing(const config& cfg, uint32_t clock)
@@ -179,11 +184,16 @@ int setup_dma(const dma_channel& ch, DMA_HandleTypeDef& hdma, uint32_t direction
         return ret;
     }
 
-    constexpr std::array<uint32_t, 4> priorities{DMA_PRIORITY_LOW, DMA_PRIORITY_MEDIUM,
-                                                 DMA_PRIORITY_HIGH, DMA_PRIORITY_VERY_HIGH};
-#if defined(CONFIG_DMA_STM32_V1)
+    constexpr std::array<uint32_t, 4> priorities{
+        DMA_PRIORITY_LOW,
+        DMA_PRIORITY_MEDIUM,
+        DMA_PRIORITY_HIGH,
+        DMA_PRIORITY_VERY_HIGH,
+    };
+#ifdef CONFIG_DMA_STM32_V1
     // NOLINTNEXTLINE(*-int-to-ptr, *-reinterpret-cast)
     auto* dma_base = reinterpret_cast<DMA_TypeDef*>(ch.route.base);
+    // NOLINTNEXTLINE(*-int-to-ptr): the Zephyr macro casts the stream's register address
     hdma.Instance = STM32_DMA_GET_INSTANCE(dma_base, ch.route.index + STM32_DMA_STREAM_OFFSET);
 #else
     // STM32_DMA_GET_INSTANCE() passes a 0 based index to the LL, but the LL channel IDs are
@@ -203,7 +213,7 @@ int setup_dma(const dma_channel& ch, DMA_HandleTypeDef& hdma, uint32_t direction
     hdma.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
     hdma.Init.Mode = DMA_NORMAL;
     hdma.Init.Priority = priorities[STM32_DMA_CONFIG_PRIORITY(ch.channel_config)];
-#if defined(CONFIG_DMA_STM32_V1)
+#ifdef CONFIG_DMA_STM32_V1
     // streams with channel selection
     hdma.Init.Channel = ch.slot * DMA_CHANNEL_1;
     hdma.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
@@ -217,6 +227,8 @@ int setup_dma(const dma_channel& ch, DMA_HandleTypeDef& hdma, uint32_t direction
 
 device_data& data_from_ptr(const void* ptr)
 {
+    // the device data, passed as const void* to the ISRs, which operate on it
+    // NOLINTNEXTLINE(*-const-cast)
     return *std::launder(static_cast<device_data*>(const_cast<void*>(ptr)));
 }
 
@@ -237,7 +249,7 @@ i2c_slave::i2c_slave(I2C_HandleTypeDef& hi2c, const config& cfg)
 
 i2c::slave* get_slave(const ::device* dev)
 {
-    if ((dev == nullptr) or (dev->api != &device_api_marker) or !device_is_ready(dev))
+    if ((dev == nullptr) or (dev->api != &DEVICE_API_MARKER) or !device_is_ready(dev))
     {
         return nullptr;
     }
@@ -247,7 +259,7 @@ i2c::slave* get_slave(const ::device* dev)
 void i2c_slave::set_pin_interrupt(bool asserted)
 {
     // the pin's active level is configured in the devicetree
-    gpio_pin_set_dt(&config_.int_gpio, asserted);
+    gpio_pin_set_dt(&config_.int_gpio, asserted ? 1 : 0);
 }
 
 int i2c_slave::init(const ::device* dev)
@@ -329,6 +341,7 @@ int i2c_slave::init(const ::device* dev)
 using i2c::stm32::zephyr::device_data;
 using i2c::stm32::zephyr::i2c_slave;
 // IRQ_CONNECT requires unqualified ISR names
+// NOLINTNEXTLINE(misc-unused-using-decls): only used with a separate error interrupt
 using i2c::stm32::zephyr::er_isr;
 using i2c::stm32::zephyr::ev_isr;
 
@@ -450,6 +463,9 @@ using i2c::stm32::zephyr::ev_isr;
     DEVICE_DT_INST_DEFINE(inst, i2c_slave::init, nullptr, c2usb_i2c_stm32_data_##inst,             \
                           &c2usb_i2c_stm32_config_##inst, POST_KERNEL,                             \
                           CONFIG_C2USB_I2C_STM32_INIT_PRIORITY,                                    \
-                          &i2c::stm32::zephyr::device_api_marker);
+                          &i2c::stm32::zephyr::DEVICE_API_MARKER);
 
+// the timings property is a flat list of <periph_clock bitrate timing> triplets,
+// that initializes the timing_preset array without braces around each preset
+// NOLINTNEXTLINE(clang-diagnostic-missing-braces)
 DT_INST_FOREACH_STATUS_OKAY(C2USB_I2C_STM32_DEFINE)

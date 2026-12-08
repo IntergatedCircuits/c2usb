@@ -11,11 +11,11 @@
 #endif
 // includes the STM32Cube HAL of the target series, https://github.com/IntergatedCircuits/stm32header
 #include "st/stm32hal.h"
-#if !defined(I2C_ADDRESSINGMODE_7BIT)
+#ifndef I2C_ADDRESSINGMODE_7BIT
 #error "STM32 HAL I2C header missing: the HAL was included earlier without the I2C module enabled"
 #endif
 
-#if defined(I2C_TIMINGR_PRESC)
+#ifdef I2C_TIMINGR_PRESC
 #define C2USB_STM32_I2C_V2 1 // I2C v2 IP, with TIMINGR register
 #elif defined(I2C_CCR_CCR)
 #define C2USB_STM32_I2C_V2 0 // I2C v1 IP, with CCR register
@@ -67,13 +67,13 @@ class hal_i2c_slave : public i2c::slave
     hal_i2c_slave& operator=(const hal_i2c_slave&) = delete;
     hal_i2c_slave(hal_i2c_slave&&) = delete;
     hal_i2c_slave& operator=(hal_i2c_slave&&) = delete;
+    ~hal_i2c_slave() override;
 
   protected:
     /// @brief  Constructs the driver operating the given HAL I2C handle.
     /// @param  hi2c: the HAL I2C handle, see the class description for its requirements.
     ///         HAL_I2C_Init() is (re)invoked by this driver when listening is started.
     explicit hal_i2c_slave(I2C_HandleTypeDef& hi2c);
-    ~hal_i2c_slave() override;
 
   private:
     void nack();
@@ -88,7 +88,7 @@ class hal_i2c_slave : public i2c::slave
     void start_listen(i2c::address slave_addr) override;
     void start_listen();
     void stop_listen(i2c::address slave_addr) override;
-    size_t transferred_size(i2c::direction dir) const;
+    [[nodiscard]] size_t transferred_size(i2c::direction dir) const;
 
     // the instances are linked into a list, so the HAL callbacks can find them by handle
     // NOLINTNEXTLINE(*-avoid-non-const-global-variables)

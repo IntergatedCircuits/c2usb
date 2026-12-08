@@ -2,6 +2,10 @@
 #include "i2c/vendor/stm32/hal_i2c_slave.hpp"
 #include <array>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include "i2c/base.hpp"
 
 namespace i2c::stm32
 {
@@ -138,6 +142,8 @@ void hal_i2c_slave::send_dummy()
 {
     // the bus is released (idle high) bytes, until the master NACKs
     static constexpr std::array<uint8_t, 4> dummy{0xff, 0xff, 0xff, 0xff};
+    // the HAL's transmit API isn't const-correct, it only reads the data
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     HAL_I2C_Slave_Seq_Transmit_IT(hi2c_, const_cast<uint8_t*>(dummy.data()), dummy.size(),
                                   I2C_NEXT_FRAME);
 }
@@ -146,6 +152,8 @@ void hal_i2c_slave::set_parts(size_t first_size, const std::span<const uint8_t>&
 {
     first_size_ = first_size;
     second_size_ = second.size();
+    // passed to the HAL's transmit API, which isn't const-correct, but only reads it
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     second_data_ = second.empty() ? nullptr : const_cast<uint8_t*>(second.data());
 }
 
@@ -180,6 +188,8 @@ void hal_i2c_slave::send(const std::span<const uint8_t>& a)
 void hal_i2c_slave::send(const std::span<const uint8_t>& a, const std::span<const uint8_t>& b)
 {
     set_parts(a.size(), b);
+    // the HAL's transmit API isn't const-correct, it only reads the data
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     HAL_I2C_Slave_Seq_Transmit_DMA(hi2c_, const_cast<uint8_t*>(a.data()), a.size(), I2C_NEXT_FRAME);
 }
 
@@ -284,15 +294,15 @@ using i2c::stm32::hal_i2c_slave;
 
 // invoked for all HAL I2C handles, the ones not operated by this driver are ignored
 
-extern "C" void HAL_I2C_AddrCallback(I2C_HandleTypeDef* hi2c, uint8_t TransferDirection,
-                                     [[maybe_unused]] uint16_t AddrMatchCode)
+extern "C" void HAL_I2C_AddrCallback(I2C_HandleTypeDef* hi2c, uint8_t transfer_direction,
+                                     [[maybe_unused]] uint16_t addr_match_code)
 {
     // I2C_DIRECTION_TRANSMIT is the master's write in both v1 and v2 IP HALs,
     // but its numeric value differs
     if (auto* slave = hal_i2c_slave::from_handle(hi2c); slave != nullptr)
     {
-        slave->handle_start((TransferDirection == I2C_DIRECTION_TRANSMIT) ? i2c::direction::WRITE
-                                                                          : i2c::direction::READ);
+        slave->handle_start((transfer_direction == I2C_DIRECTION_TRANSMIT) ? i2c::direction::WRITE
+                                                                           : i2c::direction::READ);
     }
 }
 

@@ -8,6 +8,7 @@
 #include "usb/df/config.hpp"
 #include "usb/df/device.hpp"
 #include "usb/df/function.hpp"
+#include "usb/df/message.hpp"
 #include "usb/vendor/microsoft_os.hpp"
 #include <string_view>
 
@@ -80,7 +81,7 @@ void descriptors::get_msos2_descriptor(const device& dev, df::buffer& buffer)
     }
 }
 
-bool descriptors::control_setup_request(device& dev, message& msg)
+bool descriptors::control_request(device& dev, message& msg)
 {
     using namespace usb::microsoft::control;
 
@@ -122,7 +123,7 @@ unsigned descriptors::bos_capabilities(const device& dev, df::buffer& buffer) co
     return 1;
 }
 
-bool alternate_enumeration_base::control_setup_request(device& dev, message& msg)
+bool alternate_enumeration_base::control_request(device& dev, message& msg)
 {
     using namespace usb::microsoft::control;
 
@@ -143,7 +144,7 @@ bool alternate_enumeration_base::control_setup_request(device& dev, message& msg
         return true;
 
     default:
-        return descriptors::control_setup_request(dev, msg);
+        return descriptors::control_request(dev, msg);
     }
 }
 

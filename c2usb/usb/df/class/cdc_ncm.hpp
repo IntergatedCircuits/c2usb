@@ -137,8 +137,7 @@ class function : public cdc::function
     void describe_config(const config::interface& iface, uint8_t if_index,
                          df::buffer& buffer) const override;
     void send_string(uint8_t rel_index, string_message& smsg) override;
-    void control_setup_request(message& msg, const config::interface& iface) override;
-    void control_data_complete(message& msg, const config::interface& iface) override;
+    void control_request(message& msg, const config::interface& iface) override;
     void enable(const config::interface& iface, uint8_t alt_sel) override;
     void disable(const config::interface& iface) override;
     void power_state_change(usb::power::state power_state, bool remote_wake) override;

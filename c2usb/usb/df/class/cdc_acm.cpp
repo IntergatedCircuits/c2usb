@@ -9,6 +9,7 @@
 #include "usb/df/class/cdc.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/transfer.hpp"
 
 namespace usb::df::cdc::acm
 {
@@ -52,7 +53,7 @@ void function::describe_config(const config::interface& iface, uint8_t if_index,
     }
 }
 
-void function::control_setup_request(message& msg, const config::interface& iface)
+void function::control_request(message& msg, const config::interface& iface)
 {
     if (!iface.primary())
     {
@@ -63,7 +64,16 @@ void function::control_setup_request(message& msg, const config::interface& ifac
     switch (msg.request())
     {
     case SET_LINE_CODING:
-        return msg.receive_to_buffer();
+        if (msg.data().size() == sizeof(line_coding()))
+        {
+            const auto* recv =
+                std_layout_cast<const usb::cdc::serial::line_coding*>(msg.data().data());
+            const line_config old_cfg = line_config_;
+            static_cast<usb::cdc::serial::line_coding&>(line_config_) = *recv;
+            set_line(old_cfg, line_config_);
+            return msg.confirm();
+        }
+        return msg.reject();
 
     case GET_LINE_CODING:
         return msg.send(line_coding());
@@ -84,28 +94,6 @@ void function::control_setup_request(message& msg, const config::interface& ifac
     default:
         return msg.reject();
     }
-}
-
-void function::control_data_complete(message& msg, [[maybe_unused]] const config::interface& iface)
-{
-    using namespace usb::cdc::control;
-    switch (msg.request())
-    {
-    case SET_LINE_CODING:
-        if (msg.data().size() == sizeof(line_coding()))
-        {
-            auto* recv = std_layout_cast<usb::cdc::serial::line_coding*>(msg.data().data());
-            line_config old_cfg = line_config_;
-            static_cast<usb::cdc::serial::line_coding&>(line_config_) = *recv;
-            set_line(old_cfg, line_config_);
-            break;
-        }
-        return msg.reject();
-    default:
-        break;
-    }
-
-    return msg.confirm();
 }
 
 void function::enable(const config::interface& iface, [[maybe_unused]] uint8_t alt_sel)

@@ -173,8 +173,7 @@ class device : public polymorphic
     void on_power_state_change(power::state new_state);
     void on_bus_reset(event ev);
     void on_detach();
-    void on_control_setup(message& msg);
-    void on_control_data(message& msg);
+    void on_control_request(message& msg);
 
     usb::df::mac& mac_;
     const product_info& product_info_;

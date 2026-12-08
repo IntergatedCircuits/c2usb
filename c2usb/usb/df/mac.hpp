@@ -14,7 +14,9 @@ class transfer;
 
 /// @brief  The mac class serves as the USB device's Media Access Controller,
 ///         allowing access to bus resources.
-class mac : public polymorphic
+///         It is a @ref message_target itself, to apply SET_ADDRESS and TEST_MODE
+///         after their status stage.
+class mac : public message_target
 {
   public:
     using lpm_support_flags =
@@ -33,6 +35,16 @@ class mac : public polymorphic
     void set_config(config::view config);
 
     /// @brief  Sets the buffer used for control transfers to the passed span.
+    ///         It must fit the largest reply that is assembled in it (e.g. configuration,
+    ///         BOS or string descriptors), and the largest control write (OUT request data)
+    ///         that any function or extension accepts: wLength rounded up to whole packets
+    ///         of the control endpoint (bMaxPacketSize0).
+    ///         The data stage of a control write is always received into this buffer,
+    ///         as many controllers write whole packets with DMA, and need a buffer of exactly
+    ///         that rounded up size. Receiving into a function's own buffer would need it to
+    ///         be sized the same way, and splitting the data stage into several receptions
+    ///         isn't supported by every controller driver. So a control write that doesn't fit
+    ///         this buffer is stalled, without dispatching the request.
     /// @note   The buffer must be aligned with @ref C2USB_USB_TRANSFER_ALIGN()
     /// @param  buffer: the buffer span available for control transfers
     constexpr void set_control_buffer(const std::span<uint8_t>& buffer)
@@ -44,18 +56,6 @@ class mac : public polymorphic
     {
         return endpoint::packet_size_limit(endpoint::type::CONTROL, speed);
     }
-    [[nodiscard]] message* get_pending_message([[maybe_unused]] const function* caller = nullptr)
-    {
-#ifndef NDEBUG
-        const auto config = active_config();
-        assert((caller == nullptr) or
-               (config.valid() and
-                (request().recipient() == control::request::recipient::INTERFACE) and
-                (&(config.interfaces()[request().wIndex.low_byte()].function()) == caller)));
-#endif
-        return ctrl_msg_.pending_ ? &ctrl_msg_ : nullptr;
-    }
-
     [[nodiscard]] virtual ep_handle ep_open([[maybe_unused]] const config::endpoint& ep)
     {
         return {};
@@ -144,12 +144,37 @@ class mac : public polymorphic
                                     [[maybe_unused]] bool notify_sof = false)
     {}
 
-    [[nodiscard]] auto control_stage() const { return ctrl_msg_.stage(); }
+    /// @brief  Tells whether a completion on the control endpoint in @p ep_dir is
+    ///         the data stage (true) or the status stage (false) of the ongoing transfer.
+    ///         For ports whose controller reports both alike, e.g. a zero-length data stage.
+    [[nodiscard]] bool is_control_data_stage(direction ep_dir) const
+    {
+        return (request().wLength > 0) and (ep_dir == request().direction());
+    }
+
+    /// @brief  The port calls this when a SETUP packet was copied into request().
+    ///         An ongoing transfer is aborted first.
+    /// @return What the port must do next, depending on the request (not on the size):
+    ///         - stalled: STALL the control endpoint
+    ///         - control write (OUT, wLength > 0): receive the data stage into the returned
+    ///           span of the control buffer. Its size is wLength rounded up to whole packets,
+    ///           as DMA controllers write whole packets. The request is dispatched once the
+    ///           data is received, see @ref control_ep_data().
+    ///         - control read (IN, wLength > 0): send the returned data, which may be empty:
+    ///           a zero-length data stage, which is still followed by a status OUT stage
+    ///         - no data stage: start the status IN stage
     [[nodiscard]] transfer control_ep_setup();
+    /// @brief  The port calls this when a data stage finished.
+    ///         For a control write, @p t is the received data in the control buffer, and the
+    ///         request is dispatched with it.
+    /// @return true to proceed with the status stage, false to STALL the control endpoint
+    ///         (rejected, or not a data stage of the ongoing transfer)
     [[nodiscard]] bool control_ep_data(direction ep_dir, const transfer& t);
-    /// @brief  The transfer of the ongoing control DATA stage, as provided by the function.
-    ///         Valid between @ref control_ep_setup() and @ref control_ep_data().
-    [[nodiscard]] const transfer& control_ep_transfer() { return ctrl_msg_.data(); }
+    /// @brief  The port calls this when the status stage finished. A port whose controller
+    ///         doesn't report the status OUT stage of a control read calls it when the
+    ///         data IN stage finished instead. The registered target is told once,
+    ///         so a later real report is harmless.
+    void control_ep_status() { control_ep_end(true); }
     void ep_transfer_complete(endpoint::address addr, const transfer& t) const;
     virtual void init([[maybe_unused]] const usb::speeds& speeds) {}
     virtual void deinit() {}
@@ -175,7 +200,7 @@ class mac : public polymorphic
 
     [[nodiscard]] bool control_in_zlp(const transfer& t) const
     {
-        return (request().wLength > t.size()) and
+        return (not t.empty()) and (request().wLength > t.size()) and
                // the speed is known during control transfers
                // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
                ((t.size() % control_ep_max_packet_size(speed())) == 0);
@@ -231,21 +256,26 @@ class mac : public polymorphic
         friend class mac;
         using message::message;
     };
+    /// @brief  Ends the ongoing control transfer, if any, telling its target the result.
+    void control_ep_end(bool success);
+    /// @brief  Dispatches the request to its handler, and returns the reply.
+    const transfer& control_ep_dispatch(buffer::size_type received = 0);
+
     message_control ctrl_msg_{};
     // the raw standard::device::status, which isn't trivially copyable
     std::atomic<uint16_t> std_status_;
     std::atomic<power::state> power_state_;
     // the application's intent, set before acting on it, so the USB thread follows it
     std::atomic<bool> active_;
+    // the generation of the endpoint handles, changed by every set_config(),
+    // kept in its handle bit positions (EP_HANDLE_GENERATION_MASK)
+    std::atomic<uint8_t> ep_generation_;
 #ifndef NDEBUG
     // start() or stop() is running, only to detect overlapping calls
     std::atomic<bool> transitioning_;
 #endif
     // written by the MAC context, read by any context
     std::atomic<config::view> active_config_;
-    // the generation of the endpoint handles, changed by every set_config(),
-    // kept in its handle bit positions (EP_HANDLE_GENERATION_MASK)
-    std::atomic<uint8_t> ep_generation_;
     device* dev_if_{};
 };
 

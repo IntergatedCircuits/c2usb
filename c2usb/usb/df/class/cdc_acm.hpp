@@ -77,8 +77,7 @@ class function : public cdc::function
 
     void describe_config(const config::interface& iface, uint8_t if_index,
                          df::buffer& buffer) const override;
-    void control_setup_request(message& msg, const config::interface& iface) override;
-    void control_data_complete(message& msg, const config::interface& iface) override;
+    void control_request(message& msg, const config::interface& iface) override;
     void enable(const config::interface& iface, uint8_t alt_sel) override;
     void disable(const config::interface& iface) override;
     void ep_callback(const transfer& xfer) override;

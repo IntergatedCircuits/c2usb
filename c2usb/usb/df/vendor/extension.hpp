@@ -10,7 +10,7 @@ class device;
 namespace usb::df::vendor
 {
 /// @brief  The extension is the interface for vendor specific device extensions.
-class extension : public c2usb::interface
+class extension : public message_target
 {
   public:
     static extension& instance()
@@ -32,18 +32,14 @@ class extension : public c2usb::interface
     {
         return {};
     }
-    virtual bool control_setup_request([[maybe_unused]] device& dev, [[maybe_unused]] message& msg)
+    /// @brief  Handles a non-standard control request addressed to the device,
+    ///         when it is complete from the host's side, as @ref function::control_request().
+    ///         A control write that doesn't fit the control buffer is stalled without
+    ///         calling this, see @ref mac::set_control_buffer().
+    ///         To be told how the transfer ends, call @ref message::notify_completion().
+    /// @return true if the request is handled (replied to), false to pass it on
+    virtual bool control_request([[maybe_unused]] device& dev, [[maybe_unused]] message& msg)
     {
-        return false;
-    }
-    virtual bool control_data([[maybe_unused]] device& dev, [[maybe_unused]] message& msg)
-    {
-        // auto-confirm IN requests or requests with zero length as they require no further action
-        if ((msg.request().direction() == direction::IN) or (msg.request().wLength == 0))
-        {
-            msg.confirm();
-            return true;
-        }
         return false;
     }
     virtual unsigned bos_capabilities([[maybe_unused]] const device& dev,
@@ -102,22 +98,11 @@ class extension_set : public extension
         }
         return {};
     }
-    bool control_setup_request(device& dev, message& msg) override
+    bool control_request(device& dev, message& msg) override
     {
         for (auto* ext : set_)
         {
-            if (ext->control_setup_request(dev, msg))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    bool control_data(device& dev, message& msg) override
-    {
-        for (auto* ext : set_)
-        {
-            if (ext->control_data(dev, msg))
+            if (ext->control_request(dev, msg))
             {
                 return true;
             }

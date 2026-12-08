@@ -240,8 +240,8 @@ class power_test_function : public usb::df::named_function
         put({.k = kind::FN_POWER, .flags = remote_wake, .power = new_state});
     }
 
-    void control_setup_request(usb::df::message& msg,
-                               [[maybe_unused]] const usb::df::config::interface& iface) override
+    void control_request(usb::df::message& msg,
+                         [[maybe_unused]] const usb::df::config::interface& iface) override
     {
         // the reply only tells the host that the transfers before it are processed
         const auto& req = msg.request();

@@ -37,8 +37,8 @@ void runtime_function::get_msos2_subset([[maybe_unused]] const config::interface
     usb::df::microsoft::descriptors::msos2_function_compatible_id("WINUSB", iface_index, buffer);
 }
 
-void runtime_function::control_setup_request(message& msg,
-                                             [[maybe_unused]] const config::interface& iface)
+void runtime_function::control_request(message& msg,
+                                       [[maybe_unused]] const config::interface& iface)
 {
     using namespace usb::dfu::control;
     switch (msg.request())
@@ -49,8 +49,8 @@ void runtime_function::control_setup_request(message& msg,
             return msg.reject();
         }
         state_ = usb::dfu::state::APP_DETACH;
-        assert(detach_cbk_ != nullptr);
-        detach_cbk_(std::chrono::milliseconds(msg.request().wValue));
+        // the application is told once the host has the reply, as it may detach right away
+        msg.notify_completion(*this);
         return msg.confirm();
 
     case GETSTATUS:
@@ -63,6 +63,23 @@ void runtime_function::control_setup_request(message& msg,
     default:
         return msg.reject();
     }
+}
+
+void runtime_function::control_complete(const message& msg, bool success)
+{
+    using namespace usb::dfu::control;
+    if (msg.request() != DETACH)
+    {
+        return;
+    }
+    if (not success)
+    {
+        // the host doesn't know whether the request succeeded, let it retry
+        state_ = usb::dfu::state::APP_IDLE;
+        return;
+    }
+    assert(detach_cbk_ != nullptr);
+    detach_cbk_(std::chrono::milliseconds(msg.request().wValue));
 }
 
 } // namespace usb::df::dfu

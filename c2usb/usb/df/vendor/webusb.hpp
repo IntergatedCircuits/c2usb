@@ -16,7 +16,7 @@ class webusb : public usb::df::vendor::extension
     {}
 
   private:
-    bool control_setup_request([[maybe_unused]] device& dev, message& msg) override
+    bool control_request([[maybe_unused]] device& dev, message& msg) override
     {
         using namespace usb::webusb::control;
 

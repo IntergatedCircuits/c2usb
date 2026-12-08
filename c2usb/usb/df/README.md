@@ -76,6 +76,12 @@ itself, or dispatching them to the selected interface (`function`) or vendor ext
 All USB descriptors are constructed in place in the fixed size control buffer
 owned by the `mac` - therefore it is important to size this buffer to fit the largest
 descriptor, be it configuration, string or BOS. Use a debug build with `assert()` enabled to verify.
+The data of control writes (OUT requests, such as HID SET_REPORT) is also received into this buffer,
+before the request is dispatched with it. Many controllers write whole packets with DMA,
+so the buffer must also fit the largest control write that a function accepts,
+rounded up to whole packets of the control endpoint (bMaxPacketSize0).
+A larger control write is stalled. (Receiving it in a function's own buffer would need that buffer
+to be sized the same way, and splitting the data stage isn't supported by every controller driver.)
 
 A `device` is instantiated through the `usb::df::device_instance<SPEEDS, MAX_CONFIG_LIST_SIZE>` template subclass.
 Constructing requires a `mac` instance, a `product_info` for constructing a device descriptor,

@@ -6,6 +6,7 @@
 #include "usb/base.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/mac.hpp"
+#include "usb/df/message.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/standard/descriptors.hpp"
 #include "usb/standard/requests.hpp"
@@ -22,14 +23,9 @@ bool function::send_owned_string(istring index, string_message& smsg)
     return false;
 }
 
-void function::control_setup_request(message& msg, [[maybe_unused]] const config::interface& iface)
+void function::control_request(message& msg, [[maybe_unused]] const config::interface& iface)
 {
     return msg.reject();
-}
-
-void function::control_data_complete(message& msg, [[maybe_unused]] const config::interface& iface)
-{
-    return msg.confirm();
 }
 
 void function::send_string([[maybe_unused]] uint8_t rel_index, string_message& smsg)
@@ -37,7 +33,7 @@ void function::send_string([[maybe_unused]] uint8_t rel_index, string_message& s
     return smsg.reject();
 }
 
-void function::handle_control_setup(message& msg, const config::interface& iface)
+void function::handle_control_request(message& msg, const config::interface& iface)
 {
     using namespace standard::interface;
 
@@ -89,11 +85,11 @@ void function::handle_control_setup(message& msg, const config::interface& iface
 #endif
 
     default:
-        return control_setup_request(msg, iface);
+        return control_request(msg, iface);
     }
 }
 
-void function::handle_control_setup(message& msg, ep_handle eph)
+void function::handle_control_request(message& msg, ep_handle eph)
 {
     using namespace standard::endpoint;
     status ep_status{};
@@ -120,11 +116,6 @@ void function::handle_control_setup(message& msg, ep_handle eph)
     default:
         return msg.reject();
     }
-}
-
-void function::handle_control_data(message& msg, const config::interface& iface)
-{
-    return control_data_complete(msg, iface);
 }
 
 void function::init(const config::interface& iface, mac* m)
@@ -208,15 +199,6 @@ bool function::suspended() const
         return mac_ptr->power_state() == power::state::L2_SUSPEND;
     }
     return true;
-}
-
-message* function::pending_message()
-{
-    if (auto* mac_ptr = mac_.load(); mac_ptr != nullptr)
-    {
-        return mac_ptr->get_pending_message(this);
-    }
-    return nullptr;
 }
 
 uint8_t function::describe_endpoints(const config::interface& iface, df::buffer& buffer)

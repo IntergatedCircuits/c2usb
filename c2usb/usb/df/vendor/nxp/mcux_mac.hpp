@@ -9,6 +9,10 @@
 #define C2USB_HAS_NXP_LPCIP3511 (USB_DEVICE_CONFIG_LPCIP3511FS or USB_DEVICE_CONFIG_LPCIP3511HS)
 #define C2USB_HAS_NXP_DWC3 (0)
 
+#if C2USB_HAS_NXP_KHCI and (C2USB_HAS_NXP_EHCI or C2USB_HAS_NXP_LPCIP3511 or C2USB_HAS_NXP_DWC3)
+#include <usb.h> // the controller index, to tell KHCI apart at runtime
+#endif
+
 struct _usb_device_callback_message_struct;
 
 namespace usb::df::nxp
@@ -98,6 +102,23 @@ class mcux_mac : public df::mac
     usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
 
     bool setup_test_mode(uint8_t mode_selector) override;
+    void control_complete(const message& msg, bool success) override;
+
+    /// @brief  Whether the controller is a KHCI, which doesn't report the status OUT stage of
+    ///         a control read. Constant unless KHCI is built in along with other controllers.
+    [[nodiscard]] constexpr bool is_khci() const
+    {
+#if not C2USB_HAS_NXP_KHCI
+        return false;
+#elif not(C2USB_HAS_NXP_EHCI or C2USB_HAS_NXP_LPCIP3511 or C2USB_HAS_NXP_DWC3)
+        return true;
+#else
+        static_assert((kUSB_ControllerKhci0 == 0) and (kUSB_ControllerKhci1 == 1),
+                      "is_khci() relies on the KHCI indexes coming first");
+        // the KHCI indexes come first, from 0
+        return index_ <= static_cast<int>(kUSB_ControllerKhci1);
+#endif
+    }
 };
 
 } // namespace usb::df::nxp

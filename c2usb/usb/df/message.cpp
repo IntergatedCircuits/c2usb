@@ -30,32 +30,42 @@ void buffer::free(size_type size)
     used_length_ -= size;
 }
 
-void string_message::set_pending(const transfer& data)
+void string_message::set_pending(buffer::size_type received)
 {
-    buffer_.clear();
-    pending_ = true;
-    stage_ = data.empty() ? control::stage::SETUP : control::stage::DATA;
-    data_ = data;
+    // a control write's data is received in the buffer, keep it accounted for
+    buffer_.used_length_ = received;
+    target_ = nullptr;
+    data_ = transfer::stall();
+#ifndef NDEBUG
+    replied_ = false;
+#endif
 }
 
 void string_message::set_reply(const transfer& t)
 {
-    assert(pending_);
-    // An OUT data stage carries exactly wLength bytes, which can't be shortened.
-    // An empty transfer would also skip the data stage entirely.
-    if ((request().direction() == direction::OUT) and (stage_ == control::stage::SETUP) and
-        (t.size() < request().wLength)) [[unlikely]]
+    assert(not replied_ and "the request is already replied to");
+#ifndef NDEBUG
+    replied_ = true;
+#endif
+    if (request().direction() == direction::IN)
     {
-        return reject();
+        data_ = transfer(t.data(), std::min(transfer::size_type(request().wLength), t.size()));
     }
-    pending_ = false;
-    data_ = transfer(t.data(), std::min(transfer::size_type(request().wLength), t.size()));
+    else
+    {
+        // only the acceptance is a reply, the received data stays readable
+        assert(t.empty());
+        data_ = transfer();
+    }
 }
 
 void string_message::reject()
 {
-    assert(pending_);
-    pending_ = false;
+    assert(not replied_ and "the request is already replied to");
+#ifndef NDEBUG
+    replied_ = true;
+#endif
+    target_ = nullptr;
     data_ = transfer::stall();
 }
 
@@ -133,22 +143,6 @@ void message::send_data(const std::span<const uint8_t>& data)
         return reject();
     }
     string_message::set_reply(data);
-}
-
-void message::receive_data(const std::span<uint8_t>& data)
-{
-    if ((request().direction() != direction::OUT) or (request().wLength == 0)) [[unlikely]]
-    {
-        assert(request().direction() == direction::OUT);
-        return reject();
-    }
-    string_message::set_reply(data);
-}
-
-void message::receive_to_buffer()
-{
-    receive_data(std::span<uint8_t>(
-        buffer().begin(), std::min(buffer::size_type(request().wLength), buffer().max_size())));
 }
 
 } // namespace usb::df

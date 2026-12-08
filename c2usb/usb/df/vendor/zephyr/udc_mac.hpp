@@ -135,7 +135,6 @@ class udc_mac : public df::mac
     [[nodiscard]] usb::speed speed() const override;
     [[nodiscard]] uint16_t control_ep_max_packet_size(usb::speed speed) const override;
 
-    bool is_in_control_buffer(const uint8_t* data, size_t size);
     static ::net_buf* move_data_out(::net_buf* buf, usb::df::transfer t);
     void process_ctrl_ep_event(::net_buf* buf, const ::udc_buf_info& info);
     void process_ctrl_ep(::net_buf* buf, const ::udc_buf_info& info);
@@ -158,6 +157,7 @@ class udc_mac : public df::mac
     usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
 
     bool setup_test_mode(uint8_t mode_selector) override;
+    void control_complete(const message& msg, bool success) override;
 };
 
 } // namespace usb::df::zephyr

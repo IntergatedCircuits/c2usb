@@ -21,7 +21,7 @@ class descriptors : public vendor::extension
                                  df::buffer& buffer);
 
   protected:
-    bool control_setup_request(device& dev, message& msg) override;
+    bool control_request(device& dev, message& msg) override;
     [[nodiscard]] unsigned bos_capabilities(const device& dev, df::buffer& buffer) const override;
     void bus_reset([[maybe_unused]] device& dev) override { status_ = 0; }
 
@@ -49,7 +49,7 @@ class alternate_enumeration_base : public descriptors
     void assign_istrings(device& dev, istring* index) override;
     [[nodiscard]] bool send_owned_string(const device& dev, istring index,
                                          string_message& smsg) const override;
-    bool control_setup_request(device& dev, message& msg) override;
+    bool control_request(device& dev, message& msg) override;
     [[nodiscard]] unsigned bos_capabilities(const device& dev, df::buffer& buffer) const override;
 
     [[nodiscard]] constexpr usb::speeds speeds() const { return speeds_; }

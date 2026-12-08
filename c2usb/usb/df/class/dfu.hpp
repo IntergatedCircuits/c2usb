@@ -50,7 +50,8 @@ class runtime_function : public df::named_function
     {
         state_ = usb::dfu::state::APP_IDLE;
     }
-    void control_setup_request(message& msg, const config::interface& iface) override;
+    void control_request(message& msg, const config::interface& iface) override;
+    void control_complete(const message& msg, bool success) override;
 };
 
 } // namespace usb::df::dfu

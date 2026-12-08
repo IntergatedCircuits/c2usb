@@ -7,6 +7,7 @@
 #include "usb/base.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/function.hpp"
+#include "usb/df/message.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/standard/descriptors.hpp"
 #include "usb/standard/requests.hpp"
@@ -61,7 +62,7 @@ void device::on_bus_reset(event ev)
     extension_.bus_reset(*this);
 }
 
-void device::on_control_setup(message& msg)
+void device::on_control_request(message& msg)
 {
     using namespace usb::control;
 
@@ -71,41 +72,13 @@ void device::on_control_setup(message& msg)
         return device_setup_request(msg);
 
     case request::recipient::INTERFACE:
-        return interface_control(msg, &function::handle_control_setup);
+        return interface_control(msg, &function::handle_control_request);
 
     case request::recipient::ENDPOINT:
         return endpoint_setup_request(msg);
 
     default:
         return msg.reject();
-    }
-}
-
-void device::on_control_data(message& msg)
-{
-    using namespace usb::control;
-
-    switch (msg.request().recipient())
-    {
-    case request::recipient::DEVICE:
-        if (msg.request().type() == request::type::STANDARD)
-        {
-            return msg.confirm();
-        }
-        if (extension_.control_data(*this, msg))
-        {
-            return;
-        }
-        return msg.reject();
-
-    case request::recipient::INTERFACE:
-        return interface_control(msg, &function::handle_control_data);
-
-    case request::recipient::ENDPOINT:
-    default:
-        // endpoint recipient don't deal with received data,
-        // nor do they need steps after sending data
-        return msg.confirm();
     }
 }
 
@@ -141,7 +114,7 @@ void device::endpoint_setup_request(message& msg)
     const auto& ep = mac_.ep_address_to_config(addr);
     if (ep.valid())
     {
-        return ep.interface().function().handle_control_setup(msg, mac_.ep_config_to_handle(ep));
+        return ep.interface().function().handle_control_request(msg, mac_.ep_config_to_handle(ep));
     }
 
     return msg.reject();
@@ -152,9 +125,9 @@ void device::set_address(message& msg) const
     if (not configured() and (msg.request().wIndex == 0) and (msg.request().wLength == 0) and
         (msg.request().wValue.low_byte() < 0x80))
     {
-        // this request must be handled after the status stage
-        // implemented by the MAC independently, as different controllers need different timing
-        // (e.g. ASAP, timely, none)
+        // the address must be applied after the status stage, the MAC does it on completion,
+        // or earlier, if its controller needs it (e.g. ASAP, timely, none)
+        msg.notify_completion(mac_);
         return msg.confirm();
     }
 
@@ -228,8 +201,9 @@ bool device::set_hs_feature(message& msg)
     if ((msg.request().wValue == feature::TEST_MODE) and (bus_speed() == usb::speed::HIGH) and
         (msg.request().wIndex.low_byte() == 0)) [[unlikely]]
     {
-        // just as set_address, this request must be handled after the status stage
-        // implemented by the MAC independently
+        // just as set_address, this request must be handled after the status stage,
+        // the MAC does it on completion
+        msg.notify_completion(mac_);
         msg.set_reply(mac_.setup_test_mode(msg.request().wIndex.high_byte()));
         return true;
     }
@@ -277,7 +251,7 @@ void device::device_setup_request(message& msg)
             return msg.reject();
         }
     }
-    if (extension_.control_setup_request(*this, msg))
+    if (extension_.control_request(*this, msg))
     {
         return;
     }

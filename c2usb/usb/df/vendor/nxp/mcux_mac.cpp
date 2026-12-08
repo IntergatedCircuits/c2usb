@@ -355,6 +355,24 @@ bool mcux_mac::setup_test_mode([[maybe_unused]] uint8_t mode_selector)
     return true;
 }
 
+void mcux_mac::control_complete([[maybe_unused]] const message& msg, bool success)
+{
+    // SET_ADDRESS and TEST_MODE take effect after their status stage
+    if (not success)
+    {
+        return;
+    }
+    if (is_set_address_message())
+    {
+        set_address_timely();
+    }
+    else if (is_test_mode_message()) [[unlikely]]
+    {
+        [[maybe_unused]] auto status = driver_.device_control(
+            handle(), kUSB_DeviceControlSetTestMode, &request().wValue.high_byte());
+    }
+}
+
 void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct& message)
 {
     endpoint::address addr{static_cast<uint8_t>(message.code)};
@@ -389,10 +407,13 @@ void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct
             {
                 set_address_early();
             }
+            // a control read's reply may be empty, it's still a (zero-length) data stage
             dir = (request().wLength == 0) ? direction::IN : request().direction();
         }
-        else if (message.length > 0)
+        else if (is_control_data_stage(addr.direction()))
         {
+            // the drivers report a 0-length data stage like the status stage,
+            // they're told apart by the direction: the status stage is the opposite one
             if (!control_ep_data(addr.direction(), transfer(message.buffer, message.length)))
             {
                 return control_ep_stall();
@@ -401,16 +422,8 @@ void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct
         }
         else
         {
-            // control_ep_status(addr.direction());
-            if (is_set_address_message())
-            {
-                set_address_timely();
-            }
-            else if (is_test_mode_message()) [[unlikely]]
-            {
-                [[maybe_unused]] auto status = driver_.device_control(
-                    handle(), kUSB_DeviceControlSetTestMode, &request().wValue.high_byte());
-            }
+            // the status stage, or a stale completion, which is ignored
+            control_ep_status();
             return;
         }
 
@@ -425,8 +438,13 @@ void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct
         {
             [[maybe_unused]] auto status =
                 driver_.deviceRecv(handle(), endpoint::address::control_out(), t.data(), t.size());
-            assert((status == kStatus_USB_Success) or
-                   (t.size() == 0)); // work around bug in NXP code
+            // KHCI reports an error for priming the status OUT stage, although it did
+            assert((status == kStatus_USB_Success) or (t.size() == 0));
+            if ((t.size() == 0) and is_khci()) [[unlikely]]
+            {
+                // KHCI doesn't report the status OUT stage, the transfer ends with the data IN
+                control_ep_status();
+            }
         }
     }
     else // other endpoints

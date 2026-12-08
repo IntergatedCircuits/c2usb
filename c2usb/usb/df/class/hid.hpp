@@ -45,6 +45,10 @@ class app_base_function : public df::named_function, public ::hid::transport
 };
 
 /// @brief  The function is the actual USB HID function, implementing the full functionality.
+/// @note   SET_REPORT requests are received into the control buffer, and copied into the
+///         application's buffer, if it registered one. So the control buffer must fit the
+///         largest OUTPUT and FEATURE report, rounded up to whole packets of the control
+///         endpoint, see @ref mac::set_control_buffer().
 class function : public app_base_function
 {
   public:
@@ -124,8 +128,8 @@ class function : public app_base_function
     void describe_config(const config::interface& iface, uint8_t if_index,
                          df::buffer& buffer) const override;
 
-    void control_setup_request(message& msg, const config::interface& iface) override;
-    void control_data_complete(message& msg, const config::interface& iface) override;
+    void control_request(message& msg, const config::interface& iface) override;
+    void set_report(message& msg);
 
     void set_protocol(message& msg, const config::interface& iface);
 

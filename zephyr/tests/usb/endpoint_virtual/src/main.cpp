@@ -55,14 +55,14 @@ enum class op : uint8_t
 constexpr size_t MAX_OPS = 4;
 using op_results = std::array<int16_t, MAX_OPS>;
 constexpr uint8_t VENDOR_RUN_OPS = 1;
-// control OUT data received into a target that isn't a whole number of packets
+// control OUT data copied into a target that isn't a whole number of packets
 constexpr uint8_t VENDOR_WRITE_TARGET = 2;
 // reads back the target of VENDOR_WRITE_TARGET, with the guard bytes after it
 constexpr uint8_t VENDOR_READ_TARGET = 3;
 constexpr size_t TARGET_SIZE = 5;
 constexpr uint8_t TARGET_GUARD = 0xa5;
 using target_area = std::array<uint8_t, 16>;
-// control OUT data into a large target outside the control buffer, wValue is the size
+// control OUT data copied into a large target outside the control buffer, wValue is the size
 constexpr uint8_t VENDOR_WRITE_LARGE = 4;
 // reads back the sum of the large target's received bytes, and whether its guard is intact
 constexpr uint8_t VENDOR_READ_LARGE = 5;
@@ -71,6 +71,18 @@ struct large_result
 {
     uint32_t sum;
     uint32_t guard_ok;
+};
+// a control read (wLength > 0) answered with no data
+constexpr uint8_t VENDOR_READ_EMPTY = 6;
+// accepted in any direction, with the function registered for its completion
+constexpr uint8_t VENDOR_NOTIFY = 7;
+// reads back the completions of VENDOR_NOTIFY, and clears them
+constexpr uint8_t VENDOR_READ_COMPLETIONS = 8;
+struct completion_counts
+{
+    uint16_t completed;
+    uint16_t aborted;
+    uint16_t other_request; // completions of a request that isn't VENDOR_NOTIFY
 };
 
 constexpr int16_t NOT_ATTEMPTED = 1;
@@ -243,16 +255,17 @@ class endpoint_test_function : public usb::df::named_function
         close_eps(ephs_);
     }
 
-    void control_setup_request(usb::df::message& msg,
-                               [[maybe_unused]] const usb::df::config::interface& iface) override
+    void control_request(usb::df::message& msg,
+                         [[maybe_unused]] const usb::df::config::interface& iface) override
     {
         const auto& req = msg.request();
         if ((req.type() == usb::control::request::type::VENDOR) and
             (req.code() == VENDOR_WRITE_TARGET) and (req.direction() == usb::direction::OUT) and
-            (req.wLength == TARGET_SIZE))
+            (req.wLength == TARGET_SIZE) and (msg.data().size() == TARGET_SIZE))
         {
             target_.fill(TARGET_GUARD);
-            return msg.receive_data(std::span<uint8_t>(target_.data(), TARGET_SIZE));
+            std::copy_n(msg.data().data(), TARGET_SIZE, target_.begin());
+            return msg.confirm();
         }
         if ((req.type() == usb::control::request::type::VENDOR) and
             (req.code() == VENDOR_READ_TARGET) and (req.direction() == usb::direction::IN))
@@ -263,9 +276,31 @@ class endpoint_test_function : public usb::df::named_function
             (req.code() == VENDOR_WRITE_LARGE) and (req.direction() == usb::direction::OUT) and
             (req.wLength == uint16_t(req.wValue)) and (req.wLength <= LARGE_MAX))
         {
-            large_size_ = req.wLength;
+            large_size_ = msg.data().size();
             large_.fill(TARGET_GUARD);
-            return msg.receive_data(std::span<uint8_t>(large_.data(), large_size_));
+            std::copy_n(msg.data().data(), large_size_, large_.begin());
+            return msg.confirm();
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_READ_EMPTY) and (req.direction() == usb::direction::IN))
+        {
+            return msg.send_data({});
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and (req.code() == VENDOR_NOTIFY))
+        {
+            msg.notify_completion(*this);
+            if (req.direction() == usb::direction::IN)
+            {
+                return msg.send_value(uint32_t(0x12345678));
+            }
+            return msg.confirm();
+        }
+        if ((req.type() == usb::control::request::type::VENDOR) and
+            (req.code() == VENDOR_READ_COMPLETIONS) and (req.direction() == usb::direction::IN))
+        {
+            counts_reply_ = counts_;
+            counts_ = {};
+            return msg.send(counts_reply_);
         }
         if ((req.type() == usb::control::request::type::VENDOR) and
             (req.code() == VENDOR_READ_LARGE) and (req.direction() == usb::direction::IN))
@@ -292,6 +327,23 @@ class endpoint_test_function : public usb::df::named_function
         }
         results_ = run_all(ops);
         msg.send(results_);
+    }
+
+    void control_complete(const usb::df::message& msg, bool success) override
+    {
+        const auto& req = msg.request();
+        if ((req.type() != usb::control::request::type::VENDOR) or (req.code() != VENDOR_NOTIFY))
+        {
+            counts_.other_request++;
+        }
+        else if (success)
+        {
+            counts_.completed++;
+        }
+        else
+        {
+            counts_.aborted++;
+        }
     }
 
     void ep_callback(const usb::df::transfer& xfer) override
@@ -349,6 +401,8 @@ class endpoint_test_function : public usb::df::named_function
     std::array<uint8_t, LARGE_MAX + 16> large_{};
     size_t large_size_{};
     large_result large_result_{};
+    completion_counts counts_{};
+    completion_counts counts_reply_{};
     bool close_on_cancel_{};
 };
 
@@ -1032,25 +1086,88 @@ static std::optional<large_result> write_large(uint16_t size)
     return **result;
 }
 
-ZTEST(c2usb_usb_endpoint_virtual, test_control_out_whole_packets_beyond_control_buffer)
+ZTEST(c2usb_usb_endpoint_virtual, test_control_out_within_control_buffer)
 {
-    // a whole number of packets is received in the target directly, its size doesn't matter
-    auto r = write_large(960);
+    // the data is received into the control buffer, and delivered with the request:
+    // a whole number of packets, and a partial last packet
+    auto r = write_large(512);
     zassert_true(r.has_value(), "Control OUT of whole packets failed");
+    zassert_true(r->guard_ok, "Written past the target");
+    r = write_large(500);
+    zassert_true(r.has_value(), "Control OUT with a partial last packet failed");
     zassert_true(r->guard_ok, "Written past the target");
 }
 
-ZTEST(c2usb_usb_endpoint_virtual, test_control_out_partial_packet_beyond_control_buffer)
+ZTEST(c2usb_usb_endpoint_virtual, test_control_out_beyond_control_buffer)
 {
-    // a partial last packet must be received through the control buffer (about 650 bytes from
-    // the 1024 byte UDC pool), which is too small:
-    // the request is refused, and the target untouched
-    auto r = write_large(1000);
-    zassert_false(r.has_value(), "Control OUT accepted that the control buffer can't take");
+    // the data stage is received into the control buffer (about 650 bytes from the 1024 byte
+    // UDC pool), which is too small, whatever the packets: the request is refused at SETUP,
+    // and the function isn't called
+    zassert_false(write_large(960).has_value(),
+                  "Control OUT of whole packets accepted that the control buffer can't take");
+    zassert_false(write_large(1000).has_value(),
+                  "Control OUT accepted that the control buffer can't take");
     // the control pipe recovers
-    r = write_large(100);
+    auto r = write_large(100);
     zassert_true(r.has_value(), "Control OUT after the refusal failed");
     zassert_true(r->guard_ok, "Written past the target");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_in_empty_reply)
+{
+    // a control read answered with no data has a zero-length data stage, then a status OUT stage
+    auto reply = host_device->control_in<uint32_t>(
+        {usb::direction::IN, usb::control::request::type::VENDOR,
+         usb::control::request::recipient::INTERFACE, VENDOR_READ_EMPTY, 0, 0, sizeof(uint32_t)});
+    zassert_not_null(reply.buf, "Control IN with an empty reply failed");
+    zassert_equal(reply.as_span().size(), 0, "Unexpected data in the reply");
+    // the control pipe is in sync
+    sync_usb_thread();
+}
+
+static completion_counts read_completions()
+{
+    auto counts = host_device->control_in<completion_counts>(
+        {usb::direction::IN, usb::control::request::type::VENDOR,
+         usb::control::request::recipient::INTERFACE, VENDOR_READ_COMPLETIONS, 0, 0,
+         sizeof(completion_counts)});
+    zassert_true(counts.exact_size(), "Reading the completions failed");
+    return **counts;
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_control_completion)
+{
+    std::ignore = read_completions();
+    constexpr auto type = usb::control::request::type::VENDOR;
+    constexpr auto recipient = usb::control::request::recipient::INTERFACE;
+
+    // no data stage
+    zassert_true(
+        host_device->control_out({usb::direction::OUT, type, recipient, VENDOR_NOTIFY, 0, 0, 0}),
+        "No-data request failed");
+    // control write
+    zassert_true(host_device->control_out(
+                     {usb::direction::OUT, type, recipient, VENDOR_NOTIFY, 0, 0, sizeof(uint32_t)},
+                     uint32_t(0xcafe)),
+                 "Control write failed");
+    // control read
+    auto value = host_device->control_in<uint32_t>(
+        {usb::direction::IN, type, recipient, VENDOR_NOTIFY, 0, 0, sizeof(uint32_t)});
+    zassert_true(value.exact_size(), "Control read failed");
+
+    // each completion is delivered before the next request is dispatched
+    auto counts = read_completions();
+    zassert_equal(counts.completed, 3, "Completions: %u", counts.completed);
+    zassert_equal(counts.aborted, 0, "Aborted: %u", counts.aborted);
+    zassert_equal(counts.other_request, 0, "Unrequested completions: %u", counts.other_request);
+
+    // a rejected request isn't completed, nor are the requests without registration
+    zassert_false(host_device->control_out({usb::direction::OUT, type, recipient, 0x7f, 0, 0, 0}),
+                  "Unknown request accepted");
+    sync_usb_thread();
+    counts = read_completions();
+    zassert_equal(counts.completed + counts.aborted + counts.other_request, 0,
+                  "Unexpected completions");
 }
 
 static void* test_setup()

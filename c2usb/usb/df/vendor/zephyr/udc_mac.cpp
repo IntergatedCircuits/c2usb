@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "usb/control.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/mac.hpp"
+#include "usb/df/message.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/speeds.hpp"
@@ -738,12 +740,27 @@ void udc_mac::ctrl_stall(net_buf* buf, direction dir)
     }
 }
 
-bool udc_mac::is_in_control_buffer(const uint8_t* data, size_t size)
+void udc_mac::control_complete([[maybe_unused]] const message& msg, bool success)
 {
-    auto begin = reinterpret_cast<uintptr_t>(control_buffer().data());
-    auto addr = reinterpret_cast<uintptr_t>(data);
-    return (addr >= begin) and ((addr - begin) <= control_buffer_capacity()) and
-           (size <= (control_buffer_capacity() - (addr - begin)));
+    // SET_ADDRESS and TEST_MODE take effect after their status stage
+    if (not success)
+    {
+        return;
+    }
+    if (is_set_address_message())
+    {
+        if (not addr_before_status(udc_caps(dev_)))
+        {
+            [[maybe_unused]] auto ret = udc_set_address(dev_, request().wValue.low_byte());
+            assert(ret == 0 and "Failed to set address");
+        }
+    }
+#if CONFIG_UDC_DRIVER_HIGH_SPEED_SUPPORT_ENABLED
+    else if (is_test_mode_message()) [[unlikely]]
+    {
+        [[maybe_unused]] auto ret = udc_test_mode(dev_, request().wValue.high_byte(), false);
+    }
+#endif
 }
 
 net_buf* udc_mac::move_data_out(net_buf* buf, usb::df::transfer t)
@@ -843,13 +860,15 @@ void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
         }
 
         // step 2. data stage
-        if (transfer.size() > 0)
+        if (request().wLength > 0)
         {
             if (request().direction() == direction::OUT)
             {
-                // the data has been received in advance
-                buf = move_data_out(buf, transfer);
-                if (!control_ep_data(direction::OUT, transfer))
+                // the data has been received in advance, it's copied into the control buffer
+                const usb::df::transfer received{transfer.data(),
+                                                 static_cast<uint16_t>(request().wLength)};
+                buf = move_data_out(buf, received);
+                if (!control_ep_data(direction::OUT, received))
                 {
                     return ctrl_stall(buf, direction::IN);
                 }
@@ -882,24 +901,18 @@ void udc_mac::process_ctrl_ep_event(net_buf* buf, const udc_buf_info& info)
     }
     else if (info.status and (info.err == 0))
     {
-        // status IN complete
+        // status stage complete
         net_buf_unref(buf);
-
-        // timely address setting
-        if (is_set_address_message())
+        control_ep_status();
+    }
+    else if (info.data and (info.err == 0) and (addr.direction() == direction::IN))
+    {
+        net_buf_unref(buf);
+        // without the status OUT stage, the transfer ends with the data IN stage
+        if (control_ep_data(direction::IN, {}) and out_ack(udc_caps(dev_)))
         {
-            if (not addr_before_status(udc_caps(dev_)))
-            {
-                [[maybe_unused]] auto ret = udc_set_address(dev_, request().wValue.low_byte());
-                assert(ret == 0);
-            }
+            control_ep_status();
         }
-#if CONFIG_UDC_DRIVER_HIGH_SPEED_SUPPORT_ENABLED
-        else if (is_test_mode_message()) [[unlikely]]
-        {
-            [[maybe_unused]] auto ret = udc_test_mode(dev_, request().wValue.high_byte(), false);
-        }
-#endif
     }
     else
     {
@@ -976,35 +989,18 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
                                            : direction::IN);
         }
 
-        // initiate DATA stage
-        if (transfer.size() > 0)
+        // initiate DATA stage, decided by the request: a control read's reply may be empty
+        if (request().wLength > 0)
         {
             auto& data_info = *udc_get_buf_info(ctrl_buf_);
-            ctrl_buf_->data = transfer.data();
+            ctrl_buf_->data = transfer.empty() ? control_buffer().data() : transfer.data();
             ctrl_buf_->__buf = ctrl_buf_->data;
 
             if (request().direction() == direction::OUT)
             {
-                // Zephyr's own stack always rounds the control OUT buffer up to bMaxPacketSize0,
-                // and DMA based UDC drivers rely on it, writing whole packets to the buffer.
-                // When the target isn't sized to whole packets, receive into the control buffer
-                // and copy the bounded length out when the DATA stage completes.
-                // the speed is known during control transfers
-                // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
-                size_t rx_size = ROUND_UP(transfer.size(), control_ep_max_packet_size(speed()));
-                if (rx_size != transfer.size() and
-                    not is_in_control_buffer(transfer.data(), rx_size))
-                {
-                    if (rx_size > control_buffer_capacity()) [[unlikely]]
-                    {
-                        LOG_ERR("Control OUT data %u doesn't fit control buffer, stalling EP",
-                                transfer.size());
-                        return ctrl_stall(nullptr, direction::OUT);
-                    }
-                    ctrl_buf_->data = control_buffer().data();
-                    ctrl_buf_->__buf = ctrl_buf_->data;
-                }
-                ctrl_buf_->size = rx_size;
+                // the control buffer, sized to whole packets, as Zephyr's own stack does:
+                // DMA based UDC drivers rely on it, writing whole packets to the buffer
+                ctrl_buf_->size = transfer.size();
                 ctrl_buf_->len = 0;
                 data_info.ep = endpoint::address::control_out();
                 data_info.zlp = false;
@@ -1037,42 +1033,26 @@ void udc_mac::process_ctrl_ep(net_buf* buf, const udc_buf_info& info)
     }
     else if (info.data)
     {
-        if (request().direction() == direction::OUT)
+        if (dir == direction::OUT)
         {
-            // the received length is bounded by the target, not by the (rounded up) buffer size
-            auto target = control_ep_transfer();
-            auto len = std::min<size_t>(buf->len, target.size());
-            if (buf->data != target.data())
-            {
-                std::memcpy(target.data(), buf->data, len);
-            }
-            bool ok = control_ep_data(
-                dir, {target.data(), static_cast<usb::df::transfer::size_type>(len)});
-            return ok ? ctrl_status(direction::IN) // initiate STATUS IN stage / stall
-                      : ctrl_stall(nullptr, direction::IN);
+            // the base class bounds the received length by wLength
+            const auto len = static_cast<usb::df::transfer::size_type>(
+                std::min<size_t>(buf->len, std::numeric_limits<uint16_t>::max()));
+            return control_ep_data(dir, {buf->data, len})
+                       ? ctrl_status(direction::IN) // initiate STATUS IN stage / stall
+                       : ctrl_stall(nullptr, direction::IN);
         }
 
-        // status OUT was provided early
-        [[maybe_unused]] bool ok = control_ep_data(dir, {buf->data, buf->len});
-        assert(ok and "DATA IN stage rejected");
+        // status OUT was provided early, unless the controller acknowledges it by itself:
+        // then the transfer ends with the data IN stage
+        if (control_ep_data(dir, {}) and out_ack(udc_caps(dev_)))
+        {
+            control_ep_status();
+        }
     }
     else if (info.status)
     {
-        // timely address setting
-        if (is_set_address_message())
-        {
-            if (not addr_before_status(udc_caps(dev_)))
-            {
-                [[maybe_unused]] auto ret = udc_set_address(dev_, request().wValue.low_byte());
-                assert(ret == 0 and "Failed to set address");
-            }
-        }
-#if CONFIG_UDC_DRIVER_HIGH_SPEED_SUPPORT_ENABLED
-        else if (is_test_mode_message()) [[unlikely]]
-        {
-            [[maybe_unused]] auto ret = udc_test_mode(dev_, request().wValue.high_byte(), false);
-        }
-#endif
+        control_ep_status();
     }
     else
     {

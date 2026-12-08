@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/mac.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include "c2usb.hpp"
 #include "usb/base.hpp"
 #include "usb/df/config.hpp"
@@ -65,12 +68,14 @@ void mac::stop()
 
 void mac::detached()
 {
+    control_ep_end(false);
     assert(dev_if_ != nullptr);
     dev_if_->on_detach();
 }
 
 void mac::bus_reset()
 {
+    control_ep_end(false);
     set_remote_wakeup(false);
     bool power_change = power_state() != power::state::L0_ON;
     power_state_.store(power::state::L0_ON);
@@ -87,6 +92,7 @@ void mac::set_power_state(power::state new_state)
     }
     if (new_state == power::state::L3_OFF)
     {
+        control_ep_end(false);
         // the host forgets the device on power loss, as on detach
         set_remote_wakeup(false);
     }
@@ -142,28 +148,64 @@ usb::result mac::remote_wakeup()
     return signal_remote_wakeup();
 }
 
+void mac::control_ep_end(bool success)
+{
+    // taken first, so the transfer ends once, even if the target causes another event
+    if (auto* target = std::exchange(ctrl_msg_.target_, nullptr); target != nullptr)
+    {
+        target->control_complete(ctrl_msg_, success);
+    }
+}
+
 transfer mac::control_ep_setup()
 {
-    ctrl_msg_.set_pending();
-    dev_if_->on_control_setup(ctrl_msg_);
-    assert(!ctrl_msg_.pending_);
+    // a new SETUP ends the previous transfer, whatever stage it was in
+    control_ep_end(false);
+
+    if ((request().direction() == direction::OUT) and (request().wLength > 0))
+    {
+        // a control write is dispatched once its data is received into the control buffer
+        // the speed is known during control transfers
+        // NOLINTNEXTLINE(clang-analyzer-core.DivideZero)
+        const auto mps = control_ep_max_packet_size(speed());
+        const size_t rx_size = ((size_t(request().wLength) + mps - 1) / mps) * mps;
+        if (rx_size > control_buffer_capacity()) [[unlikely]]
+        {
+            // too large for the control buffer: a function can't receive it
+            return transfer::stall();
+        }
+        return {ctrl_msg_.buffer_.begin(), static_cast<transfer::size_type>(rx_size)};
+    }
+    return control_ep_dispatch();
+}
+
+const transfer& mac::control_ep_dispatch(buffer::size_type received)
+{
+    ctrl_msg_.set_pending(received);
+    dev_if_->on_control_request(ctrl_msg_);
+    assert(ctrl_msg_.replied_ and "the request isn't replied to");
+    if (ctrl_msg_.data_.stalled())
+    {
+        // also when it was registered before the rejection, or without a reply
+        ctrl_msg_.target_ = nullptr;
+    }
     return ctrl_msg_.data_;
 }
 
 bool mac::control_ep_data(direction ep_dir, const transfer& t)
 {
-    if (ep_dir != request().direction())
+    if (not is_control_data_stage(ep_dir))
     {
         return false;
     }
-    if (not t.empty())
+    if (ep_dir == direction::IN)
     {
-        ctrl_msg_.set_pending(t);
-        dev_if_->on_control_data(ctrl_msg_);
-        assert(!ctrl_msg_.pending_);
-        return !ctrl_msg_.data_.stalled();
+        return true;
     }
-    return true;
+    // the data was received into the control buffer, and at most wLength of it counts
+    assert(t.empty() or (t.data() == ctrl_msg_.buffer_.begin()));
+    return not control_ep_dispatch(std::min(t.size(), transfer::size_type(request().wLength)))
+                   .stalled();
 }
 
 void mac::ep_transfer_complete(endpoint::address addr, const transfer& t) const

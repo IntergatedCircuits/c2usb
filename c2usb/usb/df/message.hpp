@@ -5,6 +5,7 @@
 #include <new>
 #include <string_view>
 
+#include "c2usb.hpp"
 #include "sized_unsigned.hpp"
 #include "usb/control.hpp"
 #include "usb/df/transfer.hpp"
@@ -17,6 +18,33 @@ struct string;
 namespace usb::df
 {
 class mac;
+class message;
+class string_message;
+
+/// @brief  The message_target is told how a control transfer it accepted has ended.
+///         A request handler registers one with @ref message::notify_completion().
+class message_target : public interface
+{
+  protected:
+    /// @brief  Called exactly once for each control transfer this target was registered for,
+    ///         in the MAC context, before the next request or bus event is processed.
+    ///         Ignores them by default, so only the targets that register need to override it.
+    /// @param  msg: the transfer's message: its request() is valid, its data() is not
+    /// @param  success: true if the device has finished its side of the transfer: the status
+    ///         stage completed, or, where the controller doesn't report it, the data IN stage.
+    ///         This doesn't guarantee the host's acknowledgement, as some controllers report
+    ///         the status stage when it is started.
+    ///         false if the transfer ended otherwise: a new SETUP, bus reset, detach or power
+    ///         loss came first. The host may or may not have seen it complete.
+    virtual void control_complete([[maybe_unused]] const message& msg,
+                                  [[maybe_unused]] bool success)
+    {}
+
+    constexpr message_target() = default;
+
+  private:
+    friend class mac; // the MAC delivers the completion
+};
 
 /// @brief  The buffer allows incremental, distributed construction of control messages.
 class buffer
@@ -56,6 +84,7 @@ class buffer
 
   private:
     friend class mac;
+    friend class string_message;
     constexpr void assign(uint8_t* data, size_type size)
     {
         data_ = data;
@@ -76,9 +105,6 @@ class string_message
     [[nodiscard]] const auto& request() const { return request_; }
     [[nodiscard]] istring index() const { return request().wValue.low_byte(); }
     [[nodiscard]] uint16_t language_id() const { return request().wIndex; }
-
-    [[nodiscard]] control::stage stage() const { return stage_; }
-    [[nodiscard]] bool pending() const { return pending_; }
 
     void reject();
 
@@ -102,14 +128,21 @@ class string_message
     void set_reply(const transfer& t);
     void send_buffer();
 
-    void set_pending(const transfer& data = {});
+    /// @brief  Starts dispatching the request. Until the handler replies, the reply is a STALL,
+    ///         so a request without a reply is rejected.
+    /// @param  received: the size of a control write's data, received into the buffer
+    void set_pending(buffer::size_type received = 0);
 
     // NOLINTBEGIN(*-non-private-member-variables-in-classes)
     C2USB_USB_TRANSFER_ALIGN(control::request, request_) {};
     df::buffer buffer_;
+    // the reply: the data to send, empty to accept, or STALL
     transfer data_;
-    bool pending_{};
-    control::stage stage_{};
+    message_target* target_{};
+#ifndef NDEBUG
+    // only to detect handlers that reply more than once, or not at all
+    bool replied_{};
+#endif
     // NOLINTEND(*-non-private-member-variables-in-classes)
 
   private:
@@ -123,11 +156,23 @@ class message : protected string_message
     using string_message::string_message;
     string_message& to_string_message() { return *(this); }
 
-    using string_message::pending;
     using string_message::request;
-    using string_message::stage;
 
-    const transfer& data() { return data_; }
+    /// @brief  The data stage of a control write (OUT request with wLength > 0), received in
+    ///         the control buffer: at most wLength bytes. Valid until the reply.
+    ///         Empty for other requests.
+    ///         The control buffer limits the size of control writes, see
+    ///         @ref mac::set_control_buffer().
+    [[nodiscard]] std::span<const uint8_t> data() const
+    {
+        if (request().direction() != direction::OUT)
+        {
+            return {};
+        }
+        return {buffer_.begin(), buffer_.used_length()};
+    }
+    /// @brief  The control buffer: builds the reply to an IN request.
+    ///         For a control write it holds the received data(), don't modify it.
     df::buffer& buffer() { return buffer_; }
 
     using string_message::reject;
@@ -162,17 +207,15 @@ class message : protected string_message
 
     using string_message::send_buffer;
 
-    void receive_data(const std::span<uint8_t>& data);
-
-    template <typename T>
-    void receive(T& data)
+    /// @brief  Requests that the target is told how this transfer ends, see
+    ///         @ref message_target::control_complete(). Call it while handling the request,
+    ///         before or after the reply. Only one target can be registered per transfer.
+    ///         Has no effect if the request is rejected.
+    void notify_completion(message_target& target)
     {
-        receive_data(std::span<uint8_t>(std_layout_cast<uint8_t*>(&data), sizeof(data)));
+        assert((target_ == nullptr) or (target_ == &target));
+        target_ = &target;
     }
-
-    void receive_to_buffer();
-
-    // TODO: add API to ask for callback after data IN stage
 };
 
 } // namespace usb::df

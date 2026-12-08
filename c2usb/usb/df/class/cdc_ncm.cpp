@@ -12,6 +12,7 @@
 #include "usb/df/config.hpp"
 #include "usb/df/function.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/transfer.hpp"
 #include "usb/df/vendor/microsoft/os_extension.hpp"
 #include <system_error>
 
@@ -87,7 +88,7 @@ void function::get_msos2_subset([[maybe_unused]] const config::interface& iface,
     usb::df::microsoft::descriptors::msos2_function_compatible_id("WINNCM", iface_index, buffer);
 }
 
-void function::control_setup_request(message& msg, const config::interface& iface)
+void function::control_request(message& msg, const config::interface& iface)
 {
     if (!iface.primary())
     {
@@ -136,32 +137,12 @@ void function::control_setup_request(message& msg, const config::interface& ifac
 #endif
 
     case SET_NTB_INPUT_SIZE:
-        return msg.receive_to_buffer();
+        // TODO: guard against race with allocate / commit datagram
+        return msg.set_reply(ntb_in_.set_input_size(msg.data()));
 
     default:
         return msg.reject();
     }
-}
-
-void function::control_data_complete(message& msg, [[maybe_unused]] const config::interface& iface)
-{
-    using namespace usb::cdc::control;
-    using namespace usb::cdc::ncm;
-
-    switch (msg.request())
-    {
-    case SET_NTB_INPUT_SIZE:
-        // TODO: guard against race with allocate / commit datagram
-        if (not ntb_in_.set_input_size(msg.data().to_const_span()))
-        {
-            return msg.reject();
-        }
-        break;
-    default:
-        break;
-    }
-
-    return msg.confirm();
 }
 
 void function::enable(const config::interface& iface, uint8_t alt_sel)

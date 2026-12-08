@@ -2,25 +2,22 @@
 #pragma once
 #include <atomic>
 #include "usb/df/config.hpp"
+#include "usb/df/message.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/standard/requests.hpp"
 
 namespace usb::df
 {
-class buffer;
-class message;
-class string_message;
 class mac;
 
 /// @brief  The function is the base class for all USB device functions.
 ///         It provides the abstract interface for the device class,
 ///         and it also provides a restricted interface to the mac for its subclasses.
-class function : public polymorphic
+class function : public message_target
 {
   public:
-    void handle_control_setup(message& msg, const config::interface& iface);
-    void handle_control_setup(message& msg, ep_handle eph);
-    void handle_control_data(message& msg, const config::interface& iface);
+    void handle_control_request(message& msg, const config::interface& iface);
+    void handle_control_request(message& msg, ep_handle eph);
 
     virtual void describe_config(const config::interface& iface, uint8_t if_index,
                                  df::buffer& buffer) const = 0;
@@ -90,10 +87,19 @@ class function : public polymorphic
     ///         (e.g. Zephyr UDC). The buffer must be kept until the callback.
     result cancel_ep(ep_handle eph);
 
-    [[nodiscard]] message* pending_message();
-
-    virtual void control_setup_request(message& msg, const config::interface& iface);
-    virtual void control_data_complete(message& msg, const config::interface& iface);
+    /// @brief  Called once per control transfer addressed to one of the function's interfaces,
+    ///         when the request is complete from the host's side:
+    ///         - IN and no-data requests: after the SETUP stage
+    ///         - OUT requests with data: after the whole data stage was received into the
+    ///           control buffer, see @ref message::data()
+    ///         The request must be replied to before returning: send data for IN requests,
+    ///         confirm() or reject() otherwise. Without a reply, the request is rejected.
+    ///         A control write that doesn't fit the control buffer is stalled without
+    ///         calling this, see @ref mac::set_control_buffer().
+    ///         To be told how the transfer ends, call @ref message::notify_completion().
+    /// @param  msg: the control message to reply to
+    /// @param  iface: the interface the request is addressed to
+    virtual void control_request(message& msg, const config::interface& iface);
     /// @brief  Called when the host requests an endpoint HALT state change.
     ///         The MAC must reset the endpoint's data toggle when the halt is cleared.
     /// @return true to accept the change, false to STALL the request

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/hid.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <span>
@@ -158,7 +159,7 @@ void function::get_descriptor(message& msg) const
     }
 }
 
-void function::control_setup_request(message& msg, const config::interface& iface)
+void function::control_request(message& msg, const config::interface& iface)
 {
     using namespace standard::interface;
     using namespace hid::control;
@@ -196,26 +197,7 @@ void function::control_setup_request(message& msg, const config::interface& ifac
         return msg.reject();
 
     case SET_REPORT:
-        if (auto type = static_cast<report::type>(msg.request().wValue.high_byte());
-            (type == report::type::FEATURE) or (type == report::type::OUTPUT))
-        {
-            // if the OUT endpoint is available, the app buffer is dedicated to receiving through it
-            bool allow_app_buffer =
-                (type == report::type::FEATURE) or (not ep_out_handle().valid());
-
-            // the application provided buffer is preferred
-            if (auto& buffer = slot_.rx_buffers[type];
-                allow_app_buffer and (buffer.size() >= msg.request().wLength))
-            {
-                return msg.receive_data(buffer);
-            }
-            if (msg.buffer().max_size() >= msg.request().wLength)
-            {
-                // otherwise use the control transfer buffer
-                return msg.receive_to_buffer();
-            }
-        }
-        return msg.reject();
+        return set_report(msg);
 
     case GET_PROTOCOL:
         return msg.send_value(
@@ -259,33 +241,27 @@ void function::set_protocol(message& msg, [[maybe_unused]] const config::interfa
     return msg.reject();
 }
 
-void function::control_data_complete(message& msg, [[maybe_unused]] const config::interface& iface)
+void function::set_report(message& msg)
 {
-    using namespace standard::interface;
-    using namespace hid::control;
-
-    switch (msg.request())
+    auto type = static_cast<report::type>(msg.request().wValue.high_byte());
+    if (((type != report::type::FEATURE) and (type != report::type::OUTPUT)) or
+        (slot_.get() == nullptr))
     {
-    case SET_REPORT:
-    {
-        auto type = static_cast<report::type>(msg.request().wValue.high_byte());
-        auto data = msg.data().to_span();
-        if (data.data() == slot_.rx_buffers[type].data())
-        {
-            slot_.rx_buffers[type] = {};
-        }
-        if (slot_.get() == nullptr)
-        {
-            // the session was stopped during the data stage
-            return msg.reject();
-        }
-        slot_.get()->set_report(type, msg.data().to_span());
-        break;
+        return msg.reject();
     }
-    default:
-        break;
-    }
+    std::span<const uint8_t> data = msg.data();
 
+    // if the OUT endpoint is available, the app buffer is dedicated to receiving through it
+    bool allow_app_buffer = (type == report::type::FEATURE) or (not ep_out_handle().valid());
+    // the application provided buffer is preferred: the data is received in the control buffer,
+    // and copied into it, so the application gets the report in its own buffer
+    if (auto& buffer = slot_.rx_buffers[type]; allow_app_buffer and (buffer.size() >= data.size()))
+    {
+        std::ranges::copy(data, buffer.begin());
+        data = buffer.first(data.size());
+        buffer = {};
+    }
+    slot_.get()->set_report(type, data);
     return msg.confirm();
 }
 

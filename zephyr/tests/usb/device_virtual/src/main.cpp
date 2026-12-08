@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <ranges>
 #include <string_view>
@@ -44,14 +45,15 @@ static constexpr char WEBUSB_LANDING_PAGE[] = "https://example.com/landing_page"
 static constexpr usb::product_info product_info{TEST_VID, "C2USB", TEST_PID, "C2USB Loop Test",
                                                 usb::version("1.0")};
 
-static unsigned dfu_detach_req_count = 0;
+// incremented in the c2usb thread, read by the test thread
+static std::atomic<unsigned> dfu_detach_req_count = 0;
 auto& dfu_runtime_fn()
 {
     static usb::df::dfu::runtime_function fn{"DFU Runtime", [](std::chrono::milliseconds)
                                              {
                                                  dfu_detach_req_count++;
                                                  LOG_DBG("DFU DETACH request received, count=%u",
-                                                         dfu_detach_req_count);
+                                                         dfu_detach_req_count.load());
                                              }};
     return fn;
 }
@@ -526,7 +528,13 @@ ZTEST(c2usb_usb_device_virtual, test_dfu_detach_request)
 
     auto success = dev->control_out(detach_request);
     zassert_true(success, "DFU DETACH request was rejected when device was configured");
-    zassert_equal(dfu_detach_req_count, 1,
+    // the application is called after the status stage, which the device may process
+    // after the host has seen it complete
+    for (int i = 0; (i < 100) and (dfu_detach_req_count.load() == 0); ++i)
+    {
+        k_msleep(1);
+    }
+    zassert_equal(dfu_detach_req_count.load(), 1,
                   "DFU DETACH request was not handled when device was configured");
 }
 

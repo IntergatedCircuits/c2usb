@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/nxp/mcux_mac.hpp"
-#include "usb/standard/requests.hpp"
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include "c2usb.hpp"
+#include "usb/base.hpp"
+#include "usb/df/config.hpp"
+#include "usb/df/message.hpp"
+#include "usb/df/transfer.hpp"
+#include "usb/endpoint.hpp"
+#include "usb/speeds.hpp"
+#include <system_error>
+#include <usb.h>
 #include <usb_device.h>
 #include <usb_device_config.h>
 #include <usb_device_dci.h>
@@ -36,9 +49,17 @@ struct controller_interface : public ::_usb_device_controller_interface_struct
 mcux_mac mcux_mac::dwc3(const std::span<uint8_t>& control_buffer)
 {
     static const controller_interface dwc3_mac_interface = {
-        USB_DeviceDwc3Init,   USB_DeviceDwc3Deinit,  USB_DeviceDwc3Send,       USB_DeviceDwc3Recv,
-        USB_DeviceDwc3Cancel, USB_DeviceDwc3Control, USB_DeviceDwc3IsrFunction};
-    return mcux_mac(kUSB_ControllerDwc30, dwc3_mac_interface, control_buffer);
+        {
+            .deviceInit = USB_DeviceDwc3Init,
+            .deviceDeinit = USB_DeviceDwc3Deinit,
+            .deviceSend = USB_DeviceDwc3Send,
+            .deviceRecv = USB_DeviceDwc3Recv,
+            .deviceCancel = USB_DeviceDwc3Cancel,
+            .deviceControl = USB_DeviceDwc3Control,
+        },
+        USB_DeviceDwc3IsrFunction,
+    };
+    return {kUSB_ControllerDwc30, dwc3_mac_interface, control_buffer};
 }
 #endif // C2USB_HAS_NXP_DWC3
 #if C2USB_HAS_NXP_EHCI
@@ -46,38 +67,62 @@ mcux_mac mcux_mac::dwc3(const std::span<uint8_t>& control_buffer)
 mcux_mac mcux_mac::ehci(const std::span<uint8_t>& control_buffer)
 {
     static const controller_interface ehci_mac_interface = {
-        USB_DeviceEhciInit,   USB_DeviceEhciDeinit,  USB_DeviceEhciSend,       USB_DeviceEhciRecv,
-        USB_DeviceEhciCancel, USB_DeviceEhciControl, USB_DeviceEhciIsrFunction};
-    return mcux_mac(kUSB_ControllerEhci0, ehci_mac_interface, control_buffer);
+        {
+            .deviceInit = USB_DeviceEhciInit,
+            .deviceDeinit = USB_DeviceEhciDeinit,
+            .deviceSend = USB_DeviceEhciSend,
+            .deviceRecv = USB_DeviceEhciRecv,
+            .deviceCancel = USB_DeviceEhciCancel,
+            .deviceControl = USB_DeviceEhciControl,
+        },
+        USB_DeviceEhciIsrFunction,
+    };
+    return {kUSB_ControllerEhci0, ehci_mac_interface, control_buffer};
 }
 #endif // C2USB_HAS_NXP_EHCI
 #if C2USB_HAS_NXP_KHCI
 mcux_mac mcux_mac::khci(const std::span<uint8_t>& control_buffer)
 {
     static const controller_interface khci_mac_interface = {
-        USB_DeviceKhciInit,   USB_DeviceKhciDeinit,  USB_DeviceKhciSend,       USB_DeviceKhciRecv,
-        USB_DeviceKhciCancel, USB_DeviceKhciControl, USB_DeviceKhciIsrFunction};
+        {
+            .deviceInit = USB_DeviceKhciInit,
+            .deviceDeinit = USB_DeviceKhciDeinit,
+            .deviceSend = USB_DeviceKhciSend,
+            .deviceRecv = USB_DeviceKhciRecv,
+            .deviceCancel = USB_DeviceKhciCancel,
+            .deviceControl = USB_DeviceKhciControl,
+        },
+        USB_DeviceKhciIsrFunction,
+    };
 
     // allow USB controller to read from Flash
 #ifdef FMC_PFAPR_M3AP_SHIFT
-    FMC->PFAPR |= (1 << FMC_PFAPR_M3AP_SHIFT);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): the SDK's peripheral register access
+    FMC->PFAPR |= FMC_PFAPR_M3AP(1U);
 #endif
 #ifdef FMC_PFAPR_M4AP_SHIFT
-    FMC->PFAPR |= (1 << FMC_PFAPR_M4AP_SHIFT);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): the SDK's peripheral register access
+    FMC->PFAPR |= FMC_PFAPR_M4AP(1U);
 #endif
-    return mcux_mac(kUSB_ControllerKhci0, khci_mac_interface, control_buffer);
+    return {kUSB_ControllerKhci0, khci_mac_interface, control_buffer};
 }
 #endif // C2USB_HAS_NXP_KHCI
 #if C2USB_HAS_NXP_LPCIP3511
 mcux_mac mcux_mac::lpcip3511(const std::span<uint8_t>& control_buffer, usb::speed speed)
 {
     static const controller_interface lpcip3511_mac_interface = {
-        USB_DeviceLpc3511IpInit,       USB_DeviceLpc3511IpDeinit, USB_DeviceLpc3511IpSend,
-        USB_DeviceLpc3511IpRecv,       USB_DeviceLpc3511IpCancel, USB_DeviceLpc3511IpControl,
-        USB_DeviceLpcIp3511IsrFunction};
-    return mcux_mac(speed == usb::speed::HIGH ? kUSB_ControllerLpcIp3511Hs0
-                                              : kUSB_ControllerLpcIp3511Fs0,
-                    lpcip3511_mac_interface, control_buffer);
+        {
+            .deviceInit = USB_DeviceLpc3511IpInit,
+            .deviceDeinit = USB_DeviceLpc3511IpDeinit,
+            .deviceSend = USB_DeviceLpc3511IpSend,
+            .deviceRecv = USB_DeviceLpc3511IpRecv,
+            .deviceCancel = USB_DeviceLpc3511IpCancel,
+            .deviceControl = USB_DeviceLpc3511IpControl,
+        },
+        USB_DeviceLpcIp3511IsrFunction,
+    };
+    return {(speed == usb::speed::HIGH) ? kUSB_ControllerLpcIp3511Hs0 : kUSB_ControllerLpcIp3511Fs0,
+            lpcip3511_mac_interface, control_buffer};
 }
 #endif // C2USB_HAS_NXP_LPCIP3511
 
@@ -89,11 +134,12 @@ static IRQn_Type usb_irqn(int index)
 #else
         USB_IRQS;
 #endif
-    return usb_irqs[index & 1];
+    return usb_irqs[static_cast<unsigned>(index) & 1U];
 }
 
 #if CONFIG_C2USB_MCUX_USB_COEXISTENCE
 // patch usb_device_dci.c: USB_DeviceNotificationTrigger -> _USB_DeviceNotificationTrigger
+// NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming): the patched SDK's
 extern "C" usb_status_t _USB_DeviceNotificationTrigger(void* handle, void* msg);
 #endif
 
@@ -120,13 +166,15 @@ static constexpr c2usb::result to_result(usb_status_t status)
     }
 }
 
-void mcux_mac::init(const speeds& speeds)
+void mcux_mac::init([[maybe_unused]] const speeds& speeds)
 {
 #if CONFIG_C2USB_MCUX_USB_COEXISTENCE
     notification_routing = true;
 #endif
     [[maybe_unused]] auto status = driver_.deviceInit(index_, this, &handle_);
     assert(status == kStatus_USB_Success);
+    // the drivers initialize the controller stopped
+    running_ = false;
 
     EnableIRQ(usb_irqn(index_));
 }
@@ -135,6 +183,9 @@ void mcux_mac::deinit()
 {
     stop();
     DisableIRQ(usb_irqn(index_));
+    // In case the ISR couldn't run since stop(), as another thread had the USB IRQ masked.
+    // No other thread may use a device that's being destroyed.
+    apply_attachment();
 
     [[maybe_unused]] auto status = driver_.deviceDeinit(handle());
     assert(status == kStatus_USB_Success);
@@ -142,10 +193,48 @@ void mcux_mac::deinit()
 
 bool mcux_mac::set_attached(bool attached)
 {
-    [[maybe_unused]] auto status =
-        driver_.device_control(handle(), attached ? kUSB_DeviceControlRun : kUSB_DeviceControlStop);
-    assert(status == kStatus_USB_Success);
+    // The ISR can't run while the caller masks it, and a callback that closes would deconfigure
+    // re-entrantly. See device::close().
+    assert((__get_IPSR() == 0U) and (__get_PRIMASK() == 0U));
+    // The controller is started and stopped in the USB ISR, along with the deconfiguration and
+    // the callbacks it causes, so that every callback stays in the ISR, and the endpoints are
+    // closed only there (see ep_transfer()). Every ISR run applies active(), which the caller
+    // has already published, so it's only triggered here.
+    NVIC_SetPendingIRQ(usb_irqn(index_));
+    // The ISR has run by now, unless another thread is in an endpoint call that masks the USB
+    // IRQ: then it runs when that call unmasks it. Waiting for it here could deadlock, if that
+    // thread has a lower priority.
+    __DSB();
+    __ISB();
     return attached;
+}
+
+void mcux_mac::apply_attachment()
+{
+    const bool attach = active();
+    if (attach == running_)
+    {
+        // no change since the last ISR run, or close() and open() both before it could run
+        return;
+    }
+    [[maybe_unused]] auto status =
+        driver_.device_control(handle(), attach ? kUSB_DeviceControlRun : kUSB_DeviceControlStop);
+    assert(status == kStatus_USB_Success);
+    running_ = attach;
+    if (attach)
+    {
+        // the host resets the device once it sees the pull-up
+        return;
+    }
+    // Without the pull-up the host sees a disconnect, and forgets the device. The controllers
+    // don't report this, so the device is deconfigured here: the functions are deinitialized,
+    // and the drivers report the cancellation of their transfers synchronously.
+    detached();
+    // a detached device is suspended (unless it's unpowered)
+    if (power_state() != power::state::L3_OFF)
+    {
+        set_power_state(power::state::L2_SUSPEND);
+    }
 }
 
 usb::result mcux_mac::signal_remote_wakeup()
@@ -169,7 +258,7 @@ void mcux_mac::set_address_timely()
 
 usb::speed mcux_mac::speed() const
 {
-    uint8_t sp;
+    uint8_t sp{};
     driver_.device_control(handle(), kUSB_DeviceControlGetSpeed, &sp);
     switch (sp)
     {
@@ -203,7 +292,7 @@ bool mcux_mac::ep_init(usb::endpoint::address addr, usb::endpoint::type type, ui
                        uint8_t interval)
 {
     usb_device_endpoint_init_struct_t ep_init{};
-    ep_init.zlt = type == usb::endpoint::type::CONTROL;
+    ep_init.zlt = (type == usb::endpoint::type::CONTROL) ? 1U : 0U;
     ep_init.transferType = static_cast<uint8_t>(type);
     ep_init.interval = interval;
     ep_init.endpointAddress = addr;
@@ -350,10 +439,13 @@ usb::result mcux_mac::ep_change_stall(ep_handle eph, bool stall)
     return result;
 }
 
+#if C2USB_HAS_NXP_HIGH_SPEED
 bool mcux_mac::setup_test_mode([[maybe_unused]] uint8_t mode_selector)
 {
+    // the drivers of the high-speed controllers support the test modes
     return true;
 }
+#endif
 
 void mcux_mac::control_complete([[maybe_unused]] const message& msg, bool success)
 {
@@ -366,119 +458,152 @@ void mcux_mac::control_complete([[maybe_unused]] const message& msg, bool succes
     {
         set_address_timely();
     }
+#if C2USB_HAS_NXP_HIGH_SPEED
     else if (is_test_mode_message()) [[unlikely]]
     {
+        // the test selector is the high byte of wIndex
         [[maybe_unused]] auto status = driver_.device_control(
-            handle(), kUSB_DeviceControlSetTestMode, &request().wValue.high_byte());
+            handle(), kUSB_DeviceControlSetTestMode, &request().wIndex.high_byte());
     }
+#endif
 }
 
 void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct& message)
 {
-    endpoint::address addr{static_cast<uint8_t>(message.code)};
-    bool cancelled = (message.length == USB_CANCELLED_TRANSFER_LENGTH);
+    const endpoint::address addr{static_cast<uint8_t>(message.code)};
+    const bool cancelled = (message.length == USB_CANCELLED_TRANSFER_LENGTH);
     if (not addr.valid())
     {
         // wrong mapping
+        return;
     }
-    else if (addr.number() == 0)
+    if (addr.number() == 0)
     {
-        transfer t{};
-        direction dir{};
-        if (cancelled)
+        // A control transfer is cancelled at bus reset: react to the reset signal only.
+        // While stopped (e.g. a SETUP received before the stop), no request reaches the device.
+        if (not cancelled and running_)
         {
-            // control transfer is cancelled at bus reset
-            // react to the reset signal only, ignore this event
-            return;
+            process_control_notification(addr, message);
         }
-        if (message.isSetup)
-        {
-            if ((message.buffer == nullptr) or (message.length != sizeof(request())))
-            {
-                return control_ep_stall();
-            }
-            std::memcpy(&request(), message.buffer, sizeof(request()));
-            t = control_ep_setup();
-            if (t.stalled())
-            {
-                return control_ep_stall();
-            }
-            if (is_set_address_message()) [[unlikely]]
-            {
-                set_address_early();
-            }
-            // a control read's reply may be empty, it's still a (zero-length) data stage
-            dir = (request().wLength == 0) ? direction::IN : request().direction();
-        }
-        else if (is_control_data_stage(addr.direction()))
-        {
-            // the drivers report a 0-length data stage like the status stage,
-            // they're told apart by the direction: the status stage is the opposite one
-            if (!control_ep_data(addr.direction(), transfer(message.buffer, message.length)))
-            {
-                return control_ep_stall();
-            }
-            dir = opposite_direction(addr.direction());
-        }
-        else
-        {
-            // the status stage, or a stale completion, which is ignored
-            control_ep_status();
-            return;
-        }
-
-        // prepare CTRL EP for next transfer
-        if (dir == direction::IN)
-        {
-            [[maybe_unused]] auto status =
-                driver_.deviceSend(handle(), endpoint::address::control_in(), t.data(), t.size());
-            assert(status == kStatus_USB_Success);
-        }
-        else
-        {
-            [[maybe_unused]] auto status =
-                driver_.deviceRecv(handle(), endpoint::address::control_out(), t.data(), t.size());
-            // KHCI reports an error for priming the status OUT stage, although it did
-            assert((status == kStatus_USB_Success) or (t.size() == 0));
-            if ((t.size() == 0) and is_khci()) [[unlikely]]
-            {
-                // KHCI doesn't report the status OUT stage, the transfer ends with the data IN
-                control_ep_status();
-            }
-        }
+        return;
     }
-    else // other endpoints
-    {
-        busy_flags_.clear(addr);
 
-        // No transfer outlives the configuration it was submitted in, so the current handle is
-        // the one it was submitted with: ep_transfer() checks and submits with the USB IRQ
-        // masked, so an endpoint close can't come in between; and the close (deinit) reports
-        // the cancellation synchronously, before set_config() changes the generation.
-        // This relies on endpoints being closed only in the USB ISR, and on no endpoint calls
-        // from ISRs with a higher priority than the USB IRQ.
-        ep_transfer_complete(addr, transfer(message.buffer, cancelled ? 0 : message.length,
-                                            not cancelled, ep_address_to_handle(addr)));
+    busy_flags_.clear(addr);
+    if (not configured()) [[unlikely]]
+    {
+        // Defensive: no sequence is known to cause it. The cancellations of the
+        // deconfiguration arrive before it, while the functions are deinitialized.
+        return;
+    }
+    // No transfer outlives the configuration it was submitted in, so the current handle is
+    // the one it was submitted with: ep_transfer() checks and submits with the USB IRQ
+    // masked, so an endpoint close can't come in between; and the close (deinit) reports
+    // the cancellation synchronously, before set_config() changes the generation.
+    // This relies on endpoints being closed only in the USB ISR, and on no endpoint calls
+    // from ISRs with a higher priority than the USB IRQ.
+    ep_transfer_complete(addr, transfer(message.buffer, cancelled ? 0 : message.length,
+                                        not cancelled, ep_address_to_handle(addr)));
+}
+
+void mcux_mac::process_control_notification(endpoint::address addr,
+                                            const _usb_device_callback_message_struct& message)
+{
+    transfer xfer{};
+    direction dir{};
+    if (message.isSetup)
+    {
+        if ((message.buffer == nullptr) or (message.length != sizeof(request())))
+        {
+            return control_ep_stall();
+        }
+        std::memcpy(&request(), message.buffer, sizeof(request()));
+        xfer = control_ep_setup();
+        if (xfer.stalled())
+        {
+            return control_ep_stall();
+        }
+        if (is_set_address_message()) [[unlikely]]
+        {
+            set_address_early();
+        }
+        // a control read's reply may be empty, it's still a (zero-length) data stage
+        dir = (request().wLength == 0) ? direction::IN : request().direction();
+    }
+    else if (is_control_data_stage(addr.direction()))
+    {
+        // the drivers report a 0-length data stage like the status stage,
+        // they're told apart by the direction: the status stage is the opposite one
+        if (!control_ep_data(addr.direction(), transfer(message.buffer, message.length)))
+        {
+            return control_ep_stall();
+        }
+        dir = opposite_direction(addr.direction());
+    }
+    else
+    {
+        // the status stage, or a stale completion, which is ignored
+        control_ep_status();
+        return;
+    }
+
+    // prepare CTRL EP for next transfer
+    if (dir == direction::IN)
+    {
+        [[maybe_unused]] auto status =
+            driver_.deviceSend(handle(), endpoint::address::control_in(), xfer.data(), xfer.size());
+        assert(status == kStatus_USB_Success);
+        return;
+    }
+    [[maybe_unused]] auto status =
+        driver_.deviceRecv(handle(), endpoint::address::control_out(), xfer.data(), xfer.size());
+    // KHCI reports an error for priming the status OUT stage, although it did
+    assert((status == kStatus_USB_Success) or (xfer.size() == 0));
+    if ((xfer.size() == 0) and is_khci()) [[unlikely]]
+    {
+        // KHCI doesn't report the status OUT stage, the transfer ends with the data IN
+        control_ep_status();
     }
 }
 
 void mcux_mac::handle_irq()
 {
+    // before the driver's ISR, so that its notifications find the controller as active() says
+    apply_attachment();
     void* device_handle =
         reinterpret_cast<char*>(&handle_) - offsetof(usb_device_struct_t, controllerHandle);
     driver_.isr(device_handle);
 }
 
-void mcux_mac::process_notification(const _usb_device_callback_message_struct& message)
+void mcux_mac::process_bus_reset()
 {
-    switch (message.code)
+    // Ignored while the controller is stopped: the host holds the bus at SE0, which KHCI may
+    // report as a reset.
+    if (not running_)
     {
-    case kUSB_DeviceNotifyBusReset:
-        driver_.device_control(handle(), kUSB_DeviceControlSetDefaultStatus);
-        bus_reset();
-        control_ep_open();
-        break;
+        return;
+    }
+    // Processed while unpowered too: only KHCI and IP3511 report Attach, and only on a VBUS
+    // edge, so a device that boots with VBUS present is powered by the reset.
+    if (power_state() == power::state::L3_OFF)
+    {
+        // L3_OFF -> L2_SUSPEND -> L0_ON, as a VBUS arrival followed by a reset
+        set_power_state(power::state::L2_SUSPEND);
+    }
+    driver_.device_control(handle(), kUSB_DeviceControlSetDefaultStatus);
+    bus_reset();
+    control_ep_open();
+}
 
+void mcux_mac::process_bus_state([[maybe_unused]] uint8_t code)
+{
+    // Ignored while the controller is stopped, and while unpowered, as there's no transition
+    // out of L3_OFF for them.
+    if (not running_ or (power_state() == power::state::L3_OFF))
+    {
+        return;
+    }
+    switch (code)
+    {
 #if (defined(USB_DEVICE_CONFIG_LOW_POWER_MODE) && (USB_DEVICE_CONFIG_LOW_POWER_MODE > 0U))
     case kUSB_DeviceNotifySuspend:
         set_power_state(power::state::L2_SUSPEND);
@@ -492,13 +617,38 @@ void mcux_mac::process_notification(const _usb_device_callback_message_struct& m
         break;
 #endif
 #endif
-
 #if (defined(USB_DEVICE_CONFIG_SOF_NOTIFICATIONS) && (USB_DEVICE_CONFIG_SOF_NOTIFICATIONS > 0U))
     case kUSB_DeviceNotifySOF:
         sof_trigger();
         break;
 #endif
+    default:
+        break;
+    }
+}
 
+void mcux_mac::process_notification(const _usb_device_callback_message_struct& message)
+{
+    switch (message.code)
+    {
+    case kUSB_DeviceNotifyBusReset:
+        process_bus_reset();
+        break;
+
+#if (defined(USB_DEVICE_CONFIG_LOW_POWER_MODE) && (USB_DEVICE_CONFIG_LOW_POWER_MODE > 0U))
+    case kUSB_DeviceNotifySuspend:
+    case kUSB_DeviceNotifyResume:
+#if (defined(USB_DEVICE_CONFIG_LPM_L1) && (USB_DEVICE_CONFIG_LPM_L1 > 0U))
+    case kUSB_DeviceNotifyLPMSleep:
+#endif
+#endif
+#if (defined(USB_DEVICE_CONFIG_SOF_NOTIFICATIONS) && (USB_DEVICE_CONFIG_SOF_NOTIFICATIONS > 0U))
+    case kUSB_DeviceNotifySOF:
+#endif
+        process_bus_state(message.code);
+        break;
+
+        // Attach and Detach follow VBUS, they're processed while the controller is stopped too
 #if USB_DEVICE_CONFIG_DETACH_ENABLE
     case kUSB_DeviceNotifyDetach:
         set_power_state(power::state::L3_OFF);
@@ -523,6 +673,7 @@ void mcux_mac::process_notification(const _usb_device_callback_message_struct& m
     }
 }
 
+// NOLINTNEXTLINE(readability-identifier-naming): replaces the SDK's function
 extern "C" usb_status_t USB_DeviceNotificationTrigger(void* handle, void* msg)
 {
     assert(msg != nullptr);
@@ -531,18 +682,14 @@ extern "C" usb_status_t USB_DeviceNotificationTrigger(void* handle, void* msg)
         return kStatus_USB_InvalidHandle;
     }
 #if CONFIG_C2USB_MCUX_USB_COEXISTENCE
-    else if (not mcux_mac::notification_routing)
+    if (not mcux_mac::notification_routing)
     {
         return _USB_DeviceNotificationTrigger(handle, msg);
     }
 #endif
-    else
-    {
-        auto* mac = reinterpret_cast<mcux_mac*>(handle);
-        mac->process_notification(
-            *reinterpret_cast<const _usb_device_callback_message_struct*>(msg));
-        return kStatus_USB_Success;
-    }
+    auto* mac = reinterpret_cast<mcux_mac*>(handle);
+    mac->process_notification(*reinterpret_cast<const _usb_device_callback_message_struct*>(msg));
+    return kStatus_USB_Success;
 }
 
 } // namespace usb::df::nxp

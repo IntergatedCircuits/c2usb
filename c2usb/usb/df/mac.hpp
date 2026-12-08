@@ -123,7 +123,8 @@ class mac : public message_target
                ep_generation_.load();
     }
 
-    /// @brief  Check whether a high-speed test mode is supported.
+    /// @brief  Check whether a high-speed test mode is supported. Only called while the bus
+    ///         runs at high-speed, as the test modes are defined for it only.
     /// @param  mode_selector: high byte of request wIndex
     /// @return True if mode_selector is supported
     [[nodiscard]] virtual bool setup_test_mode([[maybe_unused]] uint8_t mode_selector)

@@ -758,7 +758,7 @@ void udc_mac::control_complete([[maybe_unused]] const message& msg, bool success
 #if CONFIG_UDC_DRIVER_HIGH_SPEED_SUPPORT_ENABLED
     else if (is_test_mode_message()) [[unlikely]]
     {
-        [[maybe_unused]] auto ret = udc_test_mode(dev_, request().wValue.high_byte(), false);
+        [[maybe_unused]] auto ret = udc_test_mode(dev_, request().wIndex.high_byte(), false);
     }
 #endif
 }

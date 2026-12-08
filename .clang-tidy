@@ -107,7 +107,8 @@ CheckOptions:
   readability-function-size.StatementThreshold: 2000
   # uint8_t operands are promoted to int, only flag the remaining signed operands
   bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true
-  misc-include-cleaner.IgnoreHeaders: 'zephyr/.*;mcux_config\.h;bits/.*;st/stm32hal\.h;stm32[^/]*\.h'
+  # vendor SDKs: Zephyr, STM32 HAL, MCUXpresso (USB stack, drivers, CMSIS, NXP device headers)
+  misc-include-cleaner.IgnoreHeaders: 'zephyr/.*;mcux_config\.h;bits/.*;st/stm32hal\.h;stm32[^/]*\.h;/usb[a-z0-9_]*\.h;/fsl_[^/]*\.h;/cmsis_[^/]*\.h;/core_c[^/]*\.h;/(M|LPC|K32)[A-Z0-9][^/]*\.h;/PERI_[^/]*\.h'
   # std::array iterators are only raw pointers in some standard libraries
   readability-qualified-auto.AllowedTypes: 'bluetooth::hid_over_gatt::service::conn_session'
   misc-override-with-different-visibility.DisallowedVisibilityChange: widening

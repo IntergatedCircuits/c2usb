@@ -73,7 +73,9 @@ class device : public polymorphic
     ///           VBUS to be reported. Otherwise VBUS is assumed to be present, and it attaches in
     ///           the next pass. A driver that detects VBUS keeps it detached after a VBUS removal
     ///           until VBUS is reported again.
-    ///         - MCUX MAC: attaches before returning.
+    ///         - MCUX MAC: attaches in the USB ISR, which the call triggers. It runs before
+    ///           returning, unless another thread is in an endpoint call meanwhile (which masks
+    ///           the USB IRQ), then right after that call.
     void open() { mac_.start(); }
     /// @brief  Detaches the device from the bus.
     /// @remark See open() for the calling rules. The behavior depends on the MAC:
@@ -84,8 +86,13 @@ class device : public polymorphic
     ///           Afterwards no function callback runs until open(), only the power event
     ///           delegate, on VBUS changes if the UDC driver detects them.
     ///           Don't call it while holding a lock that callbacks take.
-    ///         - MCUX MAC: only stops the controller before returning, the device stays
-    ///           configured, and the functions aren't notified.
+    ///         - MCUX MAC: the device is also deconfigured, and suspended (unless unpowered).
+    ///           Done in the USB ISR, which the call triggers, along with the callbacks it causes:
+    ///           the functions' deinit (cancelling their transfers) and the power events.
+    ///           It runs before returning, unless another thread is in an endpoint call meanwhile
+    ///           (which masks the USB IRQ), then right after that call. Afterwards no function
+    ///           callback runs until open(), only the power event delegate, on VBUS changes
+    ///           if the driver detects them.
     void close() { mac_.stop(); }
     [[nodiscard]] bool is_open() const { return mac_.active(); }
 

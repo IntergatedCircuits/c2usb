@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "usb/df/ep_flags.hpp"
+#include <cstdint>
+#include <span>
 #include "usb/df/mac.hpp"
 #include <usb_device_config.h>
 
@@ -8,11 +10,15 @@
 #define C2USB_HAS_NXP_EHCI (USB_DEVICE_CONFIG_EHCI)
 #define C2USB_HAS_NXP_LPCIP3511 (USB_DEVICE_CONFIG_LPCIP3511FS or USB_DEVICE_CONFIG_LPCIP3511HS)
 #define C2USB_HAS_NXP_DWC3 (0)
+// a controller that runs at high-speed is built in
+#define C2USB_HAS_NXP_HIGH_SPEED \
+    (C2USB_HAS_NXP_EHCI or USB_DEVICE_CONFIG_LPCIP3511HS or C2USB_HAS_NXP_DWC3)
 
 #if C2USB_HAS_NXP_KHCI and (C2USB_HAS_NXP_EHCI or C2USB_HAS_NXP_LPCIP3511 or C2USB_HAS_NXP_DWC3)
 #include <usb.h> // the controller index, to tell KHCI apart at runtime
 #endif
 
+// NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming): the SDK's
 struct _usb_device_callback_message_struct;
 
 namespace usb::df::nxp
@@ -25,9 +31,10 @@ class mcux_mac : public df::mac
   public:
     void process_notification(const ::_usb_device_callback_message_struct& message);
 
+    /// @brief  The USB IRQ handler of the application must call this.
     void handle_irq();
 
-    int controller_id() const { return index_; }
+    [[nodiscard]] int controller_id() const { return index_; }
 
 #if C2USB_HAS_NXP_KHCI
     static mcux_mac khci(const std::span<uint8_t>& control_buffer);
@@ -63,13 +70,20 @@ class mcux_mac : public df::mac
     const controller_interface& driver_;
     int index_; // usb_controller_index_t
     // claimed by a sender, or a transfer is in flight: one transfer per endpoint
-    ep_flags busy_flags_{};
+    ep_flags busy_flags_;
     // set when the endpoint is opened, cleared first when it's closed, checked after the claim
-    ep_flags open_flags_{};
+    ep_flags open_flags_;
+    // whether the controller is running (attached), the USB ISR changes it to follow active()
+    bool running_{};
 
-    void* handle() const { return handle_; }
+    [[nodiscard]] void* handle() const { return handle_; }
 
+    void process_bus_reset();
+    void process_bus_state(uint8_t code);
     void process_ep_notification(const ::_usb_device_callback_message_struct& message);
+    void process_control_notification(usb::endpoint::address addr,
+                                      const ::_usb_device_callback_message_struct& message);
+    void apply_attachment();
 
     void set_address_early();
     void set_address_timely();
@@ -84,13 +98,13 @@ class mcux_mac : public df::mac
     bool set_attached(bool attached) override;
     usb::result signal_remote_wakeup() override;
 
-    usb::speed speed() const override;
+    [[nodiscard]] usb::speed speed() const override;
 
     usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
     /// @brief  Masks the USB IRQ, so that the caller's checks and driver calls can't interleave
     ///         with the MAC context (the USB ISR).
     /// @return Whether the IRQ was enabled, to pass to @ref restore_usb_irq().
-    bool mask_usb_irq() const;
+    [[nodiscard]] bool mask_usb_irq() const;
     void restore_usb_irq(bool was_enabled) const;
     usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
     usb::result ep_send(const usb::df::transfer& xfer) override;
@@ -98,14 +112,17 @@ class mcux_mac : public df::mac
     usb::result ep_close(usb::df::ep_handle& eph) override;
     usb::result ep_cancel(usb::df::ep_handle eph) override;
 
-    bool ep_is_stalled(usb::df::ep_handle eph) const override;
+    [[nodiscard]] bool ep_is_stalled(usb::df::ep_handle eph) const override;
     usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
 
+#if C2USB_HAS_NXP_HIGH_SPEED
     bool setup_test_mode(uint8_t mode_selector) override;
+#endif
     void control_complete(const message& msg, bool success) override;
 
     /// @brief  Whether the controller is a KHCI, which doesn't report the status OUT stage of
     ///         a control read. Constant unless KHCI is built in along with other controllers.
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static): see above
     [[nodiscard]] constexpr bool is_khci() const
     {
 #if not C2USB_HAS_NXP_KHCI

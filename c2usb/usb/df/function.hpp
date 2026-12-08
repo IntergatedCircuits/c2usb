@@ -76,6 +76,8 @@ class function : public message_target
     }
     result send_ep(ep_handle eph, const std::span<const uint8_t>& data);
     result receive_ep(ep_handle eph, const std::span<uint8_t>& data);
+    /// @brief  Changes the endpoint's HALT state. Stalling cancels the pending transfer, which
+    ///         is reported to @ref ep_callback() as for @ref cancel_ep(), in the same context.
     result stall_ep(ep_handle eph, bool stall);
     /// @brief  Cancels the pending transfer of the endpoint, which is reported to
     ///         @ref ep_callback() as cancelled. A new transfer may be started in that callback.

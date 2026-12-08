@@ -1,0 +1,77 @@
+From: Benedek Kupper <kupper.benedek@gmail.com>
+Date: Tue, 8 Dec 2026 23:46:10 +0100
+Subject: [PATCH] drivers: udc: mcux: report cancelled transfers before
+ disabling
+
+The HAL endpoint deinit cancels the pending transfer, and its
+notification moves the buffer out of the endpoint FIFO, to be reported
+later by the driver thread. A udc_ep_dequeue() after udc_ep_disable(),
+as usbd and c2usb do, then finds the FIFO empty and returns at once,
+so the cancellation is reported only after the endpoint is closed.
+
+Seen with c2usb: it discards a transfer reported after the endpoint was
+closed, so the function never got the cancellation, and the endpoint
+stayed busy until the late report, failing the first transfer after
+an immediate reopen (SET_INTERFACE, SET_CONFIGURATION).
+
+Dequeue a non-control endpoint with queued transfers before its deinit,
+which waits for the driver thread to report them. Control endpoints are
+disabled internally, also from the driver thread, which can't wait for
+itself.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/udc/udc_mcux_ehci.c   | 14 ++++++++++++++
+ drivers/usb/udc/udc_mcux_ip3511.c | 14 ++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/drivers/usb/udc/udc_mcux_ehci.c b/drivers/usb/udc/udc_mcux_ehci.c
+index c1acd78f1d7..ec7c7f730e9 100644
+--- a/drivers/usb/udc/udc_mcux_ehci.c
++++ b/drivers/usb/udc/udc_mcux_ehci.c
+@@ -659,6 +659,20 @@ static int udc_mcux_ep_disable(const struct device *dev,
+ {
+ 	LOG_DBG("Disable ep 0x%02x", cfg->addr);
+ 
++	/*
++	 * The HAL endpoint deinit cancels the pending transfer, and the
++	 * notification moves its buffer out of the endpoint FIFO, to be
++	 * reported later by the driver thread. A udc_ep_dequeue() after the
++	 * disable would then find the FIFO empty and return before the
++	 * cancellation is reported. Dequeue first, which waits for the driver
++	 * thread to report the cancelled transfers.
++	 * Control endpoints are skipped: they are disabled internally, also
++	 * from the driver thread, which can't wait for itself.
++	 */
++	if (USB_EP_GET_IDX(cfg->addr) != 0 && !k_fifo_is_empty(&cfg->fifo)) {
++		udc_mcux_ep_dequeue(dev, cfg);
++	}
++
+ 	return udc_mcux_control(dev, kUSB_DeviceControlEndpointDeinit, &cfg->addr);
+ }
+ 
+diff --git a/drivers/usb/udc/udc_mcux_ip3511.c b/drivers/usb/udc/udc_mcux_ip3511.c
+index 657a395b3bd..4a9c590a47c 100644
+--- a/drivers/usb/udc/udc_mcux_ip3511.c
++++ b/drivers/usb/udc/udc_mcux_ip3511.c
+@@ -645,6 +645,20 @@ static int udc_mcux_ep_disable(const struct device *dev,
+ {
+ 	LOG_DBG("Disable ep 0x%02x", cfg->addr);
+ 
++	/*
++	 * The HAL endpoint deinit cancels the pending transfer, and the
++	 * notification moves its buffer out of the endpoint FIFO, to be
++	 * reported later by the driver thread. A udc_ep_dequeue() after the
++	 * disable would then find the FIFO empty and return before the
++	 * cancellation is reported. Dequeue first, which waits for the driver
++	 * thread to report the cancelled transfers.
++	 * Control endpoints are skipped: they are disabled internally, also
++	 * from the driver thread, which can't wait for itself.
++	 */
++	if (USB_EP_GET_IDX(cfg->addr) != 0 && !k_fifo_is_empty(&cfg->fifo)) {
++		udc_mcux_ep_dequeue(dev, cfg);
++	}
++
+ 	return udc_mcux_control(dev, kUSB_DeviceControlEndpointDeinit, &cfg->addr);
+ }
+ 

@@ -49,7 +49,7 @@ static constexpr usb::product_info product_info{TEST_VID, "C2USB", TEST_PID, "C2
 static std::atomic<unsigned> dfu_detach_req_count = 0;
 auto& dfu_runtime_fn()
 {
-    static usb::df::dfu::runtime_function fn{"DFU Runtime", [](std::chrono::milliseconds)
+    static usb::df::dfu::runtime_function fn{"DFU Runtime", []
                                              {
                                                  dfu_detach_req_count++;
                                                  LOG_DBG("DFU DETACH request received, count=%u",
@@ -492,6 +492,8 @@ ZTEST(c2usb_usb_device_virtual, test_get_config_info)
                           " DFU function descriptor found before DFU interface descriptor");
             zassert_equal(dfu_func_desc->bmAttributes.will_detach, true,
                           "Unexpected DFU function descriptor will_detach attribute");
+            zassert_equal(uint16_t(dfu_func_desc->wDetachTimeOut), 0,
+                          "Unexpected DFU function descriptor detach timeout");
             zassert_equal(dfu_func_desc->bcdDFUVersion, usb::dfu::SPEC_VERSION,
                           "Unexpected DFU function descriptor version");
         }

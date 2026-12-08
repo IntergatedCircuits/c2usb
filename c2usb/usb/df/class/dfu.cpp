@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/class/dfu.hpp"
 #include <cassert>
-#include <chrono>
 #include <cstdint>
 #include "usb/class/dfu.hpp"
 #include "usb/df/config.hpp"
@@ -26,8 +25,9 @@ void runtime_function::describe_config([[maybe_unused]] const config::interface&
     iface_desc->iInterface = name_istring();
 
     auto* dfu_desc = buffer.allocate<usb::dfu::descriptor::functional>();
-    dfu_desc->bmAttributes.will_detach = detach_timeout_.count() == 0;
-    dfu_desc->wDetachTimeOut = detach_timeout_.count();
+    dfu_desc->bmAttributes.will_detach = true;
+    // the host doesn't wait for a reset after DETACH, so no timeout applies
+    dfu_desc->wDetachTimeOut = 0;
     // dfu_desc->wTransferSize = 0;
 }
 
@@ -79,7 +79,7 @@ void runtime_function::control_complete(const message& msg, bool success)
         return;
     }
     assert(detach_cbk_ != nullptr);
-    detach_cbk_(std::chrono::milliseconds(msg.request().wValue));
+    detach_cbk_();
 }
 
 } // namespace usb::df::dfu

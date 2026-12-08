@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include <chrono>
 #include "usb/class/dfu.hpp"
 #include "usb/df/function.hpp"
 
@@ -14,23 +13,14 @@ class runtime_function : public df::named_function
         return config::to_elements({df::config::interface{*this}});
     }
 
-    /// @brief  Create a new DFU runtime function instance
+    /// @brief  Create a new DFU runtime function instance.
+    ///         The device advertises bitWillDetach: on DFU_DETACH it has to leave the bus
+    ///         by itself and come back in DFU mode, the host doesn't reset it.
     /// @param  name: the name of the DFU runtime function instance.
-    /// @param  detach_cbk: the callback function to call when a DFU_DETACH request is received.
-    /// @param  detach_timeout: when a non-zero timeout is specified, the device will use
-    ///         willDetach = false, and will wait for the host to issue a USB reset after DFU_DETACH
-    ///         request within this timeframe.
-    template <typename T = uint16_t>
-    constexpr runtime_function(
-        const char_t* name, void (*detach_cbk)(std::chrono::milliseconds),
-        std::chrono::duration<T, std::milli> detach_timeout = std::chrono::milliseconds(0))
-        : df::named_function(name), detach_cbk_(detach_cbk), detach_timeout_(detach_timeout)
-    {}
-
-    /// @brief  Create a new DFU runtime function instance
-    /// @param  name: the name of the DFU runtime function instance.
-    /// @param  detach_cbk: the callback function to call when a DFU_DETACH request is received.
-    constexpr runtime_function(const char_t* name, void (*detach_cbk)(std::chrono::milliseconds))
+    /// @param  detach_cbk: called once the host has completed a DFU_DETACH request.
+    ///         The application shall then detach and re-enumerate in DFU mode,
+    ///         e.g. by rebooting into the bootloader.
+    constexpr runtime_function(const char_t* name, void (*detach_cbk)())
         : df::named_function(name), detach_cbk_(detach_cbk)
     {}
 
@@ -38,8 +28,7 @@ class runtime_function : public df::named_function
                           df::buffer& buffer) const override;
 
   private:
-    void (*detach_cbk_)(std::chrono::milliseconds);
-    std::chrono::duration<uint16_t, std::milli> detach_timeout_{};
+    void (*detach_cbk_)();
     usb::dfu::state state_{usb::dfu::state::APP_IDLE};
 
     void describe_config(const config::interface& iface, uint8_t if_index,

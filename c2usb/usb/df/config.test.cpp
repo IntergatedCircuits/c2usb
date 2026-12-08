@@ -176,7 +176,7 @@ SUITE(usb_df_config)
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
         static microsoft::xfunction xpad_kb{high_resolution_mouse::instance()};
-        static dfu::runtime_function dfu_runtime{"dfu", [](std::chrono::milliseconds) {}};
+        static dfu::runtime_function dfu_runtime{"dfu", [] {}};
 
         constexpr auto config_header = header(power::bus(500, remote_wakeup));
         const auto shared_config_elems = join_elements(serial.config_entry(
@@ -301,7 +301,7 @@ SUITE(usb_df_config)
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
         static microsoft::xfunction xpad_kb{high_resolution_mouse::instance()};
-        static dfu::runtime_function dfu_runtime{"dfu", [](std::chrono::milliseconds) {}};
+        static dfu::runtime_function dfu_runtime{"dfu", [] {}};
 
         builder<> cfg{config_header, usb::speed::HIGH};
         auto cfg_view = cfg.view();
@@ -351,14 +351,14 @@ SUITE(usb_df_config)
         static cdc::acm::function serial{};
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
-        static dfu::runtime_function dfu_runtime{"dfu", [](std::chrono::milliseconds) {}};
+        static dfu::runtime_function dfu_runtime{"dfu", [] {}};
 
         builder<> cfg{config_header, usb::speed::HIGH};
         auto cfg_view = cfg.view();
 
         // removing a function followed by another function with endpoints
-        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01),
-                    usb::endpoint::address(0x81), usb::endpoint::address(0x8f));
+        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01), usb::endpoint::address(0x81),
+                    usb::endpoint::address(0x8f));
         cfg.emplace(hid_kb, cfg.speed(), usb::endpoint::address(0x82), 1,
                     usb::endpoint::address(0x02), 1);
         cfg.emplace(dfu_runtime);
@@ -379,8 +379,8 @@ SUITE(usb_df_config)
 
         // removing the last function, which has endpoints
         cfg.clear();
-        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01),
-                    usb::endpoint::address(0x81), usb::endpoint::address(0x8f));
+        cfg.emplace(serial, cfg.speed(), usb::endpoint::address(0x01), usb::endpoint::address(0x81),
+                    usb::endpoint::address(0x8f));
         cfg.emplace(hid_kb, cfg.speed(), usb::endpoint::address(0x82), 1,
                     usb::endpoint::address(0x02), 1);
         CHECK(cfg.remove(hid_kb));

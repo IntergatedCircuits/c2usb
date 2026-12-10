@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+
+# The mcux_mac in Zephyr applications: it drives the controller through the MCUX USB device
+# controller driver of hal_nxp, in place of a Zephyr UDC driver. KHCI and EHCI are supported.
+
+config C2USB_MCUX_MAC
+    bool "c2usb MCUX MAC driver (NXP KHCI or EHCI)"
+    depends on DT_HAS_NXP_KINETIS_USBD_ENABLED || DT_HAS_NXP_EHCI_ENABLED
+    # the Zephyr USB device drivers would claim the same controller
+    depends on !UDC_DRIVER && !USB_DEVICE_DRIVER
+    # the USB clock (and PHY) setup is known for these
+    depends on SOC_SERIES_K2X || SOC_SERIES_K6X || SOC_MCXN236
+    select C2USB_DF
+    help
+      Use c2usb's mcux_mac, with the MCUX device controller driver of
+      hal_nxp, on the controller of the nxp,kinetis-usbd devicetree node
+      (KHCI), or else of the nxp,ehci node (EHCI, with its nxp,usbphy PHY).
+      It runs in the USB interrupt: the application connects the node's IRQ
+      to a handler that calls mcux_mac::handle_irq(), before the c2usb device
+      is created.

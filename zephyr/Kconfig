@@ -12,6 +12,7 @@ rsource "../c2usb/bluetooth/Kconfig"
 rsource "../c2usb/usb/df/vendor/zephyr/Kconfig"
 rsource "../c2usb/i2c/vendor/stm32/Kconfig"
 rsource "drivers/usb/udc_vbus/Kconfig"
+rsource "drivers/hal_nxp/Kconfig"
 
 endif
 

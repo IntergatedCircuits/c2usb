@@ -14,8 +14,9 @@
 #define C2USB_HAS_NXP_HIGH_SPEED \
     (C2USB_HAS_NXP_EHCI or USB_DEVICE_CONFIG_LPCIP3511HS or C2USB_HAS_NXP_DWC3)
 
-#if C2USB_HAS_NXP_KHCI and (C2USB_HAS_NXP_EHCI or C2USB_HAS_NXP_LPCIP3511 or C2USB_HAS_NXP_DWC3)
-#include <usb.h> // the controller index, to tell KHCI apart at runtime
+#if (C2USB_HAS_NXP_KHCI or C2USB_HAS_NXP_EHCI) and                                                \
+    ((C2USB_HAS_NXP_KHCI + C2USB_HAS_NXP_EHCI + C2USB_HAS_NXP_LPCIP3511 + C2USB_HAS_NXP_DWC3) > 1)
+#include <usb.h> // the controller index, to tell KHCI and EHCI apart at runtime
 #endif
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming): the SDK's
@@ -60,12 +61,24 @@ class mcux_mac : public df::mac
   protected:
     constexpr mcux_mac(int usb_controller_index, const controller_interface& driver,
                        const std::span<uint8_t>& control_buffer)
-        : driver_(driver), index_(usb_controller_index)
+        : mac(initial_power_state()), driver_(driver), index_(usb_controller_index)
     {
         set_control_buffer(control_buffer);
     }
 
   private:
+    /// @brief  Without the Attach and Detach notifications nothing tells the MAC about VBUS, so
+    ///         it's taken as present, as on a bus-powered device. Otherwise the device would
+    ///         stay unpowered until the first bus reset, and miss a suspend before it.
+    static constexpr power::state initial_power_state()
+    {
+#if defined(USB_DEVICE_CONFIG_DETACH_ENABLE) && (USB_DEVICE_CONFIG_DETACH_ENABLE > 0U)
+        return power::state::L3_OFF;
+#else
+        return power::state::L2_SUSPEND;
+#endif
+    }
+
     void* handle_{};
     const controller_interface& driver_;
     int index_; // usb_controller_index_t
@@ -84,6 +97,13 @@ class mcux_mac : public df::mac
     void process_control_notification(usb::endpoint::address addr,
                                       const ::_usb_device_callback_message_struct& message);
     void apply_attachment();
+    /// @brief  Makes the controller report Resume on bus activity, as after its own Suspend,
+    ///         when the device is suspended.
+    void await_resume();
+    /// @brief  Makes the EHCI driver report Resume once the port leaves the suspend state.
+    void track_suspend();
+    /// @brief  Takes the current VBUS state, where the driver reports only its edges.
+    void sync_vbus_state();
 
     void set_address_early();
     void set_address_timely();
@@ -134,6 +154,21 @@ class mcux_mac : public df::mac
                       "is_khci() relies on the KHCI indexes coming first");
         // the KHCI indexes come first, from 0
         return index_ <= static_cast<int>(kUSB_ControllerKhci1);
+#endif
+    }
+
+    /// @brief  Whether the controller is an EHCI, whose driver reports Resume only after the
+    ///         suspend flag is set. Constant unless EHCI is built in along with other controllers.
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static): see above
+    [[nodiscard]] constexpr bool is_ehci() const
+    {
+#if not C2USB_HAS_NXP_EHCI
+        return false;
+#elif not(C2USB_HAS_NXP_KHCI or C2USB_HAS_NXP_LPCIP3511 or C2USB_HAS_NXP_DWC3)
+        return true;
+#else
+        return (index_ == static_cast<int>(kUSB_ControllerEhci0)) or
+               (index_ == static_cast<int>(kUSB_ControllerEhci1));
 #endif
     }
 };

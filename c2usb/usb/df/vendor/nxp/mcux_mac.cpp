@@ -175,8 +175,32 @@ void mcux_mac::init([[maybe_unused]] const speeds& speeds)
     assert(status == kStatus_USB_Success);
     // the drivers initialize the controller stopped
     running_ = false;
+    sync_vbus_state();
 
     EnableIRQ(usb_irqn(index_));
+}
+
+void mcux_mac::sync_vbus_state()
+{
+#if C2USB_HAS_NXP_EHCI and USB_DEVICE_CONFIG_DETACH_ENABLE
+    if (not is_ehci())
+    {
+        return;
+    }
+    // The EHCI driver reports Attach and Detach on VBUS edges, and at initialization only with
+    // charger detection, so the current VBUS state is taken here (before the USB IRQ is
+    // enabled, so no edge is processed meanwhile).
+    const auto* state = static_cast<const usb_device_ehci_state_struct_t*>(handle());
+    const bool vbus = (state->registerBase->OTGSC & USBHS_OTGSC_BSV_MASK) != 0U;
+    if (vbus and (power_state() == power::state::L3_OFF))
+    {
+        set_power_state(power::state::L2_SUSPEND);
+    }
+    else if (not vbus and (power_state() != power::state::L3_OFF))
+    {
+        set_power_state(power::state::L3_OFF);
+    }
+#endif
 }
 
 void mcux_mac::deinit()
@@ -217,13 +241,23 @@ void mcux_mac::apply_attachment()
         // no change since the last ISR run, or close() and open() both before it could run
         return;
     }
+    if (attach)
+    {
+        // A new connection starts in the default state: address 0, and no endpoint enabled
+        // until the host resets the device. This also clears the KHCI driver's reset flag,
+        // which a reset ignored while stopped (see process_bus_reset()) leaves set, and which
+        // makes the driver refuse every transfer.
+        driver_.device_control(handle(), kUSB_DeviceControlSetDefaultStatus);
+    }
     [[maybe_unused]] auto status =
         driver_.device_control(handle(), attach ? kUSB_DeviceControlRun : kUSB_DeviceControlStop);
     assert(status == kStatus_USB_Success);
     running_ = attach;
     if (attach)
     {
-        // the host resets the device once it sees the pull-up
+        // The host resets the device once it sees the pull-up. Until then, the device stays
+        // suspended, unless the bus is active.
+        await_resume();
         return;
     }
     // Without the pull-up the host sees a disconnect, and forgets the device. The controllers
@@ -235,6 +269,45 @@ void mcux_mac::apply_attachment()
     {
         set_power_state(power::state::L2_SUSPEND);
     }
+}
+
+void mcux_mac::await_resume()
+{
+#if C2USB_HAS_NXP_KHCI
+    if (not is_khci() or (power_state() != power::state::L2_SUSPEND))
+    {
+        return;
+    }
+    // The KHCI driver reports Resume only after its own Suspend: it enables the resume
+    // interrupt in the suspend interrupt, and its default state enables the suspend interrupt
+    // only. A device that becomes suspended otherwise (detached, or just started) wouldn't
+    // notice a bus that is active from the start (the host didn't see a short detach), so
+    // the controller is put in the state of the driver's suspend interrupt handler.
+    static USB_Type* const bases[] = USB_BASE_PTRS;
+    USB_Type* const base = bases[static_cast<unsigned>(index_)];
+    base->INTEN |= USB_INTEN_RESUMEEN_MASK;
+    base->USBTRC0 |= USB_USBTRC0_USBRESMEN_MASK;
+    base->USBCTRL |= USB_USBCTRL_SUSP_MASK;
+    base->INTEN &= static_cast<uint8_t>(~USB_INTEN_SLEEPEN_MASK);
+    // the driver clears these by writing the same masks
+    base->ISTAT = USB_INTEN_SLEEPEN_MASK;
+    base->ISTAT = USB_INTEN_RESUMEEN_MASK;
+#endif
+}
+
+void mcux_mac::track_suspend()
+{
+#if C2USB_HAS_NXP_EHCI
+    if (not is_ehci())
+    {
+        return;
+    }
+    // The EHCI driver reports Resume only after kUSB_DeviceControlSuspend, which powers down
+    // the PHY for the application's low power mode, and leaves powering it up again to the
+    // application. The mcux_mac keeps the PHY running, as on the other controllers, and only
+    // sets the flag that makes the driver report the port leaving suspend.
+    static_cast<usb_device_ehci_state_struct_t*>(handle())->isSuspending = 1U;
+#endif
 }
 
 usb::result mcux_mac::signal_remote_wakeup()
@@ -583,7 +656,8 @@ void mcux_mac::process_bus_reset()
         return;
     }
     // Processed while unpowered too: only KHCI and IP3511 report Attach, and only on a VBUS
-    // edge, so a device that boots with VBUS present is powered by the reset.
+    // edge, so a device that boots with VBUS present is powered by the reset. (Without the
+    // Attach and Detach notifications the device starts powered, see initial_power_state().)
     if (power_state() == power::state::L3_OFF)
     {
         // L3_OFF -> L2_SUSPEND -> L0_ON, as a VBUS arrival followed by a reset
@@ -606,6 +680,7 @@ void mcux_mac::process_bus_state([[maybe_unused]] uint8_t code)
     {
 #if (defined(USB_DEVICE_CONFIG_LOW_POWER_MODE) && (USB_DEVICE_CONFIG_LOW_POWER_MODE > 0U))
     case kUSB_DeviceNotifySuspend:
+        track_suspend();
         set_power_state(power::state::L2_SUSPEND);
         break;
     case kUSB_DeviceNotifyResume:
@@ -665,8 +740,12 @@ void mcux_mac::process_notification(const _usb_device_callback_message_struct& m
     case kUSB_DeviceNotifyError:
         break;
 #endif
+#if ((USB_STACK_VERSION_MAJOR << 16U) | (USB_STACK_VERSION_MINOR << 8U) |                         \
+     USB_STACK_VERSION_BUGFIX) >= 0x020C02U
+    // since USB stack 2.12.2 (Zephyr's hal_nxp may have an older one)
     case kUSB_DeviceNotifyNoop:
         break;
+#endif
     default:
         process_ep_notification(message);
         break;

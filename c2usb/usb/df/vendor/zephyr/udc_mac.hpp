@@ -15,6 +15,18 @@ namespace usb::df::zephyr
 {
 /// @brief  The udc_mac implements the MAC interface to the Zephyr next USB device stack.
 ///         All MAC instances are serviced by a single c2usb thread.
+///
+///         The flow of events:
+///         1. The UDC driver reports its events in its own context (ISR or driver thread) to
+///            post_event(), which only records them: the completed transfers and the resets
+///            in the transfer FIFO, the bus levels in the event group.
+///         2. The c2usb thread (worker()) wakes up on the event group, and processes the
+///            events of each MAC: the bus levels, the SOF, then the FIFO in its order.
+///         3. The FIFO entries are dispatched to the control endpoint's stage handling, or
+///            to the data endpoints' transfer completion callbacks.
+///         Endpoint calls (ep_send(), ep_receive(), ep_cancel(), ep_change_stall()) may come
+///         from any thread, everything else runs in the c2usb thread, except the lifecycle
+///         calls (init(), deinit(), set_attached()) from the application.
 class udc_mac : public df::mac
 {
   public:
@@ -28,12 +40,22 @@ class udc_mac : public df::mac
         };
     }
 
+    /// @brief  Creates the MAC of a UDC driver instance.
+    /// @param  dev: the UDC driver device
+    /// @param  ctrl_ep_buf_size: the size of the control transfer buffer, allocated from the
+    ///         UDC buffer pool. Only used when the UDC driver manages the control transfer
+    ///         stages (Zephyr without udc_data::setup_valid). Otherwise it is IGNORED: c2usb
+    ///         runs the stages with its own SETUP and status buffers, and the control buffer
+    ///         takes what remains of CONFIG_UDC_BUF_POOL_SIZE after those and a reserve.
+    /// @param  power_state: the initial power state, by default derived from the VBUS sensing
+    ///         capabilities of the driver
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size);
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state power_state);
     ~udc_mac() override;
 
     [[nodiscard]] const ::device* driver_device() const { return dev_; }
 
+    /// @brief  The c2usb thread's entry point, serving all MACs.
     static void worker(void* p1, void* p2, void* p3);
 
   private:
@@ -85,6 +107,8 @@ class udc_mac : public df::mac
     usb::df::ep_flags busy_flags_;
     // set when the endpoint is opened, cleared first when it's closed, checked after the claim
     usb::df::ep_flags open_flags_;
+    // the control buffer's memory; when c2usb runs the control stages, also the data stage's
+    // buffer, along with the SETUP and status stage buffers (all three kept for the lifetime)
     ::net_buf* ctrl_buf_{};
     ::net_buf* setup_buf_{};
     ::net_buf* status_buf_{};
@@ -96,10 +120,20 @@ class udc_mac : public df::mac
     uint8_t pending_resets_{}; // the reset kinds at the marker, guarded by fifo_lock_
     uint8_t slot_{};           // the index of this MAC's bit group in the event group
 
-    static int dispatch_event(const ::device* dev, const ::udc_event* event);
-    int post_event(const ::udc_event& event);
+    // construction and teardown
     void register_slot(usb::power::state power_state);
     void unregister_slot();
+
+    // lifecycle, called by the application
+    void init(const usb::speeds& speeds) override;
+    void deinit() override;
+    bool set_attached(bool attached) override;
+
+    // UDC driver events, in the driver's context (ISR or driver thread)
+    static int dispatch_event(const ::device* dev, const ::udc_event* event);
+    int post_event(const ::udc_event& event);
+
+    // the event group and the transfer FIFO, shared by the driver's and the c2usb thread
     void post_bus_levels(uint32_t levels, uint32_t mask, bool notify = true);
     void mark_reset(uint8_t kind);
     int push_ep_event(::net_buf* buf);
@@ -109,55 +143,66 @@ class udc_mac : public df::mac
     void discard_ep_events();
     void discard_ep_event(::net_buf* buf);
 
+    // the c2usb thread's processing of the events
     void process_events(uint32_t events);
     /// @brief  Processes the transfers and resets of the FIFO, in their order.
     /// @return true if a reset was processed, after which the bus levels must be applied
     bool process_ordered_events();
-    void process_resets(uint8_t resets);
-    void apply_bus_levels();
+    void process_ep_event(::net_buf* buf);
 
-    int enqueue(::net_buf* buf);
-    void ctrl_setup();
-    void ctrl_status(usb::direction dir);
-    void ctrl_stall(::net_buf* buf, usb::direction dir);
-    bool set_attached(bool attached) override;
+    // bus and power state
+    void apply_bus_levels();
     /// @brief  Enables or disables the controller as active() and the power state require.
     ///         Only the c2usb thread changes the attachment, so the decision is never stale.
     void update_attachment();
     void enable();
     void disable();
+    void process_resets(uint8_t resets);
+
+    // control endpoint: the stages of a control transfer
+    // The `next` parameters are the buffers of the following stage that the UDC driver hands
+    // over with the SETUP packet, when it manages the stages. They are nullptr when c2usb runs
+    // the stages with its own buffers.
+    void process_ctrl_ep_event(::net_buf* buf);
+    void ctrl_setup_received(::net_buf* buf);
+    ::net_buf* take_driver_stage_buf(::net_buf* setup);
+    static ::net_buf* move_data_out(::net_buf* buf, usb::df::transfer t);
+    void ctrl_start_data_out(::net_buf* next, const usb::df::transfer& rx);
+    void ctrl_data_out_received(::net_buf* next, const usb::df::transfer& received);
+    void ctrl_start_data_in(::net_buf* next, const usb::df::transfer& reply);
+    void ctrl_start_status_in(::net_buf* next);
+    void ctrl_stage_failed(::net_buf* buf);
+    void ctrl_stall(::net_buf* next, usb::direction dir);
+    void ctrl_abort_data_in();
+    int ctrl_enqueue(::net_buf* buf);
+    // only when c2usb runs the stages
+    void ctrl_queue_setup();
+    void ctrl_queue_status(usb::direction dir);
+    ::net_buf* ctrl_prepare_data_buf(usb::direction dir, const usb::df::transfer& t);
+    void control_complete(const message& msg, bool success) override;
+
+    // data endpoints
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;
-
-    void init(const usb::speeds& speeds) override;
-    void deinit() override;
-    usb::result signal_remote_wakeup() override;
-    [[nodiscard]] usb::speed speed() const override;
-    [[nodiscard]] uint16_t control_ep_max_packet_size(usb::speed speed) const override;
-
-    static ::net_buf* move_data_out(::net_buf* buf, usb::df::transfer t);
-    void process_ctrl_ep_event(::net_buf* buf, const ::udc_buf_info& info);
-    void process_ctrl_ep(::net_buf* buf, const ::udc_buf_info& info);
-    void process_ep_event(::net_buf* buf);
-    void complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome result);
-
-    usb::result abort_ep_transfers(endpoint::address addr);
-
-    usb::result ep_set_stall(endpoint::address addr);
-    usb::result ep_clear_stall(endpoint::address addr);
-    usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
-    usb::result ep_submit(const usb::df::transfer& xfer, usb::direction dir);
-
     usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
+    usb::result ep_close(usb::df::ep_handle& eph) override;
     usb::result ep_send(const usb::df::transfer& xfer) override;
     usb::result ep_receive(const usb::df::transfer& xfer) override;
-    usb::result ep_close(usb::df::ep_handle& eph) override;
+    usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
+    usb::result ep_submit(const usb::df::transfer& xfer, usb::direction dir);
+    void complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome result);
     usb::result ep_cancel(usb::df::ep_handle eph) override;
+    usb::result abort_ep_transfers(endpoint::address addr);
     [[nodiscard]] bool ep_is_stalled(usb::df::ep_handle eph) const override;
     usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
+    usb::result ep_set_stall(endpoint::address addr);
+    usb::result ep_clear_stall(endpoint::address addr);
 
+    // device properties and requests
+    [[nodiscard]] usb::speed speed() const override;
+    [[nodiscard]] uint16_t control_ep_max_packet_size(usb::speed speed) const override;
+    usb::result signal_remote_wakeup() override;
     bool setup_test_mode(uint8_t mode_selector) override;
-    void control_complete(const message& msg, bool success) override;
 };
 
 } // namespace usb::df::zephyr

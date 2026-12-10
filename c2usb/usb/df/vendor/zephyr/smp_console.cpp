@@ -75,14 +75,14 @@ void smp_console::set_active(bool active)
     LOG_DBG("active? %d", active);
     if (active)
     {
-        tx_buffer_.reset();
+        tx_buffer_.discard();
         reset_rx();
         receive_data(rx_buffer_);
     }
     else
     {
         tx_signal_.release();
-        tx_buffer_.reset();
+        tx_buffer_.discard();
         reset_rx();
     }
 }

@@ -9,74 +9,109 @@
 
 namespace usb
 {
-std::optional<std::span<const uint8_t>> serial_tx_buffer::write(const uint8_t* data, size_t* length)
+void serial_tx_buffer::stop_consume(bool sent)
 {
-    size_type idx{};
-    size_type pos{pos_[idx].load()};
-    size_type new_pos;  // NOLINT(*-init-variables)
-    size_type writable; // NOLINT(*-init-variables)
-    do                  // NOLINT(*-avoid-do-while)
-    {
-        while ((pos & CONSUMING_FLAG) != 0)
+    modify(
+        [sent](state& st)
         {
-            idx = size_type{1} - idx;
-            pos = pos_[idx].load();
-        }
-        new_pos = pos;
-        writable = std::min(size() - pos, *length);
-        if (writable == 0)
-        {
-            break;
-        }
-        std::copy_n(data, writable, &buffer_of(idx)[new_pos]);
-        new_pos += writable;
-    } while (not pos_[idx].compare_exchange_weak(pos, new_pos));
-
-    *length = writable;
-    if ((writable > 0) and (pos_[size_type{1} - idx].load() == 0) and
-        pos_[idx].compare_exchange_strong(new_pos, new_pos | CONSUMING_FLAG))
-    {
-        return std::span<const uint8_t>{buffer_of(idx), new_pos};
-    }
-    return std::nullopt;
+            if (st.consuming == 0)
+            {
+                return false;
+            }
+            st.consuming = 0;
+            if (sent)
+            {
+                st.pop_front();
+            }
+            return true;
+        });
 }
 
-void serial_tx_buffer::cancel_consume(const std::span<const uint8_t>& data)
+std::optional<std::span<const uint8_t>> serial_tx_buffer::write(const uint8_t* data, size_t* length)
 {
-    size_type idx = data.data() >= buffer_of(1) ? 1 : 0;
-    size_type pos = static_cast<size_type>(data.data() - buffer_of(idx)) + data.size();
-    pos |= CONSUMING_FLAG;
-    if (!pos_[idx].compare_exchange_strong(pos, pos & ~CONSUMING_FLAG))
+    size_type written{};
+    auto [prev, next] = modify(
+        [&](state& st)
+        {
+            const bool idle = st.consuming == 0;
+            // append to the front only while it isn't started and nothing is queued behind it
+            const bool to_front = idle and (st.back_length == 0) and (st.front_length < size());
+            const size_type pos = to_front ? st.front_length : st.back_length;
+            written = std::min(size() - pos, *length);
+            // the copy lands past the published data, and outside of the span in flight,
+            // so it's harmless when the update is retried
+            std::copy_n(data, written, &buffer_of(to_front ? st.front : (st.front ^ 1U))[pos]);
+            if (to_front)
+            {
+                st.front_length = static_cast<uint32_t>(pos + written);
+            }
+            else
+            {
+                st.back_length = static_cast<uint32_t>(pos + written);
+            }
+            // with no transfer in flight, the producer starts the front side,
+            // even if nothing fit in (when a cancelled transfer left both sides full)
+            st.consuming = (idle and (st.front_length == 0)) ? 0 : 1;
+            return (written != 0) or (idle and (st.consuming != 0));
+        });
+    *length = written;
+    if ((prev.consuming == 0) and (next.consuming != 0))
     {
-        assert(false);
+        return front_data(next);
     }
+    // the consumer starts the queued data when the front completes
+    return std::nullopt;
 }
 
 std::optional<std::span<const uint8_t>>
 serial_tx_buffer::advance(const std::span<const uint8_t>& data, bool needs_zlp)
 {
-    size_type idx = data.data() >= buffer_of(1) ? 1 : 0;
-    size_type pos = static_cast<size_type>(data.data() - buffer_of(idx)) + data.size();
-    size_type other_idx = size_type{1} - idx;
-    size_type new_pos = pos_[other_idx].load();
-    if (needs_zlp and (new_pos == 0))
+    bool zlp = false;
+    auto [prev, next] = modify(
+        [&](state& st)
+        {
+            if (st.consuming == 0)
+            {
+                // no transfer in flight, nothing to complete
+                return false;
+            }
+            if (needs_zlp and not data.empty() and (st.back_length == 0))
+            {
+                // keep the front side consumed until the ZLP completes,
+                // data written meanwhile is started after it
+                zlp = true;
+                return false;
+            }
+            st.pop_front();
+            st.consuming = (st.front_length != 0) ? 1 : 0;
+            return true;
+        });
+    assert(prev.consuming != 0);
+    if (zlp)
     {
         return data.subspan(data.size());
     }
-
-    pos |= CONSUMING_FLAG;
-    [[maybe_unused]] bool success = pos_[idx].compare_exchange_strong(pos, 0);
-    assert(success);
-    if (new_pos > 0)
+    if (next.consuming != 0)
     {
-        assert((new_pos & CONSUMING_FLAG) == 0);
-        if (pos_[other_idx].compare_exchange_strong(new_pos, new_pos | CONSUMING_FLAG))
-        {
-            return std::span<const uint8_t>{buffer_of(other_idx), new_pos};
-        }
-        assert(false);
+        return front_data(next);
     }
     return std::nullopt;
+}
+
+void serial_rx_buffer::discard()
+{
+    consume_pos_.store(0);
+    for (auto& pos : produce_pos_)
+    {
+        // an armed side stays armed, the data published after it is loaded is kept
+        for (size_type produced = pos.load(); produced != ARMED;)
+        {
+            if (pos.compare_exchange_weak(produced, 0))
+            {
+                break;
+            }
+        }
+    }
 }
 
 serial_rx_buffer::size_type serial_rx_buffer::read(uint8_t* data, size_type length)
@@ -84,11 +119,11 @@ serial_rx_buffer::size_type serial_rx_buffer::read(uint8_t* data, size_type leng
     auto consume_pos = consume_pos_.load();
     size_type consume_idx = consume_pos >= size() ? 1 : 0;
     auto produce_pos = produce_pos_[consume_idx].load();
-    if (produce_pos == 0)
+    if (not has_data(produce_pos))
     {
         consume_idx = size_type{1} - consume_idx;
         produce_pos = produce_pos_[consume_idx].load();
-        if (produce_pos == 0)
+        if (not has_data(produce_pos))
         {
             return 0;
         }
@@ -106,26 +141,6 @@ serial_rx_buffer::size_type serial_rx_buffer::read(uint8_t* data, size_type leng
     }
     consume_pos_.store(consume_pos);
     return readable;
-}
-
-std::span<uint8_t> serial_rx_buffer::empty_side()
-{
-    for (size_type i = 0; i < 2; ++i)
-    {
-        if (produce_pos_[i].load() == 0)
-        {
-            return {buffer_of(i), size()};
-        }
-    }
-    return {};
-}
-
-bool serial_rx_buffer::set_produced(const std::span<uint8_t>& data)
-{
-    auto offset = static_cast<size_type>(data.data() - buffer());
-    size_type produce_idx = offset >= size() ? 1 : 0;
-    produce_pos_[produce_idx].store(offset + data.size());
-    return produce_pos_[size_type{1} - produce_idx].load() == 0;
 }
 
 } // namespace usb

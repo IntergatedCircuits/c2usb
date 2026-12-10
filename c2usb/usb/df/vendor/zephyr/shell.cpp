@@ -61,8 +61,8 @@ void shell::change_active(bool active)
     else if (::shell_ready(c2usb_shell_handle()))
     {
         ::k_sem_take(&c2usb_shell_handle()->ctx->lock_sem, K_FOREVER);
-        tx_buffer_.reset();
-        rx_buffer_.reset();
+        tx_buffer_.discard();
+        rx_buffer_.discard();
         ::shell_stop(c2usb_shell_handle());
         ::k_sem_give(&c2usb_shell_handle()->ctx->lock_sem);
     }
@@ -207,9 +207,10 @@ int shell::shell_tp_read(const struct shell_transport* transport, void* data, si
 void shell::receive_buffer_data()
 {
     auto read_to = rx_buffer_.empty_side();
-    if (!read_to.empty())
+    if (not read_to.empty() and (receive_data(read_to) != usb::result::ok))
     {
-        receive_data(read_to);
+        // e.g. the other side is in flight, or the endpoint is closed
+        rx_buffer_.release(read_to);
     }
 }
 
@@ -250,7 +251,7 @@ serial_rx_buffer::size_type shell::rx_buffer::read(uint8_t* data, size_type leng
 
         // current side is empty, and restored byte is present
         if (auto& restored_byte = restored_bytes_[1 - consume_idx];
-            (produce_pos == 0) and (restored_byte != 0))
+            not has_data(produce_pos) and (restored_byte != 0))
         {
             *data = restored_byte;
             restored_byte = 0;

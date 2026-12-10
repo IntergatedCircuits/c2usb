@@ -10,6 +10,7 @@ target_sources(${PROJECT_NAME}-test
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/bluetooth/hid_over_gatt_sci.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/class/cdc_ncm_ntb.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/config.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/serial_buffer.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/speeds.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/standard/descriptor_set.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/version.test.cpp
@@ -18,10 +19,12 @@ target_include_directories(${PROJECT_NAME}-test
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
+find_package(Threads REQUIRED)
 target_link_libraries(${PROJECT_NAME}-test
     PRIVATE
         ${PROJECT_NAME}
         ut
+        Threads::Threads
 )
 add_test(NAME ${PROJECT_NAME}-test COMMAND ${PROJECT_NAME}-test)
 

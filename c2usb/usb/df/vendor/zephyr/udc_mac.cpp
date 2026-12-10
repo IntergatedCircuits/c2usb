@@ -238,7 +238,7 @@ udc_mac::~udc_mac()
     unregister_slot();
 }
 
-void udc_mac::register_slot(usb::power::state power_state)
+inline void udc_mac::register_slot(usb::power::state power_state)
 {
     for (size_t slot = 0; slot < mac_slots.size(); ++slot)
     {
@@ -260,7 +260,7 @@ void udc_mac::register_slot(usb::power::state power_state)
     assert(false); // increase MAX_SLOTS if this really ever occurs
 }
 
-void udc_mac::unregister_slot()
+inline void udc_mac::unregister_slot()
 {
     events().clear((evt::LEVELS | evt::DETACHED | evt::EDGES) << slot_shift());
     udc_mac* expected = this;
@@ -411,7 +411,7 @@ void udc_mac::mark_reset(uint8_t kind)
     std::ignore = events().set(evt::EP << slot_shift());
 }
 
-int udc_mac::push_ep_event(::net_buf* buf)
+inline int udc_mac::push_ep_event(::net_buf* buf)
 {
     bool linked = false;
     {
@@ -450,7 +450,7 @@ int udc_mac::push_ep_event(::net_buf* buf)
     return (node != nullptr) ? to_buf(node) : nullptr;
 }
 
-size_t udc_mac::take_ep_events(endpoint::address addr, ::zephyr::slist& dest)
+inline size_t udc_mac::take_ep_events(endpoint::address addr, ::zephyr::slist& dest)
 {
     const ::zephyr::critical_section cs{fifo_lock_};
     return ep_fifo_.splice_if(
@@ -458,7 +458,7 @@ size_t udc_mac::take_ep_events(endpoint::address addr, ::zephyr::slist& dest)
         { return (&node != &reset_marker_) and (udc_get_buf_info(to_buf(&node))->ep == addr); });
 }
 
-bool udc_mac::is_ep_event_pending(::net_buf* buf)
+inline bool udc_mac::is_ep_event_pending(::net_buf* buf)
 {
     const ::zephyr::critical_section cs{fifo_lock_};
     return ep_fifo_.contains(buf->node);
@@ -708,7 +708,7 @@ void udc_mac::disable()
     assert(ret == 0 and "Failed to disable UDC");
 }
 
-void udc_mac::process_resets(uint8_t resets)
+inline void udc_mac::process_resets(uint8_t resets)
 {
     if ((resets & reset_kind::POWER_LOSS) != 0)
     {
@@ -747,7 +747,7 @@ void udc_mac::process_resets(uint8_t resets)
 //   A failed stage: ctrl_stage_failed(). A rejected request: ctrl_stall().
 //------------------------------------------------------------------------------------------------
 
-void udc_mac::process_ctrl_ep_event(::net_buf* buf)
+inline void udc_mac::process_ctrl_ep_event(::net_buf* buf)
 {
     const auto& info = *udc_get_buf_info(buf);
     const direction dir = endpoint::address(info.ep).direction();
@@ -791,7 +791,7 @@ void udc_mac::process_ctrl_ep_event(::net_buf* buf)
     ctrl_stage_failed(buf);
 }
 
-void udc_mac::ctrl_setup_received(::net_buf* buf)
+inline void udc_mac::ctrl_setup_received(::net_buf* buf)
 {
     assert(udc_get_buf_info(buf)->ep == USB_CONTROL_EP_OUT);
     // the UDC driver might send a new setup packet without having processed or cleaned up
@@ -917,7 +917,7 @@ void udc_mac::ctrl_setup_received(::net_buf* buf)
 }
 
 /// @param  rx: the span of the control buffer to receive into
-void udc_mac::ctrl_start_data_out(::net_buf* next, const usb::df::transfer& rx)
+inline void udc_mac::ctrl_start_data_out(::net_buf* next, const usb::df::transfer& rx)
 {
     if constexpr (UDC_MANAGED_CTRL)
     {
@@ -946,7 +946,7 @@ void udc_mac::ctrl_data_out_received(::net_buf* next, const usb::df::transfer& r
     }
 }
 
-void udc_mac::ctrl_start_data_in(::net_buf* next, const usb::df::transfer& reply)
+inline void udc_mac::ctrl_start_data_in(::net_buf* next, const usb::df::transfer& reply)
 {
     if constexpr (UDC_MANAGED_CTRL)
     {
@@ -983,7 +983,7 @@ void udc_mac::ctrl_start_status_in(::net_buf* next)
     }
 }
 
-void udc_mac::ctrl_stage_failed(::net_buf* buf)
+inline void udc_mac::ctrl_stage_failed(::net_buf* buf)
 {
     const auto& info = *udc_get_buf_info(buf);
     LOG_WRN("CTRL EP %x (stage %d) error: %d", info.ep,
@@ -1206,7 +1206,7 @@ usb::result udc_mac::ep_transfer(const transfer& xfer, usb::direction dir)
     return result;
 }
 
-usb::result udc_mac::ep_submit(const transfer& xfer, usb::direction dir)
+inline usb::result udc_mac::ep_submit(const transfer& xfer, usb::direction dir)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
     // Each transfer has its own buffer, so nothing that a sender uses can be freed under it by
@@ -1329,7 +1329,7 @@ usb::result udc_mac::ep_set_stall(endpoint::address addr)
     return usb::result(ret);
 }
 
-usb::result udc_mac::ep_clear_stall(endpoint::address addr)
+inline usb::result udc_mac::ep_clear_stall(endpoint::address addr)
 {
     auto ret = udc_ep_clear_halt(dev_, addr);
     if (ret == 0)

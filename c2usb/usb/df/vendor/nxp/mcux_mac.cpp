@@ -180,7 +180,7 @@ void mcux_mac::init([[maybe_unused]] const speeds& speeds)
     EnableIRQ(usb_irqn(index_));
 }
 
-void mcux_mac::sync_vbus_state()
+inline void mcux_mac::sync_vbus_state()
 {
 #if C2USB_HAS_NXP_EHCI and USB_DEVICE_CONFIG_DETACH_ENABLE
     if (not is_ehci())
@@ -271,7 +271,7 @@ void mcux_mac::apply_attachment()
     }
 }
 
-void mcux_mac::await_resume()
+inline void mcux_mac::await_resume()
 {
 #if C2USB_HAS_NXP_KHCI
     if (not is_khci() or (power_state() != power::state::L2_SUSPEND))
@@ -295,7 +295,7 @@ void mcux_mac::await_resume()
 #endif
 }
 
-void mcux_mac::track_suspend()
+inline void mcux_mac::track_suspend()
 {
 #if C2USB_HAS_NXP_EHCI
     if (not is_ehci())
@@ -315,14 +315,14 @@ usb::result mcux_mac::signal_remote_wakeup()
     return to_result(driver_.device_control(handle(), kUSB_DeviceControlResume));
 }
 
-void mcux_mac::set_address_early()
+inline void mcux_mac::set_address_early()
 {
     [[maybe_unused]] auto status = driver_.device_control(
         handle(), kUSB_DeviceControlPreSetDeviceAddress, &request().wValue.low_byte());
     // status may be error if the device doesn't support early address setting
 }
 
-void mcux_mac::set_address_timely()
+inline void mcux_mac::set_address_timely()
 {
     [[maybe_unused]] auto status = driver_.device_control(
         handle(), kUSB_DeviceControlSetDeviceAddress, &request().wValue.low_byte());
@@ -541,7 +541,7 @@ void mcux_mac::control_complete([[maybe_unused]] const message& msg, bool succes
 #endif
 }
 
-void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct& message)
+inline void mcux_mac::process_ep_notification(const _usb_device_callback_message_struct& message)
 {
     const endpoint::address addr{static_cast<uint8_t>(message.code)};
     const bool cancelled = (message.length == USB_CANCELLED_TRANSFER_LENGTH);
@@ -668,7 +668,7 @@ void mcux_mac::process_bus_reset()
     control_ep_open();
 }
 
-void mcux_mac::process_bus_state([[maybe_unused]] uint8_t code)
+inline void mcux_mac::process_bus_state([[maybe_unused]] uint8_t code)
 {
     // Ignored while the controller is stopped, and while unpowered, as there's no transition
     // out of L3_OFF for them.

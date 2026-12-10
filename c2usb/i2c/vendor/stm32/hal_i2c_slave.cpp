@@ -95,7 +95,7 @@ void hal_i2c_slave::er_irq_handler()
     HAL_I2C_ER_IRQHandler(hi2c_);
 }
 
-void hal_i2c_slave::set_slave_address(i2c::address slave_addr)
+inline void hal_i2c_slave::set_slave_address(i2c::address slave_addr)
 {
     auto& init = hi2c_->Init;
     if (slave_addr.is_10bit())
@@ -148,7 +148,7 @@ void hal_i2c_slave::send_dummy()
                                   I2C_NEXT_FRAME);
 }
 
-void hal_i2c_slave::set_parts(size_t first_size, const std::span<const uint8_t>& second)
+inline void hal_i2c_slave::set_parts(size_t first_size, const std::span<const uint8_t>& second)
 {
     first_size_ = first_size;
     second_size_ = second.size();

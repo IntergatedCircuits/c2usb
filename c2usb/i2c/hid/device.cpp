@@ -155,7 +155,7 @@ bool device::get_report(session& sess, report::selector select)
     return true;
 }
 
-bool device::get_command(const std::span<const uint8_t>& command_data)
+inline bool device::get_command(const std::span<const uint8_t>& command_data)
 {
     const auto& cmd = *c2usb::std_layout_cast<const command_view*>(command_data.data());
     auto cmd_size = cmd.size();
@@ -199,7 +199,7 @@ bool device::get_command(const std::span<const uint8_t>& command_data)
     }
 }
 
-void device::send_short_data(uint16_t value)
+inline void device::send_short_data(uint16_t value)
 {
     short_data& data = *get_buffer<short_data>();
 
@@ -209,7 +209,7 @@ void device::send_short_data(uint16_t value)
     slave().send(&data);
 }
 
-bool device::reply_request(size_t data_length)
+inline bool device::reply_request(size_t data_length)
 {
     const std::span<const uint8_t> data{buffer_.data(), data_length};
     uint16_t reg = get_u16(data.data());
@@ -318,7 +318,7 @@ c2usb::result device::cancel_report_send(session& sess)
     return c2usb::result::ok;
 }
 
-bool device::get_input()
+inline bool device::get_input()
 {
     // send the next report from the queue, unless it's being cancelled
     std::span<const uint8_t> input_data{};
@@ -361,7 +361,7 @@ bool device::on_start(i2c::direction dir, size_t data_length)
     return (dir == i2c::direction::READ) and reply_request(data_length);
 }
 
-void device::set_power(bool powered)
+inline void device::set_power(bool powered)
 {
     if (powered_ != powered)
     {
@@ -399,7 +399,7 @@ bool device::set_report(report::type type, const std::span<const uint8_t>& data)
     return true;
 }
 
-bool device::set_command(const std::span<const uint8_t>& command_data)
+inline bool device::set_command(const std::span<const uint8_t>& command_data)
 {
     const auto& cmd = *c2usb::std_layout_cast<const command_view*>(command_data.data());
     auto cmd_size = cmd.size();
@@ -486,7 +486,7 @@ bool device::set_command(const std::span<const uint8_t>& command_data)
     return false;
 }
 
-void device::process_write(size_t data_length)
+inline void device::process_write(size_t data_length)
 {
     if (data_length < sizeof(uint16_t))
     {
@@ -546,7 +546,7 @@ void device::process_input_complete(size_t data_length)
     }
 }
 
-void device::process_reply_complete([[maybe_unused]] size_t data_length)
+inline void device::process_reply_complete([[maybe_unused]] size_t data_length)
 {
 #if CONFIG_C2USB_I2C_HID_FULL_COMMAND_SUPPORT
     uint16_t reg = get_u16(buffer_.data());

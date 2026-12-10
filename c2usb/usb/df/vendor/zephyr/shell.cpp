@@ -36,7 +36,7 @@ shell& shell::handle()
     return sh;
 }
 
-const ::shell_transport_api& shell::shell_tp_api()
+inline const ::shell_transport_api& shell::shell_tp_api()
 {
     static const ::shell_transport_api api = {
         .init = shell_tp_init,

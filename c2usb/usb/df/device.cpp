@@ -82,8 +82,8 @@ void device::on_control_request(message& msg)
     }
 }
 
-void device::interface_control(message& msg,
-                               void (function::*handler)(message&, const config::interface&))
+inline void device::interface_control(message& msg,
+                                      void (function::*handler)(message&, const config::interface&))
 {
     const auto config = mac_.active_config();
     const auto& ifaces = config.interfaces();
@@ -96,7 +96,7 @@ void device::interface_control(message& msg,
     return msg.reject();
 }
 
-void device::endpoint_setup_request(message& msg)
+inline void device::endpoint_setup_request(message& msg)
 {
     endpoint::address addr{msg.request().wIndex.low_byte()};
 
@@ -120,7 +120,7 @@ void device::endpoint_setup_request(message& msg)
     return msg.reject();
 }
 
-void device::set_address(message& msg) const
+inline void device::set_address(message& msg) const
 {
     if (not configured() and (msg.request().wIndex == 0) and (msg.request().wLength == 0) and
         (msg.request().wValue.low_byte() < 0x80))
@@ -210,7 +210,7 @@ bool device::set_hs_feature(message& msg)
     return false;
 }
 
-void device::device_setup_request(message& msg)
+inline void device::device_setup_request(message& msg)
 {
     using namespace standard::device;
 
@@ -258,7 +258,7 @@ void device::device_setup_request(message& msg)
     return msg.reject();
 }
 
-void device::get_string_descriptor(message& msg) const
+inline void device::get_string_descriptor(message& msg) const
 {
     istring index = msg.request().wValue.low_byte();
     if (index == 0)
@@ -328,7 +328,7 @@ void device::assign_function_istrings()
     assert(index < istr_config_base());
 }
 
-void device::get_function_string(istring index, string_message& smsg) const
+inline void device::get_function_string(istring index, string_message& smsg) const
 {
     for (speed sp : speeds())
     {
@@ -340,7 +340,7 @@ void device::get_function_string(istring index, string_message& smsg) const
     return smsg.reject();
 }
 
-void device::get_config_string(istring index, string_message& smsg) const
+inline void device::get_config_string(istring index, string_message& smsg) const
 {
     const auto ss = speeds();
     index -= istr_config_base();
@@ -353,7 +353,7 @@ void device::get_config_string(istring index, string_message& smsg) const
     return smsg.reject();
 }
 
-usb::istring device::get_config_istring(uint8_t config_index, usb::speed speed) const
+inline usb::istring device::get_config_istring(uint8_t config_index, usb::speed speed) const
 {
     const auto ss = speeds();
     istring istr_config = config_index;
@@ -435,7 +435,7 @@ void device::get_device_qualifier_descriptor(message& msg, usb::speed speed) con
     return msg.send_buffer();
 }
 
-void device::get_bos_descriptor(message& msg) const
+inline void device::get_bos_descriptor(message& msg) const
 {
     using namespace standard::descriptor;
 

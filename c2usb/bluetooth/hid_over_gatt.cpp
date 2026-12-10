@@ -364,7 +364,7 @@ const gatt::attribute* service::input_boot_attr(hid::boot::mode bm) const
 }
 #endif
 
-const gatt::attribute* service::input_report_attr(hid::report::id::type id) const
+inline const gatt::attribute* service::input_report_attr(hid::report::id::type id) const
 {
     report::selector sel{report::type::INPUT, id};
     const auto* attr = find_input_report(
@@ -698,7 +698,7 @@ void service::connection_rate_changed(const connection_rate_params* p)
 }
 #endif
 
-void service::restore_session(::bt_conn* conn)
+inline void service::restore_session(::bt_conn* conn)
 {
     // Zephyr restores the CCC values of bonded peers without calling cfg_write,
     // so a session needs to be started here, if the peer is subscribed to any input report.

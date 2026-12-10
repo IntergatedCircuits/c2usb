@@ -116,6 +116,10 @@ void function::disable(const config::interface& iface)
         line_config_ = {};
     }
     cdc::function::disable(iface);
+    if (not iface.primary())
+    {
+        data_closed();
+    }
 }
 
 void function::ep_callback(const transfer& xfer)

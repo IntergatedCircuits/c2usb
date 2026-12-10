@@ -103,3 +103,50 @@ ZTEST(c2usb_usb_device_virtual, test_shell_cdc_command_split_across_transfers)
         c2usb::device_virtual::read_until(dev, output, output_size, {}, 1, "C2USB_EDGE_MARK"),
         "Split shell command output was not received over CDC");
 }
+
+ZTEST(c2usb_usb_device_virtual, test_shell_cdc_dtr_toggle_keeps_receiving)
+{
+    auto* dev = usb::test::host::wait_for_device();
+    zassert_not_null(dev, "No USB device enumerated on virtual host");
+    zassert_true(c2usb::device_virtual::configure_cdc_shell(dev),
+                 "Failed to configure the CDC shell");
+    const auto* sh = c2usb_shell_handle();
+    for (size_t attempt = 0; attempt < 100 and not ::shell_ready(sh); ++attempt)
+    {
+        this_thread::sleep_for(1ms);
+    }
+    zassert_true(::shell_ready(sh), "Shell did not become ready");
+
+    // the shell stops and discards its buffers while its receive transfer stays pending
+    zassert_true(c2usb::device_virtual::set_cdc_line_state(dev, 0, false),
+                 "Failed to lower CDC DTR");
+    for (size_t attempt = 0; attempt < 100 and ::shell_ready(sh); ++attempt)
+    {
+        this_thread::sleep_for(1ms);
+    }
+    zassert_false(::shell_ready(sh), "Shell did not stop");
+    zassert_true(c2usb::device_virtual::set_cdc_line_state(dev, 0, true),
+                 "Failed to raise CDC DTR");
+    for (size_t attempt = 0; attempt < 100 and not ::shell_ready(sh); ++attempt)
+    {
+        this_thread::sleep_for(1ms);
+    }
+    zassert_true(::shell_ready(sh), "Shell did not restart");
+
+    // the pending receive completes into the side it was armed with
+    reset_marker_command_count();
+    zassert_equal(c2usb::device_virtual::send_text(dev, "c2usb_mark\n"), 0,
+                  "Failed to send marker command");
+    for (size_t attempt = 0; attempt < 100 and get_marker_command_count() == 0; ++attempt)
+    {
+        this_thread::sleep_for(1ms);
+    }
+    zassert_equal(get_marker_command_count(), 1,
+                  "Shell did not dispatch the command after a DTR toggle");
+
+    std::array<uint8_t, 512> output{};
+    size_t output_size{};
+    zassert_true(
+        c2usb::device_virtual::read_until(dev, output, output_size, {}, 1, "C2USB_EDGE_MARK"),
+        "Shell output was not received after a DTR toggle");
+}

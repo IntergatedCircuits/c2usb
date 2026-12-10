@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <atomic>
 #include <optional>
 #include "usb/df/class/cdc_acm.hpp"
 #include "usb/serial_buffer.hpp"
 #include <zephyr/shell/shell.h>
+#include <zephyr/work_queue.hpp>
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
 #include <zephyr/mgmt/mcumgr/transport/serial.h>
 #include <zephyr/mgmt/mcumgr/transport/smp.h>
@@ -27,6 +29,7 @@ class shell : public usb::df::cdc::acm::function
     void reset_line() override;
     void data_sent(const std::span<const uint8_t>& tx, bool needs_zlp) override;
     void data_received(const std::span<uint8_t>& rx) override;
+    void data_closed() override;
 
     void receive_buffer_data();
 
@@ -51,8 +54,13 @@ class shell : public usb::df::cdc::acm::function
     void tx_done_handler() { tp_handler(::shell_transport_evt::SHELL_TRANSPORT_EVT_TX_RDY); }
     void rx_ready_handler() { tp_handler(::shell_transport_evt::SHELL_TRANSPORT_EVT_RX_RDY); }
 
+    static void state_work_handler(::zephyr::work_delayable* work);
+    void state_work();
+
     ::shell_transport_handler_t tp_handler_{};
     void* shell_context_{};
+    ::zephyr::work_delayable state_work_{&shell::state_work_handler};
+    std::atomic<bool> active_;
     serial_tx_buffer tx_buffer_;
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
     class rx_buffer : public serial_rx_buffer

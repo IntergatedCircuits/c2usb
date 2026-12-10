@@ -71,6 +71,9 @@ class function : public cdc::function
     }
     using cdc::function::receive_data;
     virtual void data_received([[maybe_unused]] const std::span<uint8_t>& rx) {}
+    /// @brief  Called when the data endpoints are closed. The transfers in flight end there,
+    ///         without a data_sent() or data_received() call, so their buffers can be reused.
+    virtual void data_closed() {}
 
   private:
     using capabilities = usb::cdc::descriptor::abstract_control_management::capabilities;

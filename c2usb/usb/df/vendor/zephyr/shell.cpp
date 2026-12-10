@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -50,21 +51,62 @@ inline const ::shell_transport_api& shell::shell_tp_api()
 
 void shell::change_active(bool active)
 {
+    // called from the USB thread, which must not block on the shell lock
+    active_.store(active);
     if (active)
     {
         receive_buffer_data();
-        if (!::shell_ready(c2usb_shell_handle()))
+    }
+    else
+    {
+        // unblock a shell thread waiting for TX space, its writes are dropped from now on
+        tx_done_handler();
+    }
+    state_work_.reschedule(std::chrono::seconds(0));
+}
+
+void shell::state_work_handler([[maybe_unused]] ::zephyr::work_delayable* work)
+{
+    assert(work == &handle().state_work_);
+    handle().state_work();
+}
+
+void shell::state_work()
+{
+    constexpr auto retry_delay = std::chrono::milliseconds(10);
+    const auto* sh = c2usb_shell_handle();
+    int ret = 0;
+
+    if (active_.load())
+    {
+        if (not ::shell_ready(sh))
         {
-            ::shell_start(c2usb_shell_handle());
+            ret = ::shell_start(sh);
         }
     }
-    else if (::shell_ready(c2usb_shell_handle()))
+    else if (::shell_ready(sh))
     {
-        ::k_sem_take(&c2usb_shell_handle()->ctx->lock_sem, K_FOREVER);
-        tx_buffer_.discard();
-        rx_buffer_.discard();
-        ::shell_stop(c2usb_shell_handle());
-        ::k_sem_give(&c2usb_shell_handle()->ctx->lock_sem);
+        // shell_stop() takes the lock itself on newer Zephyr versions,
+        // so the buffers are discarded in a separate critical section
+        if (::k_sem_take(&sh->ctx->lock_sem, ::zephyr::to_timeout(retry_delay)) != 0)
+        {
+            ret = -EBUSY;
+        }
+        else
+        {
+            if (not active_.load())
+            {
+                // the transfers in flight keep their buffer sides
+                tx_buffer_.discard();
+                rx_buffer_.discard();
+            }
+            ::k_sem_give(&sh->ctx->lock_sem);
+            ret = ::shell_stop(sh);
+        }
+    }
+    if (ret == -EBUSY)
+    {
+        state_work_.reschedule(retry_delay);
     }
 }
 
@@ -79,6 +121,13 @@ void shell::set_line(const line_config& old_cfg, const line_config& new_cfg)
 void shell::reset_line()
 {
     change_active(false);
+}
+
+void shell::data_closed()
+{
+    // the buffer sides held by the transfers in flight are released here
+    tx_buffer_.abort_consume();
+    rx_buffer_.release_armed();
 }
 
 shell::shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer)
@@ -113,6 +162,7 @@ shell::shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_b
 
 shell::~shell()
 {
+    state_work_.cancel();
     ::shell_uninit(c2usb_shell_handle(), nullptr);
 }
 
@@ -151,7 +201,7 @@ int shell::shell_tp_write(const ::shell_transport* transport, const void* data, 
     assert(length);
     *cnt = length;
 
-    if (not self->get_line_config().data_terminal_ready())
+    if (not self->active_.load())
     {
         // drop data while the pipe is not ready
         self->tx_done_handler();
@@ -233,12 +283,9 @@ void shell::data_received(const std::span<uint8_t>& rx)
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
 bool shell::rx_buffer::set_produced(const std::span<uint8_t>& data, uint8_t restored_byte)
 {
-    const size_t produce_idx =
-        ((data.data() - buffer()) >= static_cast<std::intptr_t>(size())) ? 1 : 0;
-    produce_pos_[produce_idx].store(data.data() - buffer() + data.size());
-    restored_bytes_[produce_idx] = restored_byte;
-    // return true if the other side is free
-    return produce_pos_[1 - produce_idx].load() == 0;
+    // stored before the data is published, which makes it visible to the reader
+    restored_bytes_[side_of(data)] = restored_byte;
+    return serial_rx_buffer::set_produced(data);
 }
 
 serial_rx_buffer::size_type shell::rx_buffer::read(uint8_t* data, size_type length, bool restore)

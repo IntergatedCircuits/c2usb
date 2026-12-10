@@ -73,18 +73,25 @@ void smp_console::reset_line()
 void smp_console::set_active(bool active)
 {
     LOG_DBG("active? %d", active);
+    active_.store(active);
+    // data of the previous session isn't sent, a transfer in flight keeps its buffer side
+    tx_buffer_.discard();
+    reset_rx();
     if (active)
     {
-        tx_buffer_.discard();
-        reset_rx();
         receive_data(rx_buffer_);
     }
     else
     {
+        // unblock the SMP thread waiting for TX space, its writes fail from now on
         tx_signal_.release();
-        tx_buffer_.discard();
-        reset_rx();
     }
+}
+
+void smp_console::data_closed()
+{
+    // the transfer in flight ended with the endpoint, without a completion
+    tx_buffer_.abort_consume();
 }
 
 void smp_console::data_received(const std::span<uint8_t>& rx)
@@ -177,7 +184,7 @@ int smp_console::smp_tx_raw(const void* data, int len)
     assert(len > 0);
     while (len > 0)
     {
-        if (not self->get_line_config().data_terminal_ready())
+        if (not self->active_.load())
         {
             return -ENOTCONN;
         }
@@ -209,7 +216,7 @@ int smp_console::smp_tx_packet(::net_buf* buf)
 {
     int ret = -ENOTCONN;
 
-    if (auto* self = &handle(); self->get_line_config().data_terminal_ready())
+    if (auto* self = &handle(); self->active_.load())
     {
         self->tx_signal_.try_acquire();
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): Zephyr net_buf API

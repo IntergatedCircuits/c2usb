@@ -30,6 +30,7 @@ class smp_console : public usb::df::cdc::acm::function
     void reset_line() override;
     void data_sent(const std::span<const uint8_t>& tx, bool needs_zlp) override;
     void data_received(const std::span<uint8_t>& rx) override;
+    void data_closed() override;
     void set_active(bool active);
     void process_rx_range(const std::span<uint8_t>& rx);
     void reset_rx();
@@ -48,6 +49,8 @@ class smp_console : public usb::df::cdc::acm::function
     std::array<uint8_t, MCUMGR_SERIAL_MAX_FRAME> smp_rx_fragment_{};
     size_t smp_rx_fragment_size_{};
     ::zephyr::binary_semaphore tx_signal_{0};
+    // the line state for the SMP thread, which can't read the line config the USB thread writes
+    std::atomic<bool> active_;
 };
 
 } // namespace usb::df::zephyr

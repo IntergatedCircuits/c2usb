@@ -48,8 +48,8 @@ class simple_keyboard : public hid::application
     class session : public hid::session
     {
       public:
-        session(const hid::session::params& params)
-            : hid::session(params)
+        session(const hid::session::params& par)
+            : hid::session(par)
         {
             receive_report(&leds_buffer_);
         }

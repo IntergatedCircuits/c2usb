@@ -41,6 +41,14 @@
                 "statusBarVisibility": "hidden"
             }
         },
+        "[c]": {
+            "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+            "editor.formatOnSave": true
+        },
+        "[cpp]": {
+            "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+            "editor.formatOnSave": true
+        },
         "[json]": {
             "editor.defaultFormatter": "vscode.json-language-features",
             "editor.formatOnSave": true

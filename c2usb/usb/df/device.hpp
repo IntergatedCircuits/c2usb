@@ -124,11 +124,11 @@ class device : public polymorphic
 
     device(usb::df::mac& mac, const product_info& prodinfo, usb::speeds speeds,
            uint8_t max_configs_count, vendor::extension& ext,
-           const power_event_delegate& power_event_delegate)
+           const power_event_delegate& ped)
         : mac_(mac),
           product_info_(prodinfo),
           extension_(ext),
-          power_event_delegate_(power_event_delegate),
+          power_event_delegate_(ped),
           speeds_(speeds),
           max_config_count_(max_configs_count)
     {
@@ -223,13 +223,13 @@ class device_instance : public device
   public:
     device_instance(usb::df::mac& mac, const product_info& prodinfo,
                     vendor::extension& ext = vendor::extension::instance(),
-                    const power_event_delegate& power_event_delegate = {})
-        : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, ext, power_event_delegate)
+                    const power_event_delegate& ped = {})
+        : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, ext, ped)
     {}
     device_instance(usb::df::mac& mac, const product_info& prodinfo,
-                    const power_event_delegate& power_event_delegate)
+                    const power_event_delegate& ped)
         : device(mac, prodinfo, SPEEDS, MAX_CONFIG_LIST_SIZE, vendor::extension::instance(),
-                 power_event_delegate)
+                 ped)
     {}
 
     /// @brief  Sets the configuration list for a given bus speed.

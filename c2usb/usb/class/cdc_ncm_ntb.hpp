@@ -441,12 +441,12 @@ struct ntb_rx_ctx : public ntb_ctx<BIT_SIZE>
 
     /// @brief  Initialize the context for processing a newly received NTB,
     ///         called when a new NTB is received and validated
-    /// @param  data: pointer to the beginning of the NTB data
-    void set_header(const uint8_t* data)
+    /// @param  ntb_data: pointer to the beginning of the NTB data
+    void set_header(const uint8_t* ntb_data)
     {
         using namespace usb::cdc::ncm;
-        hdr = std_layout_cast<const ntb::header<BIT_SIZE>*>(data);
-        dpt = std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(data + hdr->NdpIndex);
+        hdr = std_layout_cast<const ntb::header<BIT_SIZE>*>(ntb_data);
+        dpt = std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(ntb_data + hdr->NdpIndex);
         table_index = std::numeric_limits<decltype(table_index)>::max(); // overflow on increment
     }
 

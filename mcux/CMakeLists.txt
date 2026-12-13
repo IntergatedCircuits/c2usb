@@ -9,6 +9,17 @@ if(CONFIG_C2USB)
     endif()
 
     target_link_libraries(${MCUX_SDK_PROJECT_NAME} PRIVATE c2usb)
+    target_compile_options(c2usb PRIVATE
+        -Wall
+        -Wextra
+        -Woverflow
+        -Wno-unused-parameter
+        -Wno-type-limits
+        -Wlogical-op
+        -Wrestrict
+        -Wnull-dereference
+        -Wshadow
+    )
     add_subdirectory(../c2usb/usb/df/vendor/lwip c2usb/usb/df/vendor/lwip)
     add_subdirectory(../c2usb/usb/df/vendor/nxp c2usb/usb/df/vendor/nxp)
 

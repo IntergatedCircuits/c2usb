@@ -23,7 +23,7 @@ manifest:
       url: https://github.com/IntergatedCircuits/freertos-mcpp
       revision: v0.1.0
       clone-depth: 1
-      groups: [mcux]
+      groups: [freertos]
       path: modules/lib/freertos-mcpp
 
     - name: etl

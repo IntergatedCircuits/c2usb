@@ -5,7 +5,7 @@ manifest_deps_add(
     MANIFEST    ${CMAKE_CURRENT_LIST_DIR}/../west.yml
     PROVIDED    ${C2USB_SDK_PROVIDED_DEPENDENCIES}
     # SDK specific dependencies are imported through their west module
-    SKIP_GROUPS zephyr mcux
+    SKIP_GROUPS zephyr freertos
 )
 
 target_link_libraries(c2usb

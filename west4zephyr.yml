@@ -1,5 +1,5 @@
 manifest:
-  group-filter: [-mcux]
+  group-filter: [-freertos]
 
   self:
     import:

@@ -1,7 +1,24 @@
 manifest:
+  remotes:
+    - name: nrfconnect
+      url-base: https://github.com/nrfconnect
   group-filter: [-freertos]
-
   self:
     import:
       - west.yml
-      - zephyr/import_nrfsdk.yml
+
+  projects:
+    - name: nrf
+      repo-path: sdk-nrf
+      remote: nrfconnect
+      revision: v3.4.3
+      clone-depth: 1
+      import:
+        name-allowlist:
+          - zephyr
+          - cmsis_6
+          - hal_nordic
+          - nrfxlib
+          - mbedtls
+          - oberon-psa-crypto
+          - zcbor

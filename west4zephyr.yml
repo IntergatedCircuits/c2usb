@@ -1,13 +1,27 @@
 manifest:
-  group-filter: [-freertos]
-
   self:
     import:
       - west.yml
-      - zephyr/import_zephyr.yml
+  group-filter: [-freertos]
+  remotes:
+    - name: zephyr
+      url-base: https://github.com/zephyrproject-rtos
 
   projects:
     - name: stm32header
       url: https://github.com/IntergatedCircuits/stm32header
       revision: 6c3d30b9332bca15a2df4dceff13db626eea6ff3
       path: modules/hal/stm32header
+
+    - name: zephyr
+      remote: zephyr
+      revision: v4.5.1
+      clone-depth: 1
+      import:
+        name-allowlist:
+          - cmsis_6
+          - hal_nordic
+          - hal_nxp
+          - hal_stm32
+          - mcuboot
+          - zcbor

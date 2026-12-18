@@ -9,13 +9,13 @@ manifest:
   projects:
     - name: hid-rp
       url: https://github.com/IntergatedCircuits/hid-rp
-      revision: 08f367bf5335633ae80e694f296e224fdc518fe8
+      revision: 11e90a76baf07359c4cc7f875feada3d3fc96e0c
       import:
         path-prefix: modules/lib
 
     - name: zephyrrtos-mcpp
       url: https://github.com/IntergatedCircuits/zephyrrtos-mcpp
-      revision: 0e5dfda965272b0c92c5168e1bd12c242ba9dfad
+      revision: 63932684c126d57a5ddaca3292f72a45328c342c
       groups: [zephyr]
       path: modules/lib/zephyrrtos-mcpp
 

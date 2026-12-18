@@ -1,0 +1,53 @@
+sample:
+  description: HID host report protocol compliance tester
+  name: HID host tester
+tests:
+  c2usb.hid-host-tester:
+    sysbuild: true
+    integration_platforms:
+      - nrf52840dk/nrf52840
+      - frdm_mcxn236/mcxn236
+    platform_allow:
+      - nrf52840dk/nrf52840
+      - nrf5340dk/nrf5340/cpuapp
+      - nrf5340dk/nrf5340/cpuapp/ns
+      - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp
+      - nrf54h20dk/nrf54h20/cpuapp
+      - frdm_mcxn236/mcxn236
+    tags:
+      - usb
+      - hid
+    harness: build
+  c2usb.hid-host-tester.usbip:
+    # exported to the host over USB/IP
+    sysbuild: true
+    extra_args:
+      - EXTRA_CONF_FILE=usbip.conf
+    integration_platforms:
+      - native_sim/native/64
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    tags:
+      - usb
+      - hid
+    harness: build
+  c2usb.hid-host-tester.ble:
+    # relies on nRF Connect SDK features (SoftDevice Controller)
+    modules:
+      - nrf
+    sysbuild: true
+    extra_args:
+      - EXTRA_CONF_FILE=ble.conf
+    integration_platforms:
+      - nrf52840dk/nrf52840
+    platform_allow:
+      - nrf52840dk/nrf52840
+      - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp
+    tags:
+      - usb
+      - bluetooth
+      - hid
+    harness: build

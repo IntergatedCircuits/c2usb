@@ -7,6 +7,9 @@
 			"path": "examples/ble-keyboard"
 		},
 		{
+			"path": "examples/hid-host-tester"
+		},
+		{
 			"path": "examples/usb-keyboard"
 		},
 		{

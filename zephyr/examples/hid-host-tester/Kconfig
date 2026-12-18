@@ -1,0 +1,40 @@
+rsource "../Kconfig"
+
+menu "HID host tester"
+
+choice HID_HOST_TESTER_MAC_KEYBOARD
+	prompt "Keyboard type to identify as to macOS"
+	default HID_HOST_TESTER_MAC_KEYBOARD_ISO
+	help
+	  macOS opens the Keyboard Setup Assistant for an unknown keyboard, which asks to press
+	  the key right of the left Shift key, then the key left of the right Shift key.
+	  When macOS is detected (it sets a non-zero idle rate over USB), the tester waits for
+	  INPUT_KEY_1 once per test run, then sends these two keys of the chosen keyboard type.
+
+config HID_HOST_TESTER_MAC_KEYBOARD_ANSI
+	bool "ANSI"
+
+config HID_HOST_TESTER_MAC_KEYBOARD_ISO
+	bool "ISO"
+
+config HID_HOST_TESTER_MAC_KEYBOARD_JIS
+	bool "JIS"
+
+config HID_HOST_TESTER_MAC_KEYBOARD_NONE
+	bool "None"
+	help
+	  Don't wait for macOS to identify the keyboard type,
+	  e.g. because it already knows this VID/PID.
+
+endchoice
+
+config SETTINGS
+	default y if BT
+
+config ZMS
+	default y if BT && (SOC_FLASH_NRF_RRAM || SOC_FLASH_NRF_MRAM)
+
+config NVS
+	default y if BT && !(SOC_FLASH_NRF_RRAM || SOC_FLASH_NRF_MRAM)
+
+endmenu

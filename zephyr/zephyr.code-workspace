@@ -4,6 +4,9 @@
 			"path": ".."
 		},
 		{
+			"path": "examples/hid-host-tester"
+		},
+		{
 			"path": "examples/usb-keyboard"
 		},
 		{

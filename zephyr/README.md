@@ -58,6 +58,14 @@ A straightforward BLE HID keyboard. UART shell access is needed to complete BLE 
 Use the button on the board to trigger a caps lock press,
 and observe as the host changes the caps lock state on the board's LED.
 
+### hid-host-tester
+
+✅ ncs ✅ zephyr (USB only) / ✅ ncs ❌ zephyr (BLE + USB)
+
+A keyboard that tests how the host interprets various HID report descriptors,
+by re-enumerating with each one, and checking the host's Caps Lock LED feedback.
+See its [README](examples/hid-host-tester/README.md) for usage.
+
 ### i2c-hid-keyboard
 
 ❌ ncs ✅ zephyr

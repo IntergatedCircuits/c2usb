@@ -25,7 +25,7 @@ auto& input_msgq()
 
 static void input_cb(input_event* evt, void*)
 {
-    input_msgq().post(*evt);
+    input_msgq().push(*evt);
 }
 
 INPUT_CALLBACK_DEFINE(nullptr, input_cb, nullptr);
@@ -117,7 +117,7 @@ int main(void)
 
     while (true)
     {
-        auto msg = input_msgq().get();
+        auto msg = input_msgq().pop();
         if ((msg.value) && device().power_state() == usb::power::state::L2_SUSPEND)
         {
             device().remote_wakeup();

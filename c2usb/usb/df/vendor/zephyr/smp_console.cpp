@@ -218,7 +218,7 @@ int smp_console::smp_tx_packet(::net_buf* buf)
 
     if (auto* self = &handle(); self->active_.load())
     {
-        self->tx_signal_.try_acquire();
+        std::ignore = self->tx_signal_.try_acquire();
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): Zephyr net_buf API
         ret = mcumgr_serial_tx_pkt(buf->data, buf->len, smp_tx_raw);
     }

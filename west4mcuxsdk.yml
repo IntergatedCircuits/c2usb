@@ -1,8 +1,33 @@
 manifest:
-  group-filter: [-zephyr]
-
   self:
+    west-commands: scripts/mcux-west-commands.yml
     import:
       - west.yml
-      - mcux/import_mcuxsdk.yml
-    west-commands: scripts/mcux-west-commands.yml
+  group-filter:
+    - -zephyr
+  #  - +optional # mcux-soc-svd
+  remotes:
+    - name: nxp-mcuxpresso
+      url-base: https://github.com/nxp-mcuxpresso
+
+  projects:
+    - name: mcuxsdk-manifests
+      remote: nxp-mcuxpresso
+      path: mcuxsdk/manifest_int
+      revision: v26.09.00
+      clone-depth: 1
+      import:
+        name-allowlist:
+          - core
+          - CMSIS
+          - mcu-sdk-components
+          - mcu-sdk-examples         # not only example projects but also board support packages
+          - mcuxsdk-tool-data
+          - mcux-soc-svd             # only needed for debugging
+          - freertos-kernel          # integration into the SDK
+          - freertos-kernel-upstream # the actual kernel sources
+          - lwip
+          - usb
+          - mcux-devices-kinetis
+          - mcux-devices-mcx
+          # TODO: allow more device lines

@@ -83,6 +83,6 @@ int main(void)
 
     while (true)
     {
-        this_thread::sleep_for(zephyr::infinity);
+        this_thread::sleep_for(zephyr::forever);
     }
 }

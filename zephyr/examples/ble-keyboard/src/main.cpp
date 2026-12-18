@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../../iolib.hpp"
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/services/bas.h>
@@ -10,6 +9,8 @@
 #include <zephyr/settings/settings.h>
 #include <zephyr/shell/shell.h>
 
+#include <tuple>
+#include "../../iolib.hpp"
 #include "hid/example/simple_keyboard.hpp"
 #include <bluetooth/advertise.hpp>
 #include <bluetooth/device_info.hpp>
@@ -120,7 +121,7 @@ static void auth_passkey_entry(bt_conn* conn)
 {
     bluetooth::le_address_str addr{conn};
     LOG_INF("Passkey requested for %s, type `bt passkey XXXXXX` to complete\n", addr.data());
-    if (!pairing_msgq().try_post(bt_conn_ref(conn)))
+    if (!pairing_msgq().try_push(bt_conn_ref(conn)))
     {
         LOG_WRN("Pairing queue full\n");
     }
@@ -147,11 +148,11 @@ static void pairing_failed(bt_conn* conn, bt_security_err reason)
     LOG_INF("Pairing failed conn: %s, reason %d %s\n", addr.data(), reason,
             bt_security_err_to_str(reason));
 
-    auto pairing = pairing_msgq().peek();
+    auto pairing = pairing_msgq().try_peek();
     if (pairing && pairing.value() == conn)
     {
         bt_conn_unref(conn);
-        pairing_msgq().try_get();
+        std::ignore = pairing_msgq().try_pop();
     }
 }
 
@@ -160,7 +161,7 @@ static bt_conn_auth_info_cb conn_auth_info_callbacks = {.pairing_complete = pair
 
 static void pairing_reply(int passkey)
 {
-    auto pairing = pairing_msgq().try_get();
+    auto pairing = pairing_msgq().try_pop();
     if (!pairing)
     {
         return;
@@ -239,7 +240,7 @@ auto& input_msgq()
 
 static void input_cb(input_event* evt, void*)
 {
-    input_msgq().post(*evt);
+    input_msgq().push(*evt);
 }
 
 INPUT_CALLBACK_DEFINE(nullptr, input_cb, nullptr);
@@ -318,7 +319,7 @@ int main(void)
 
     while (true)
     {
-        auto msg = input_msgq().get();
+        auto msg = input_msgq().pop();
         switch (msg.code)
         {
         case INPUT_KEY_0:

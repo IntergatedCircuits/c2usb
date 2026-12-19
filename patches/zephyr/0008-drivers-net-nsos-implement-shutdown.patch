@@ -1,0 +1,127 @@
+From: Benedek Kupper <kupper.benedek@gmail.com>
+Date: Sat, 19 Dec 2026 22:11:05 +0100
+Subject: [PATCH] drivers: net: nsos: implement shutdown
+
+Offloaded sockets had no shutdown() operation, so zsock_shutdown()
+failed with ENOTSUP. Forward it to the host socket.
+
+Shutting down a socket for reading also wakes a thread blocked in
+receiving from it, with end of file, as on the host.
+
+Signed-off-by: Benedek Kupper <kupper.benedek@gmail.com>
+---
+ drivers/net/nsos.h         |  5 +++++
+ drivers/net/nsos_adapt.c   | 27 +++++++++++++++++++++++++++
+ drivers/net/nsos_sockets.c | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 63 insertions(+)
+
+diff --git a/drivers/net/nsos.h b/drivers/net/nsos.h
+index 99a19f0c990..5eca34bad21 100644
+--- a/drivers/net/nsos.h
++++ b/drivers/net/nsos.h
+@@ -50,6 +50,10 @@ enum nsos_mid_net_sock_type {
+ #define NSOS_MID_MSG_DONTWAIT 0x40
+ #define NSOS_MID_MSG_WAITALL 0x100
+ 
++#define NSOS_MID_SHUT_RD   0 /**< Shut down for reading */
++#define NSOS_MID_SHUT_WR   1 /**< Shut down for writing */
++#define NSOS_MID_SHUT_RDWR 2 /**< Shut down for reading and writing */
++
+ struct nsos_mid_sockaddr {
+ 	uint16_t sa_family;      /* Address family */
+ 	char     sa_data[];      /* Socket address */
+@@ -149,6 +153,7 @@ int nsos_adapt_socket(int family, int type, int proto);
+ int nsos_adapt_bind(int fd, const struct nsos_mid_sockaddr *addr, size_t addrlen);
+ int nsos_adapt_connect(int fd, const struct nsos_mid_sockaddr *addr, size_t addrlen);
+ int nsos_adapt_listen(int fd, int backlog);
++int nsos_adapt_shutdown(int fd, int how_mid);
+ int nsos_adapt_accept(int fd, struct nsos_mid_sockaddr *addr, size_t *addrlen);
+ int nsos_adapt_sendto(int fd, const void *buf, size_t len, int flags_mid,
+ 		      const struct nsos_mid_sockaddr *addr, size_t addrlen);
+diff --git a/drivers/net/nsos_adapt.c b/drivers/net/nsos_adapt.c
+index 05142765cca..30cb8b9d038 100644
+--- a/drivers/net/nsos_adapt.c
++++ b/drivers/net/nsos_adapt.c
+@@ -620,6 +620,33 @@ int nsos_adapt_listen(int fd, int backlog)
+ 	return ret;
+ }
+ 
++int nsos_adapt_shutdown(int fd, int how_mid)
++{
++	int how;
++	int ret;
++
++	switch (how_mid) {
++	case NSOS_MID_SHUT_RD:
++		how = SHUT_RD;
++		break;
++	case NSOS_MID_SHUT_WR:
++		how = SHUT_WR;
++		break;
++	case NSOS_MID_SHUT_RDWR:
++		how = SHUT_RDWR;
++		break;
++	default:
++		return -NSI_ERRNO_MID_EINVAL;
++	}
++
++	ret = shutdown(fd, how);
++	if (ret < 0) {
++		return -nsi_errno_to_mid(errno);
++	}
++
++	return ret;
++}
++
+ int nsos_adapt_accept(int fd, struct nsos_mid_sockaddr *addr_mid, size_t *addrlen_mid)
+ {
+ 	struct sockaddr_storage addr_storage;
+diff --git a/drivers/net/nsos_sockets.c b/drivers/net/nsos_sockets.c
+index d5d267ef697..82cedffb487 100644
+--- a/drivers/net/nsos_sockets.c
++++ b/drivers/net/nsos_sockets.c
+@@ -847,6 +847,36 @@ return_ret:
+ 	return ret;
+ }
+ 
++static int nsos_shutdown(void *obj, int how)
++{
++	struct nsos_socket *sock = obj;
++	int how_mid;
++	int ret;
++
++	switch (how) {
++	case ZSOCK_SHUT_RD:
++		how_mid = NSOS_MID_SHUT_RD;
++		break;
++	case ZSOCK_SHUT_WR:
++		how_mid = NSOS_MID_SHUT_WR;
++		break;
++	case ZSOCK_SHUT_RDWR:
++		how_mid = NSOS_MID_SHUT_RDWR;
++		break;
++	default:
++		errno = EINVAL;
++		return -1;
++	}
++
++	ret = nsos_adapt_shutdown(sock->poll.mid.fd, how_mid);
++	if (ret < 0) {
++		errno = nsi_errno_from_mid(-ret);
++		return -1;
++	}
++
++	return ret;
++}
++
+ static int nsos_listen(void *obj, int backlog)
+ {
+ 	struct nsos_socket *sock = obj;
+@@ -1652,6 +1682,7 @@ static const struct socket_op_vtable nsos_socket_fd_op_vtable = {
+ 	},
+ 	.bind = nsos_bind,
+ 	.connect = nsos_connect,
++	.shutdown = nsos_shutdown,
+ 	.listen = nsos_listen,
+ 	.accept = nsos_accept,
+ 	.sendto = nsos_sendto,

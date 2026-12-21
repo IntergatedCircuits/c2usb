@@ -162,7 +162,10 @@ void function::enable(const config::interface& iface, uint8_t alt_sel)
         open_data_eps(iface);
 
         ntb_in_.reset();
-        in_flags_.store(NTB_CLEAR_TO_SEND_FLAG);
+        // an allocated datagram stays owned by the application,
+        // commit_datagram() drops it if the reset moved the NTB's tail
+        in_flags_.fetch_and(NTB_MANIPULATE_FLAG);
+        in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
 
         ntb_out_.page = {};
         out_flags_.store(0);
@@ -313,9 +316,17 @@ c2usb::result function::allocate_datagram(size_t size, std::span<uint8_t>& dg)
     {
         return std::errc::not_enough_memory;
     }
+    // take ownership of the NTB being assembled, so it isn't finalized while it's written
+    if ((in_flags_.fetch_or(NTB_MANIPULATE_FLAG) & NTB_MANIPULATE_FLAG) != 0)
+    {
+        // try_send() is finalizing it on another core, and signals tx_buffer_available()
+        return std::errc::resource_unavailable_try_again;
+    }
     dg = ntb_in_.allocate_datagram(size);
     if (dg.empty())
     {
+        // the NTB is full: sending it frees it, which tx_buffer_available() signals
+        release_assembly();
         return std::errc::resource_unavailable_try_again;
     }
     return c2usb::result::ok;
@@ -323,45 +334,81 @@ c2usb::result function::allocate_datagram(size_t size, std::span<uint8_t>& dg)
 
 c2usb::result function::commit_datagram(const std::span<uint8_t>& dg)
 {
-    // protect integrity from TX ISR, and indicate that there is data to send
-    [[maybe_unused]] auto flags = in_flags_.fetch_or(NTB_MANIPULATE_FLAG | NTB_PENDING_FLAG);
-    assert((flags & NTB_MANIPULATE_FLAG) == 0);
+    assert((in_flags_.load() & NTB_MANIPULATE_FLAG) != 0);
 
-    ntb_in_.commit_datagram(dg);
-
-    // clear manipulate flag
-    flags = in_flags_.fetch_and(flag_type(~NTB_MANIPULATE_FLAG));
-
-    // when clear to send, any TX transfer has been completed
-    constexpr auto send_ready = static_cast<flag_type>(NTB_CLEAR_TO_SEND_FLAG | NTB_CONNECTED_FLAG);
-    if ((flags & send_ready) == send_ready)
+    c2usb::result result = c2usb::result::ok;
+    // the data interface may have been reset since the allocation
+    if ((get_state() != state::DISABLED) and (dg.data() == ntb_in_.tail()))
     {
-        [[maybe_unused]] auto result = try_send();
-    }
-
-    // TODO: return value needs reconsideration
-    return c2usb::result::ok;
-}
-
-c2usb::result function::try_send(flag_type flags_to_clear)
-{
-    if (not ntb_in_.armed())
-    {
-        // new NTB is armed, so no more pending data
-        ntb_in_.arm();
-        flags_to_clear |= NTB_PENDING_FLAG;
-    }
-    auto result = send_data(ntb_in_.armed_ntb());
-    if (result == c2usb::result::ok)
-    {
-        flags_to_clear |= NTB_CLEAR_TO_SEND_FLAG;
+        ntb_in_.commit_datagram(dg);
+        in_flags_.fetch_or(NTB_PENDING_FLAG);
     }
     else
     {
-        flags_to_clear &= flag_type(~NTB_PENDING_FLAG);
+        result = std::errc::connection_reset;
     }
-    in_flags_.fetch_and(flag_type(~flags_to_clear));
+    release_assembly();
     return result;
+}
+
+void function::discard_datagram()
+{
+    assert((in_flags_.load() & NTB_MANIPULATE_FLAG) != 0);
+    release_assembly();
+}
+
+void function::release_assembly()
+{
+    // without a transfer in progress, send now, otherwise the transfer's completion sends
+    if ((in_flags_.fetch_and(flag_type(~NTB_MANIPULATE_FLAG)) & NTB_CLEAR_TO_SEND_FLAG) != 0)
+    {
+        try_send();
+    }
+}
+
+void function::try_send()
+{
+    bool buffer_freed = false;
+    while (true)
+    {
+        // only the context that clears the clear to send flag may send
+        auto flags = in_flags_.fetch_and(flag_type(~NTB_CLEAR_TO_SEND_FLAG));
+        if ((flags & NTB_CLEAR_TO_SEND_FLAG) == 0)
+        {
+            // a transfer is in progress, its completion sends the next NTB
+            break;
+        }
+        if ((flags & NTB_CONNECTED_FLAG) != 0)
+        {
+            // finalize the NTB being assembled, unless a datagram is being written into it
+            if (not ntb_in_.armed() and ((flags & NTB_PENDING_FLAG) != 0) and
+                ((in_flags_.fetch_or(NTB_MANIPULATE_FLAG) & NTB_MANIPULATE_FLAG) == 0))
+            {
+                ntb_in_.arm();
+                constexpr auto armed_flags =
+                    static_cast<flag_type>(NTB_MANIPULATE_FLAG | NTB_PENDING_FLAG);
+                in_flags_.fetch_and(flag_type(~armed_flags));
+                buffer_freed = true;
+            }
+            if (ntb_in_.armed() and (send_data(ntb_in_.armed_ntb()) == c2usb::result::ok))
+            {
+                break;
+            }
+        }
+        // nothing was sent
+        flags = in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
+        // a datagram committed meanwhile saw no clear to send, so it's sent from here;
+        // an armed NTB failed to send, it's retried by the next trigger (e.g. resume)
+        if (((flags & NTB_CONNECTED_FLAG) == 0) or ((flags & NTB_PENDING_FLAG) == 0) or
+            ((flags & NTB_MANIPULATE_FLAG) != 0) or ntb_in_.armed())
+        {
+            break;
+        }
+    }
+    if (buffer_freed)
+    {
+        netif_.tx_buffer_available(*this);
+    }
 }
 
 void function::notify_ep_callback(const transfer& xfer)
@@ -405,40 +452,39 @@ void function::notify_ep_callback(const transfer& xfer)
 
 void function::ep_in_callback(const transfer& xfer)
 {
-    flag_type flags_to_set = 0;
-    // update the appropriate flags
     if (xfer.endpoint() == ep_notify_handle())
     {
         notify_ep_callback(xfer);
+        // send what was held back while connecting
+        try_send();
+        return;
     }
-    else if (xfer.endpoint() == ep_in_handle())
+    if (xfer.endpoint() != ep_in_handle())
     {
-        flags_to_set = NTB_CLEAR_TO_SEND_FLAG;
-        if (xfer.success())
-        {
-            ntb_in_.disarm();
-        }
+        return;
     }
-
-    auto flags = in_flags_.fetch_or(flags_to_set);
+    if (xfer.success())
+    {
+        ntb_in_.disarm();
+    }
+    // a failed transfer's NTB stays armed, and is sent again
+    auto flags = in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
     if ((flags & NTB_CONNECTED_FLAG) == 0)
     {
         return;
     }
-    // when the conditions are right, send the next NTB IN
-    if (bool pending = ((flags & NTB_PENDING_FLAG) != 0); ntb_in_.armed() or pending)
+    // send ZLP when necessary, and there is nothing else to send
+    if (xfer.success() and not ntb_in_.armed() and ((flags & NTB_PENDING_FLAG) == 0) and
+        (xfer.size() < ntb_in_.max_size) and xfer.needs_zlp(in_ep_mps()) and
+        ((in_flags_.fetch_and(flag_type(~NTB_CLEAR_TO_SEND_FLAG)) & NTB_CLEAR_TO_SEND_FLAG) != 0))
     {
-        if ((try_send() == c2usb::result::ok) and pending)
+        if (send_data({}) == c2usb::result::ok)
         {
-            netif_.tx_buffer_available(*this);
+            return;
         }
+        in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
     }
-    // send ZLP when necessary otherwise
-    else if ((xfer.endpoint() == ep_in_handle()) and (xfer.size() < ntb_in_.max_size) and
-             xfer.needs_zlp(in_ep_mps()) and (send_data({}) == c2usb::result::ok))
-    {
-        in_flags_.fetch_and(flag_type(~NTB_CLEAR_TO_SEND_FLAG));
-    }
+    try_send();
 }
 
 bool function::pop_datagram_from(page_type page, std::span<const uint8_t>& dg)

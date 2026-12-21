@@ -389,6 +389,37 @@ const auto& ncm_config()
     return config;
 }
 
+/// Passes a frame to the device's Ethernet driver, as the network stack's TX does.
+int driver_send_frame(std::span<const uint8_t> frame)
+{
+    auto* packet = net_pkt_alloc_with_buffer(ncm_netif, frame.size(), NET_AF_UNSPEC,
+                                             NET_IPPROTO_IP, K_SECONDS(1));
+    if (packet == nullptr)
+    {
+        return -ENOMEM;
+    }
+    int err = net_pkt_write(packet, frame.data(), frame.size());
+    if (err == 0)
+    {
+        err = usb::df::zephyr::cdc_ncm_ethernet::driver_send(
+            DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0)), packet);
+    }
+    net_pkt_unref(packet);
+    return err;
+}
+
+/// A device to host UDP frame, its first payload byte identifying it.
+template <size_t PAYLOAD_SIZE>
+auto make_device_udp_frame(uint8_t marker)
+{
+    std::array<uint8_t, PAYLOAD_SIZE> payload{};
+    payload.fill(marker);
+    auto frame = make_udp_frame(payload, LOCAL_IP, HOST_IP, TEST_UDP_PORT, 5001);
+    std::copy(HOST_MAC.begin(), HOST_MAC.end(), frame.begin());
+    std::copy(DEVICE_MAC.begin(), DEVICE_MAC.end(), frame.begin() + 6);
+    return frame;
+}
+
 void initialize_function()
 {
     auto* ethernet_dev = DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0));
@@ -1364,6 +1395,56 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_backpressure_does_not_block_other_send
     zassert_equal(k_sem_take(&sender.done, K_SECONDS(2)), 0,
                   "Fill sender remained blocked after the host drained NCM IN");
     zassert_equal(sender.error.load(), 0, "Fill UDP send failed: %d", sender.error.load());
+}
+
+/// An IN transfer completing while the application fills an allocated datagram
+/// must not finalize the NTB the datagram is being written into.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_completion_during_datagram_fill)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(1024);
+    connect_network(peer);
+
+    auto frame_a = make_device_udp_frame<100>(0xa1);
+    auto frame_b = make_device_udp_frame<100>(0xb2);
+    auto frame_c = make_device_udp_frame<100>(0xc3);
+
+    // A is sent at once, B waits in the NTB being assembled until A's transfer completes
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b), 0, "Failed to queue datagram B");
+
+    // the application allocates C behind B, and fills it only after A's transfer completed
+    std::span<uint8_t> datagram_c;
+    zassert_equal(ncm_function->allocate_datagram(frame_c.size(), datagram_c),
+                  c2usb::result::ok, "Failed to allocate datagram C");
+
+    std::array<std::span<const uint8_t>, 4> datagrams{};
+    size_t datagram_count{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive NTB of A");
+    zassert_equal(datagram_count, 1, "Unexpected datagram count in the NTB of A");
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "Datagram A was corrupted");
+    // let the IN completion of A be processed before C is written
+    this_thread::sleep_for(20ms);
+
+    std::ranges::copy(frame_c, datagram_c.begin());
+    zassert_equal(ncm_function->commit_datagram(datagram_c), c2usb::result::ok,
+                  "Failed to commit datagram C");
+
+    // B and C both arrive intact, in order
+    std::array<std::span<const uint8_t>, 2> expected{frame_b, frame_c};
+    size_t received{};
+    while (received < expected.size())
+    {
+        int err = peer.receive(datagrams, datagram_count, 2s);
+        zassert_equal(err, 0, "Failed to receive the NTB after datagram %u: %d", received, err);
+        for (size_t i = 0; i < datagram_count; ++i)
+        {
+            zassert_true(received < expected.size(), "Received an unexpected datagram");
+            zassert_true(std::ranges::equal(datagrams[i], expected[received]),
+                         "Datagram %u was corrupted", received);
+            ++received;
+        }
+    }
 }
 
 } // namespace

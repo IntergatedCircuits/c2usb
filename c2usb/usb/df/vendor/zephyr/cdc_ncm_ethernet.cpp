@@ -226,6 +226,7 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
     ::net_pkt_cursor_init(packet);
     if (auto ret = ::net_pkt_read(packet, datagram.data(), datagram.size()); ret != 0)
     {
+        function.discard_datagram();
         return ret;
     }
 

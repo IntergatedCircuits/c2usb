@@ -84,6 +84,7 @@ err_t ncm_netif::link_output(::netif* netif, ::pbuf* packet)
     // when allocated, insert the packet data into the datagram
     if (pbuf_copy_partial(packet, datagram.data(), packet->tot_len, 0) != packet->tot_len)
     {
+        function->discard_datagram();
         return ERR_BUF;
     }
     // commit the datagram for transmission

@@ -88,16 +88,24 @@ class function : public cdc::function
     std::span<const uint8_t> pop_datagram();
 
     /// @brief  Allocate space for a datagram to be filled in-place, and to be committed with
-    ///         commit_datagram()
+    ///         commit_datagram(), or released with discard_datagram().
+    ///         Until then the NTB being assembled belongs to the caller, so only one datagram
+    ///         may be allocated at a time.
     /// @param  size: the size of the datagram to allocate
     /// @param  dg: a span that will be set to the allocated datagram space
-    /// @return result indicating success or failure
+    /// @return result indicating success or failure; resource_unavailable_try_again when the
+    ///         NTB is full, then @ref network_interface::tx_buffer_available() signals when
+    ///         to retry
     c2usb::result allocate_datagram(size_t size, std::span<uint8_t>& dg);
 
     /// @brief  Commit a datagram that was allocated with allocate_datagram() for transmission
     /// @param  dg: the datagram span returned by the last allocate_datagram() call
-    /// @return result indicating transmission success, or failure
+    /// @return result indicating transmission success, or failure: connection_reset when the
+    ///         data interface was reset since the allocation, the datagram is dropped then
     c2usb::result commit_datagram(const std::span<uint8_t>& dg);
+
+    /// @brief  Release a datagram that was allocated with allocate_datagram(), without sending it
+    void discard_datagram();
 
     /// @brief  Send a datagram to the host, allocating space and committing it automatically
     /// @tparam TRange: a range type with value type convertible to uint8_t
@@ -162,7 +170,8 @@ class function : public cdc::function
     static constexpr unsigned EXTRA_STRING_COUNT = 1; // MAC address as string descriptor
     using flag_type = uint16_t;
     using page_type = uint8_t;
-    c2usb::result try_send(flag_type flags_to_clear = 0);
+    void try_send();
+    void release_assembly();
 
     static constexpr page_type other(page_type page) { return page ^ 1; }
     static constexpr flag_type flags_by_page(flag_type flag, page_type page)
@@ -170,6 +179,17 @@ class function : public cdc::function
         return flag << flag_type(page);
     }
 
+    // in_flags_ (IN direction):
+    // - PENDING: the NTB being assembled has datagrams that aren't armed for sending yet
+    // - MANIPULATE: the NTB being assembled is owned, by the application between
+    //   allocate_datagram() and commit_datagram(), or by try_send() while it finalizes it
+    // - CONNECTED: the host was notified of the connection
+    // - CLEAR_TO_SEND: no IN transfer is in progress; the context that clears it may send
+    // - NOTIFY: a notification transfer is in progress
+    // out_flags_ (OUT direction), each flag per page, shifted by the page index:
+    // - PENDING: the page holds a received NTB that isn't fully consumed yet
+    // - MANIPULATE: the consumer is processing the received NTB of the page
+    // - RECEIVING: an OUT transfer is in progress into the page
     static constexpr flag_type NTB_PENDING_FLAG = 0x1;
     static constexpr flag_type NTB_MANIPULATE_FLAG = 0x4;
     static constexpr flag_type NTB_CONNECTED_FLAG = 0x10;

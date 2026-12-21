@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <array>
+#include <cstddef>
+#include <new>
 #include "usb/df/class/cdc_ncm.hpp"
 #include "usb/df/vendor/zephyr/cdc_ncm_ethernet_data.h"
 #include <zephyr/device.h>
@@ -68,16 +71,21 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
             // TODO: assert instead, and return the existing function
             return nullptr;
         }
-        // static function instance for each template instantiation
-        static cdc::ncm::function function{if_address, *self, ntb_buffer,
-                                           self->config().function_name};
+        // static storage for each template instantiation, so the function is built anew
+        // (at the same address) when constructed again after destruct()
+        alignas(cdc::ncm::function) static std::array<std::byte, sizeof(cdc::ncm::function)>
+            storage;
+        auto* function = new (storage.data())
+            cdc::ncm::function{if_address, *self, ntb_buffer, self->config().function_name};
         self->work_queue_ = &work_queue;
-        self->function_ = &function;
-        return &function;
+        self->function_ = function;
+        return function;
     }
 
     /// @brief  Destructs the given NCM function created with construct(), releasing its resources
     ///         and de-associating it from the network interface.
+    ///         The function must not be part of an active USB configuration anymore
+    ///         (e.g. the device is closed). Waits for the network interface's work in progress.
     /// @param  function: The NCM function to destruct
     static void destruct(cdc::ncm::function& function);
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/cdc_ncm_ethernet.hpp"
+#include <atomic>
 #include <cerrno>
 #include <chrono> // NOLINT(misc-include-cleaner): std::chrono_literals
 #include <cstdint>
@@ -51,9 +52,17 @@ void cdc_ncm_ethernet::destruct(cdc::ncm::function& function)
 {
     // the function's network interface
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-    auto& self = static_cast<cdc_ncm_ethernet&>(function.cleanup());
+    auto& self = static_cast<cdc_ncm_ethernet&>(function.get_network_interface());
+    // the work started from now on finds no function, wait for the one in progress
+    std::atomic_ref(self.function_).store(nullptr);
+    ::k_work_sync sync{};
+    ::k_work_cancel_delayable_sync(&self.works_, &sync);
+    self.rx_datagram() = {};
     ::net_if_carrier_off(self.netif_);
-    self.function_ = nullptr;
+    // wake up a sender waiting for TX buffer space
+    self.events_handle().set(NEW_STATE_FLAG);
+
+    function.cleanup();
     function.~function();
 }
 
@@ -124,13 +133,14 @@ int cdc_ncm_ethernet::driver_stop(const ::device* dev)
 
 void cdc_ncm_ethernet::perform_work()
 {
-    if (function_ == nullptr)
+    auto* function = std::atomic_ref(function_).load();
+    if (function == nullptr)
     {
         return;
     }
 
     // indicate connection state to network stack
-    auto state = function_->get_state();
+    auto state = function->get_state();
     bool connected = state == cdc::ncm::state::CONNECTED;
     if (connected)
     {
@@ -147,10 +157,10 @@ void cdc_ncm_ethernet::perform_work()
         switch (state)
         {
         case cdc::ncm::state::ENABLED:
-            result = function_->connect();
+            result = function->connect();
             break;
         case cdc::ncm::state::CONNECTED:
-            result = function_->disconnect();
+            result = function->disconnect();
             break;
         default:
             break;
@@ -168,9 +178,9 @@ void cdc_ncm_ethernet::perform_work()
     auto& rx_dg = rx_datagram();
     if (rx_dg.empty())
     {
-        rx_dg = function_->pop_datagram();
+        rx_dg = function->pop_datagram();
     }
-    for (; not rx_dg.empty(); rx_dg = function_->pop_datagram())
+    for (; not rx_dg.empty(); rx_dg = function->pop_datagram())
     {
         // allocate packet, insert data and pass it to the network interface
         auto* packet = ::net_pkt_rx_alloc_with_buffer(netif_, rx_dg.size(), NET_AF_UNSPEC,

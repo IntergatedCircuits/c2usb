@@ -129,6 +129,9 @@ class function : public cdc::function
     /// @return the current state
     [[nodiscard]] state get_state() const { return state_.load(std::memory_order_acquire); }
 
+    /// @return the network interface the function was created with
+    [[nodiscard]] network_interface& get_network_interface() const { return netif_; }
+
     /// @brief  Clean up the network interface and scrub NTB buffers,
     ///         so the function can be safely destroyed.
     /// @return reference to the network interface to allow freeing it

@@ -74,6 +74,14 @@ using ntb_array = std::array<uint32_t, SIZE>;
 
 C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, device_ntb_in){};
 C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, device_ntb_out){};
+// half-sized buffers, to tell a reconstructed function from the original one
+C2USB_USB_TRANSFER_ALIGN(static ntb_array<512>, small_ntb_in){};
+C2USB_USB_TRANSFER_ALIGN(static ntb_array<512>, small_ntb_out){};
+
+// set by the tests that change the function or the device configuration,
+// test_after() then restores the original setup
+bool device_setup_changed{};
+bool function_replaced{};
 
 usb::df::zephyr::udc_mac& usb_mac()
 {
@@ -389,6 +397,25 @@ const auto& ncm_config()
     return config;
 }
 
+/// Detaches the device, replaces its configurations, and waits until the host enumerated it again.
+void reopen_device(usb::df::config::view full_speed_config,
+                   usb::df::config::view high_speed_config)
+{
+    device()->close();
+    zassert_true(usb::test::host::wait_for_removal(), "The host still sees the closed device");
+    host_device = nullptr;
+
+    device()->set_config_for_speed(full_speed_config, usb::speed::FULL);
+    if constexpr (usb::df::zephyr::udc_mac::supported_speeds().includes(usb::speed::HIGH))
+    {
+        device()->set_config_for_speed(high_speed_config, usb::speed::HIGH);
+    }
+    device()->open();
+    host_device = usb::test::host::wait_for_device();
+    zassert_not_null(host_device, "The host did not enumerate the reopened device");
+    zassert_equal(ncm_function->get_state(), usb::df::cdc::ncm::state::DISABLED);
+}
+
 /// Passes a frame to the device's Ethernet driver, as the network stack's TX does.
 int driver_send_frame(std::span<const uint8_t> frame)
 {
@@ -482,6 +509,26 @@ static void* test_setup()
     return host_device;
 }
 
+/// Brings back the original function (if a test replaced it) and the original configuration.
+static void restore_device_setup()
+{
+    device()->close();
+    zassert_true(usb::test::host::wait_for_removal(), "The host still sees the closed device");
+    host_device = nullptr;
+    if (function_replaced)
+    {
+        if (ncm_function != nullptr)
+        {
+            usb::df::zephyr::cdc_ncm_ethernet::destruct(*ncm_function);
+            ncm_function = nullptr;
+        }
+        initialize_function();
+        function_replaced = false;
+    }
+    reopen_device(ncm_config<usb::speed::FULL>(), ncm_config<usb::speed::HIGH>());
+    device_setup_changed = false;
+}
+
 static void reset_test_state()
 {
     if (blocked_tx_started)
@@ -549,6 +596,10 @@ static void reset_test_state()
             k_thread_abort(&udp_probe_thread);
         }
         udp_probe_started = false;
+    }
+    if (device_setup_changed)
+    {
+        restore_device_setup();
     }
 }
 
@@ -1506,6 +1557,42 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_out_ntb_with_unaligned_block_length)
     auto received = receive_udp(socket_fd, received_payload, 2s);
     zassert_equal(received, payload.size(), "The datagram of the NTB was dropped");
     zassert_equal(received_payload[0], 0x3d, "The datagram of the NTB was corrupted");
+}
+
+/// construct() after destruct() must build a new function from the new arguments.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_ethernet_reconstruct)
+{
+    auto* ethernet_dev = DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0));
+    device_setup_changed = true;
+    device()->close();
+    zassert_true(usb::test::host::wait_for_removal(), "The host still sees the closed device");
+    host_device = nullptr;
+
+    auto* old_function = ncm_function;
+    function_replaced = true;
+    usb::df::zephyr::cdc_ncm_ethernet::destruct(*ncm_function);
+    ncm_function = usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(
+        DT_NODELABEL(cdc_ncm_eth0))>(HOST_MAC, {small_ntb_in, small_ntb_out}, ethernet_dev);
+    zassert_not_null(ncm_function, "Failed to construct the NCM function again");
+    // the test configurations refer to the function by its address
+    zassert_equal_ptr(ncm_function, old_function, "The function moved");
+
+    reopen_device(ncm_config<usb::speed::FULL>(), ncm_config<usb::speed::HIGH>());
+    zassert_true(host_device->set_configuration(1), "Failed to set configuration");
+    constexpr usb::control::request get_parameters{usb::cdc::control::GET_NTB_PARAMETERS, 0, 0,
+                                                   sizeof(usb::cdc::ncm::ntb::parameters)};
+    auto parameters = host_device->control_in<usb::cdc::ncm::ntb::parameters>(get_parameters);
+    zassert_true(parameters.has_data(), "Failed to read NCM NTB parameters");
+    zassert_equal(uint32_t(parameters->dwNtbInMaxSize), sizeof(small_ntb_in) / 2,
+                  "The reconstructed function doesn't use its new IN NTB buffer");
+    zassert_equal(uint32_t(parameters->dwNtbOutMaxSize), sizeof(small_ntb_out) / 2,
+                  "The reconstructed function doesn't use its new OUT NTB buffer");
+
+    // and it works
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    exchange_arp(peer, LOCAL_IP);
 }
 
 } // namespace

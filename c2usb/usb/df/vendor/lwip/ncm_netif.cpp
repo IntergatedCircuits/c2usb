@@ -100,7 +100,12 @@ void ncm_netif::worker()
     tick_timer::duration timeout{freertos::forever};
     while (true)
     {
-        std::ignore = this_thread::wait_notification_for(timeout, &event_flags, 0, ~0);
+        // the retry flags set below are kept: the wait overwrites its output even on timeout
+        thread::notify_value received_flags{};
+        if (this_thread::wait_notification_for(timeout, &received_flags, 0, ~0))
+        {
+            event_flags |= received_flags;
+        }
         if (event_flags & TERMINATE_FLAG)
         {
             return;
@@ -158,7 +163,6 @@ void ncm_netif::worker()
                 // a datagram that couldn't be delivered points to reused NTB memory
                 rx_dg_ = {};
             }
-        }
         }
         if (event_flags & DATA_RECEIVED_FLAG)
         {

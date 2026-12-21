@@ -420,6 +420,21 @@ auto make_device_udp_frame(uint8_t marker)
     return frame;
 }
 
+int bind_udp_socket(const std::array<uint8_t, 4>& address)
+{
+    int socket_fd = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+    zassert_true(socket_fd >= 0, "Failed to create UDP socket: %d", errno);
+    udp_socket_fd = socket_fd;
+    ::net_sockaddr_in local_address{};
+    local_address.sin_family = NET_AF_INET;
+    local_address.sin_port = net_htons(TEST_UDP_PORT);
+    local_address.sin_addr = as_net_ipv4(address);
+    zassert_equal(zsock_bind(socket_fd, reinterpret_cast<const net_sockaddr*>(&local_address),
+                             sizeof(local_address)),
+                  0, "Failed to bind UDP socket");
+    return socket_fd;
+}
+
 void initialize_function()
 {
     auto* ethernet_dev = DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0));
@@ -1445,6 +1460,52 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_completion_during_datagram_fill)
             ++received;
         }
     }
+}
+
+/// The NCM specification requires 4 byte alignment for wNdpIndex, but not for wBlockLength:
+/// Linux sets it to the end of the last datagram, when it doesn't pad the NTB.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_out_ntb_with_unaligned_block_length)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    int socket_fd = bind_udp_socket(SECONDARY_LOCAL_IP);
+
+    std::array<uint8_t, 13> payload{};
+    payload.fill(0x3d);
+    auto frame = make_udp_frame(payload, HOST_IP, SECONDARY_LOCAL_IP, 7200, TEST_UDP_PORT);
+
+    // NTH16, then the NDP16, then the datagram, in the layout Linux uses
+    using namespace usb::cdc::ncm;
+    using ntb_header = ntb::header<16>;
+    using ntb_ndp = ntb::datagram_pointer_table<16>;
+    constexpr size_t NDP_OFFSET = sizeof(ntb_header);
+    constexpr size_t NDP_LENGTH = sizeof(ntb_ndp) + sizeof(ntb::datagram_ptr<16>);
+    constexpr size_t DATAGRAM_OFFSET = NDP_OFFSET + NDP_LENGTH;
+    const size_t block_length = DATAGRAM_OFFSET + frame.size();
+    zassert_not_equal(block_length % sizeof(uint32_t), 0, "The test NTB length is aligned");
+
+    std::array<uint32_t, 32> ntb_words{};
+    auto* ntb_data = std_layout_cast<uint8_t*>(ntb_words.data());
+    auto* header = std_layout_cast<ntb_header*>(ntb_data);
+    *header = ntb_header{};
+    header->BlockLength = uint16_t(block_length);
+    header->NdpIndex = uint16_t(NDP_OFFSET);
+    auto* ndp = std_layout_cast<ntb_ndp*>(ntb_data + NDP_OFFSET);
+    ndp->Signature = ntb_ndp::valid_signature();
+    ndp->Length = uint16_t(NDP_LENGTH);
+    ndp->NextNdpIndex = 0;
+    ndp->Datagram[0].DatagramIndex = uint16_t(DATAGRAM_OFFSET);
+    ndp->Datagram[0].DatagramLength = uint16_t(frame.size());
+    ndp->Datagram[1] = {};
+    std::ranges::copy(frame, ntb_data + DATAGRAM_OFFSET);
+
+    zassert_equal(peer.transmit_raw({ntb_data, block_length}), 0,
+                  "Failed to transmit the NTB with an unaligned block length");
+    std::array<uint8_t, 16> received_payload{};
+    auto received = receive_udp(socket_fd, received_payload, 2s);
+    zassert_equal(received, payload.size(), "The datagram of the NTB was dropped");
+    zassert_equal(received_payload[0], 0x3d, "The datagram of the NTB was corrupted");
 }
 
 } // namespace

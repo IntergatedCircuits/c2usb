@@ -14,6 +14,8 @@ class ncm_host_peer
     bool queue_datagram(std::span<const uint8_t> datagram);
     int transmit();
     int transmit_malformed(std::span<const uint8_t> datagram);
+    /// @brief Sends an NTB assembled by the caller, as it is.
+    int transmit_raw(std::span<const uint8_t> ntb) { return transmit_ntb(ntb); }
     int receive(std::span<std::span<const uint8_t>> datagrams, size_t& datagram_count,
                 std::chrono::milliseconds timeout = std::chrono::milliseconds(3000),
                 size_t* ntb_size = nullptr);

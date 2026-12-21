@@ -22,9 +22,10 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
         return false;
     }
     // verify the header first
+    // (the block length needn't be aligned: e.g. Linux ends the NTB with the last datagram)
     auto* hdr = std_layout_cast<const ntb::header<BIT_SIZE>*>(ntb.data());
     if (not hdr->is_signature_valid() or (hdr->BlockLength > ntb.size()) or
-        (hdr->HeaderLength != sizeof(*hdr)) or (hdr->BlockLength % sizeof(uint32_t) != 0))
+        (hdr->HeaderLength != sizeof(*hdr)))
     {
         return false;
     }

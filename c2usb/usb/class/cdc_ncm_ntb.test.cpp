@@ -24,7 +24,7 @@
 //   Signature    [0..3]  "NCMH"
 //   HeaderLength [4..5]  = 12 (0x000C)
 //   Sequence     [6..7]
-//   BlockLength  [8..9]  (total NTB size, must be multiple of 4)
+//   BlockLength  [8..9]  (total NTB size, needn't be aligned)
 //   NdpIndex     [10..11] (offset of first NDP, must be >= 12)
 //
 // NTB-32 header (NTH32) - 16 bytes:
@@ -513,17 +513,19 @@ SUITE(cdc_ncm_ntb)
 
     // --- BlockLength alignment ----------------------------------------------
 
-    TEMPLATE_TEST_CASE("invalid NTB: BlockLength not multiple of 4", ntb16, ntb32)
+    // NCM 1.0 requires alignment for wNdpIndex, not for wBlockLength:
+    // Linux sets it to the end of the last datagram when it doesn't pad the NTB
+    TEMPLATE_TEST_CASE("valid NTB: BlockLength not multiple of 4", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using T = ntb_traits<BIT_SIZE>;
         using index_t = T::index_t;
         auto buf = make_ntb_ndp_at_end<BIT_SIZE>();
-        // Corrupt BlockLength at [8..] to be non-aligned; grow span to match
+        // Make BlockLength non-aligned; grow span to match
         auto bl = static_cast<index_t>(buf.size() + 1);
         buf.push_back(0);
         write_le<index_t>(buf.data() + 8, bl);
-        CHECK(not usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(
+        CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(
             std::span<const uint8_t>(buf.data(), buf.size())));
     };
 

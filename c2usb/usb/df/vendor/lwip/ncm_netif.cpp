@@ -151,6 +151,14 @@ void ncm_netif::worker()
                 netifapi_netif_set_link_down(&netif_);
                 break;
             }
+            if (auto state = function.get_state();
+                (state == cdc::ncm::state::DISABLED) or (state == cdc::ncm::state::ENABLED))
+            {
+                // the host disabled the data interface or disconnected,
+                // a datagram that couldn't be delivered points to reused NTB memory
+                rx_dg_ = {};
+            }
+        }
         }
         if (event_flags & DATA_RECEIVED_FLAG)
         {

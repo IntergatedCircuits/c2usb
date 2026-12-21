@@ -142,6 +142,12 @@ void cdc_ncm_ethernet::perform_work()
     // indicate connection state to network stack
     auto state = function->get_state();
     bool connected = state == cdc::ncm::state::CONNECTED;
+    if ((state == cdc::ncm::state::DISABLED) or (state == cdc::ncm::state::ENABLED))
+    {
+        // the host disabled the data interface or disconnected since the last run,
+        // a datagram that couldn't be delivered then points to reused NTB memory
+        rx_datagram() = {};
+    }
     if (connected)
     {
         ::net_if_carrier_on(netif_);

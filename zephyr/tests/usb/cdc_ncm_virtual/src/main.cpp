@@ -82,6 +82,9 @@ C2USB_USB_TRANSFER_ALIGN(static ntb_array<512>, small_ntb_out){};
 // test_after() then restores the original setup
 bool device_setup_changed{};
 bool function_replaced{};
+// RX packets taken from the network stack's pool, to make the device fail passing datagrams
+std::array<::net_pkt*, CONFIG_NET_PKT_RX_COUNT> held_rx_packets{};
+size_t held_rx_packet_count{};
 
 usb::df::zephyr::udc_mac& usb_mac()
 {
@@ -416,6 +419,27 @@ void reopen_device(usb::df::config::view full_speed_config,
     zassert_equal(ncm_function->get_state(), usb::df::cdc::ncm::state::DISABLED);
 }
 
+void hold_rx_packets()
+{
+    while (held_rx_packet_count < held_rx_packets.size())
+    {
+        auto* packet = net_pkt_rx_alloc(K_NO_WAIT);
+        if (packet == nullptr)
+        {
+            break;
+        }
+        held_rx_packets[held_rx_packet_count++] = packet;
+    }
+}
+
+void release_rx_packets()
+{
+    for (; held_rx_packet_count > 0; --held_rx_packet_count)
+    {
+        net_pkt_unref(held_rx_packets[held_rx_packet_count - 1]);
+    }
+}
+
 /// Passes a frame to the device's Ethernet driver, as the network stack's TX does.
 int driver_send_frame(std::span<const uint8_t> frame)
 {
@@ -531,6 +555,7 @@ static void restore_device_setup()
 
 static void reset_test_state()
 {
+    release_rx_packets();
     if (blocked_tx_started)
     {
         if (ncm_function->get_state() != usb::df::cdc::ncm::state::DISABLED)
@@ -1593,6 +1618,56 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_ethernet_reconstruct)
     activate_data_interface(512);
     connect_network(peer);
     exchange_arp(peer, LOCAL_IP);
+}
+
+/// A datagram the device couldn't pass to the network stack before the host disabled
+/// the data interface must not be delivered after the interface is enabled again.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_reenable_drops_undelivered_rx)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    int socket_fd = bind_udp_socket(SECONDARY_LOCAL_IP);
+
+    // the network stack has no RX packet left, the device keeps the datagram to retry it
+    hold_rx_packets();
+    zassert_true(held_rx_packet_count > 0, "Failed to take the RX packets");
+    std::array<uint8_t, 12> stale_payload{};
+    stale_payload[0] = 0x51;
+    auto stale_frame =
+        make_udp_frame(stale_payload, HOST_IP, SECONDARY_LOCAL_IP, 7300, TEST_UDP_PORT);
+    zassert_true(peer.queue_datagram(stale_frame), "Failed to queue the stale datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the stale datagram");
+    this_thread::sleep_for(50ms);
+
+    // the host resets the data interface
+    set_alt_setting(DATA_INTERFACE, 0);
+    zassert_equal(ncm_function->get_state(), usb::df::cdc::ncm::state::DISABLED);
+    release_rx_packets();
+    set_alt_setting(DATA_INTERFACE, 1);
+    std::array<uint8_t, sizeof(usb::cdc::notification::speed_change) +
+                            sizeof(usb::cdc::notification::header)>
+        notification{};
+    size_t transferred{};
+    zassert_equal(peer.receive_notification(notification, transferred), 0,
+                  "Failed to receive NCM reconnect notification");
+    zassert_true(wait_for_state(usb::df::cdc::ncm::state::CONNECTED),
+                 "NCM did not reconnect after the data interface reset");
+
+    std::array<uint8_t, 12> fresh_payload{};
+    fresh_payload[0] = 0x52;
+    auto fresh_frame =
+        make_udp_frame(fresh_payload, HOST_IP, SECONDARY_LOCAL_IP, 7301, TEST_UDP_PORT);
+    zassert_true(peer.queue_datagram(fresh_frame), "Failed to queue the fresh datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the fresh datagram");
+
+    std::array<uint8_t, 16> received_payload{};
+    auto received = receive_udp(socket_fd, received_payload, 2s);
+    zassert_equal(received, fresh_payload.size(), "The fresh datagram was not received");
+    zassert_equal(received_payload[0], 0x52,
+                  "A datagram received before the data interface reset was delivered");
+    received = receive_udp(socket_fd, received_payload, 100ms);
+    zassert_equal(received, -ETIMEDOUT, "An unexpected datagram was delivered");
 }
 
 } // namespace

@@ -489,10 +489,17 @@ void function::ep_in_callback(const transfer& xfer)
 
 bool function::pop_datagram_from(page_type page, std::span<const uint8_t>& dg)
 {
+    const auto pending_flag = flags_by_page(NTB_PENDING_FLAG, page);
     const auto processing_flags = flags_by_page(NTB_PENDING_FLAG | NTB_MANIPULATE_FLAG, page);
 
-    flag_type flags = out_flags_.fetch_or(processing_flags) & processing_flags;
-    if (flags == flags_by_page(NTB_PENDING_FLAG, page))
+    // only ep_out_callback() sets the pending flag, and only the consumer clears it,
+    // the page may still be receiving without it
+    if ((out_flags_.load() & pending_flag) == 0)
+    {
+        return false;
+    }
+    const auto manipulate_flag = flags_by_page(NTB_MANIPULATE_FLAG, page);
+    if ((out_flags_.fetch_or(manipulate_flag) & manipulate_flag) == 0)
     {
         if (not usb::cdc::ncm::is_valid_ntb<NTB_SIZE>(ntb_out_.span(page)))
         {
@@ -505,20 +512,18 @@ bool function::pop_datagram_from(page_type page, std::span<const uint8_t>& dg)
         ntb_out_.page = page;
         ntb_out_.set_header(ntb_out_.data(page));
     }
-    if (flags != 0)
+
+    // see if there is an unconsumed datagram available in the NTB
+    dg = ntb_out_.pop_datagram();
+
+    // TODO: add capability to check if the NTB is fully processed at the last datagram,
+    // to speed up reception
+
+    if (not dg.empty())
     {
-        // see if there is an unconsumed datagram available in the NTB
-        dg = ntb_out_.pop_datagram();
-
-        // TODO: add capability to check if the NTB is fully processed at the last datagram,
-        // to speed up reception
-
-        if (not dg.empty())
-        {
-            return true;
-        }
-        // NTB is fully processed or malformed
+        return true;
     }
+    // NTB is fully processed or malformed
     out_flags_.fetch_and(flag_type(~processing_flags));
     return false;
 }
@@ -580,8 +585,15 @@ void function::ep_out_callback(const transfer& xfer)
     if (xfer.success())
     {
         ntb_out_.length[page] = xfer.size();
-        auto flags =
-            out_flags_.fetch_xor(flags_by_page(NTB_RECEIVING_FLAG | NTB_PENDING_FLAG, page));
+        // the page is received: set its pending flag, and clear its receiving flag
+        const auto pending_flag = flags_by_page(NTB_PENDING_FLAG, page);
+        const auto receiving_flag = flags_by_page(NTB_RECEIVING_FLAG, page);
+        auto flags = out_flags_.load();
+        while (not out_flags_.compare_exchange_weak(
+            flags, flag_type(static_cast<flag_type>(flags | pending_flag) &
+                             static_cast<flag_type>(~receiving_flag))))
+        {
+        }
 
         // if the previous buffer is processed, pass the newly received
         if ((flags & flags_by_page(NTB_PENDING_FLAG, other(page))) == 0)

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include "reference_array_view.hpp"
 #include "usb/standard/descriptors.hpp"
+#include <type_traits>
 
 namespace usb::df
 {
@@ -153,24 +155,79 @@ class alignas(std::uintptr_t) interface
 static_assert(sizeof(header) == sizeof(interface));
 
 /// @brief Stores information of an endpoint in a configuration.
-class alignas(std::uintptr_t) endpoint : public standard::descriptor::endpoint
+class alignas(std::uintptr_t) endpoint
 {
   public:
     using index = uint8_t;
+    using descriptor_type = standard::descriptor::endpoint;
 
-    /// @brief  Construct an endpoint config element.
-    /// @param  desc: the endpoint descriptor to use for this endpoint
+    /// @brief  Construct a plain endpoint config element.
+    /// @param  desc: the endpoint descriptor to use for this bulk or interrupt endpoint.
+    ///         A bulk endpoint can't have mult bits.
     /// @param  unused: set to true if this endpoint doesn't transfer data,
-    ///         but is required to be present in the configuration descriptor
+    ///         but is required to be present in the configuration descriptor.
     // NOLINTNEXTLINE(*-explicit-constructor)
-    constexpr endpoint(const standard::descriptor::endpoint& desc, bool unused = false)
-        : standard::descriptor::endpoint(desc)
+    endpoint(const descriptor_type& desc, bool unused = false)
     {
-        // only first byte is guaranteed to exist on all platforms
-        reserved_[0] = uint8_t(unused);
+        encode_core(desc);
+        core_.unused = unused;
+        extension_.interval = desc.bInterval;
     }
-    [[nodiscard]] constexpr bool valid() const { return (bLength > 0); }
-    [[nodiscard]] constexpr bool unused() const { return bool(reserved_[0]); }
+
+    // the factories of the endpoint descriptor, so that config::endpoint::bulk() etc. keep working
+    [[nodiscard]] constexpr static descriptor_type bulk(usb::endpoint::address addr, uint16_t mps,
+                                                        uint8_t interval = 0)
+    {
+        return descriptor_type::bulk(addr, mps, interval);
+    }
+    [[nodiscard]] C2USB_STATIC_CONSTEXPR static descriptor_type
+    bulk(usb::endpoint::address addr, usb::speed speed, bool may_nak = false)
+    {
+        return descriptor_type::bulk(addr, speed, may_nak);
+    }
+    [[nodiscard]] constexpr static descriptor_type interrupt(usb::endpoint::address addr,
+                                                             uint16_t mps, uint8_t interval)
+    {
+        return descriptor_type::interrupt(addr, mps, interval);
+    }
+    [[nodiscard]] C2USB_STATIC_CONSTEXPR static descriptor_type
+    interrupt(usb::endpoint::address addr, usb::speed speed, uint8_t interval)
+    {
+        return descriptor_type::interrupt(addr, speed, interval);
+    }
+    [[nodiscard]] constexpr static descriptor_type
+    isochronous(usb::endpoint::address addr, uint16_t mps, usb::endpoint::isochronous::sync sync,
+                usb::endpoint::isochronous::usage usage)
+    {
+        return descriptor_type::isochronous(addr, mps, sync, usage);
+    }
+
+    [[nodiscard]] bool valid() const { return number() != 0; }
+    [[nodiscard]] bool unused() const { return core_.unused; }
+    /// @return the endpoint address, as `bEndpointAddress`
+    [[nodiscard]] usb::endpoint::address address() const
+    {
+        return usb::endpoint::address(static_cast<uint8_t>(core_.address_byte & 0x8FU));
+    }
+    [[nodiscard]] usb::endpoint::type type() const { return core_.type; }
+    /// @return the size of a single packet (`wMaxPacketSize` 10:0)
+    [[nodiscard]] uint16_t packet_size() const { return core_.packet_size; }
+    /// @return the number of additional transactions per high-speed microframe
+    ///         (`wMaxPacketSize` 12:11), always 0 for bulk endpoints
+    [[nodiscard]] uint8_t additional_transactions() const { return core_.mult; }
+    /// @return the `wMaxPacketSize` value of the descriptor, including the mult bits
+    [[nodiscard]] uint16_t max_packet_size() const { return core_.max_packet_size; }
+    /// @return the `bInterval` value of the descriptor
+    [[nodiscard]] uint8_t interval() const
+    {
+        if (type() == usb::endpoint::type::ISOCHRONOUS)
+        {
+            return static_cast<uint8_t>(core_.iso_interval + 1);
+        }
+        return extension_.interval;
+    }
+    /// @return the endpoint descriptor of this endpoint
+    [[nodiscard]] descriptor_type descriptor() const;
     // only works if the interface is used through the make_config() created object
     [[nodiscard]] const config::interface& interface() const;
 
@@ -178,11 +235,74 @@ class alignas(std::uintptr_t) endpoint : public standard::descriptor::endpoint
     endpoint& operator=(const endpoint&) = delete;
     endpoint(endpoint&&) = delete;
     endpoint& operator=(endpoint&&) = delete;
-    // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method): destructor, not a method
     ~endpoint() = default;
 
   private:
-    std::array<uint8_t, sizeof(std::uintptr_t) == 8 ? 9 : 1> reserved_{};
+    /// @brief  A 32-bit word stored in little-endian byte order, so that byte 0 of the element
+    ///         is the address byte on any host.
+    using word_type = std::conditional_t<std::endian::native == std::endian::little,
+                                         bitfilled::host_integer<uint32_t>, le_uint32_t>;
+
+    /// @brief  The 32-bit core, shared by all endpoint element variants.
+    ///         The SuperSpeed fields are only reserved.
+    struct core_word : word_type
+    {
+        BF_COPY_SUPERCLASS(core_word)
+        BF_BITS(uint8_t, 0, 7) address_byte; // overlaps the number, the flags and the direction
+        BF_BITS(uint8_t, 0, 3) number;
+        BF_BITS(usb::endpoint::type, 4, 5) type;
+        BF_BITS(bool, 6) unused; // plain only, reserved in the stream variant
+        // bit 7: direction
+        BF_BITS(uint16_t, 8, 20) max_packet_size; // packet_size and mult, as wMaxPacketSize
+        BF_BITS(uint16_t, 8, 18) packet_size;
+        BF_BITS(uint8_t, 19, 20) mult; // isochronous and interrupt, 0 for bulk
+        // bits 21-24: reserved, SuperSpeed bMaxBurst
+        // bits 25-29 of bulk: reserved, SuperSpeed MaxStreams
+        // bits 25-26 of isochronous: reserved, SuperSpeed Mult
+        // bit 27 of interrupt: reserved, SuperSpeed interrupt usage
+        BF_BITS(uint8_t, 27, 30) iso_interval; // isochronous: bInterval - 1
+        BF_BITS(bool, 31) variant;             // 0: plain, 1: stream
+    };
+    /// @brief  The 32-bit extension of the plain endpoint element.
+    struct extension_word : word_type
+    {
+        BF_COPY_SUPERCLASS(extension_word)
+        BF_BITS(uint8_t, 0, 7) interval;
+        // bits 8-31: reserved, room for a SuperSpeed wBytesPerInterval override
+        // fills up to the second pointer-sized word on 64-bit targets
+        [[no_unique_address]] reserved_t<sizeof(std::uintptr_t) - 4> reserved;
+    };
+    static_assert(sizeof(core_word) == 4, "the endpoint core must fit in 32 bits");
+    static_assert(sizeof(extension_word) == sizeof(std::uintptr_t));
+
+    [[nodiscard]] uint8_t number() const { return core_.number; }
+
+    /// @brief  Sets the core fields that every variant takes from the descriptor.
+    void encode_core(const descriptor_type& desc)
+    {
+        const auto addr = desc.address();
+        const uint16_t mps = desc.wMaxPacketSize;
+        const auto ep_type = desc.bmAttributes.type;
+        assert((addr.number() != 0) and addr.valid());
+        assert((static_cast<unsigned>(mps) >> 13U) == 0);
+        assert(ep_type != usb::endpoint::type::CONTROL);
+        assert((ep_type != usb::endpoint::type::BULK) or
+               ((static_cast<unsigned>(mps) >> 11U) == 0));
+
+        // clears bits 4-6, so type and unused must be set afterwards
+        core_.address_byte = addr;
+        core_.type = ep_type;
+        core_.max_packet_size = mps;
+        if (ep_type == usb::endpoint::type::ISOCHRONOUS)
+        {
+            assert((desc.bInterval >= 1) and (desc.bInterval <= 16));
+            core_.iso_interval = static_cast<uint8_t>(desc.bInterval - 1U);
+        }
+    }
+
+    core_word core_{};
+    [[no_unique_address]] reserved_t<sizeof(std::uintptr_t) - 4> reserved_;
+    extension_word extension_{};
 };
 static_assert(sizeof(header) == sizeof(endpoint));
 
@@ -198,18 +318,15 @@ class alignas(std::uintptr_t) element
     constexpr element(const header& h)
         : raw_(std::bit_cast<decltype(raw_)>(h))
     {}
-    // NOLINTNEXTLINE(*-explicit-constructor)
-    constexpr element(const endpoint& e)
-        : raw_(std::bit_cast<decltype(raw_)>(e))
-    {}
 #else
     element(const header& h)
         : element(&h)
     {}
+#endif
+    // NOLINTNEXTLINE(*-explicit-constructor)
     element(const endpoint& e)
         : element(&e)
     {}
-#endif
     // NOLINTNEXTLINE(*-explicit-constructor)
     element(const interface& i)
         : element(&i)
@@ -222,8 +339,8 @@ class alignas(std::uintptr_t) element
         return false;
     }
     [[nodiscard]] constexpr static bool is_interface(const interface& c) { return c.valid(); }
-    [[nodiscard]] constexpr static bool is_endpoint(const endpoint& c) { return c.valid(); }
-    [[nodiscard]] constexpr static bool is_active_endpoint(const endpoint& c)
+    [[nodiscard]] static bool is_endpoint(const endpoint& c) { return c.valid(); }
+    [[nodiscard]] static bool is_active_endpoint(const endpoint& c)
     {
         return c.valid() and not c.unused();
     }

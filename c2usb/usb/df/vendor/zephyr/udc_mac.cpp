@@ -1152,8 +1152,10 @@ void udc_mac::allocate_endpoints([[maybe_unused]] config::active_endpoint_view c
 
 bool udc_mac::ep_enable(const usb::df::config::endpoint& ep)
 {
-    auto ret = udc_ep_enable(dev_, ep.address(), std::bit_cast<uint8_t>(ep.bmAttributes),
-                             ep.wMaxPacketSize, ep.bInterval);
+    // the UDC API takes the raw descriptor values (wMaxPacketSize with the mult bits)
+    const auto desc = ep.descriptor();
+    auto ret = udc_ep_enable(dev_, desc.address(), std::bit_cast<uint8_t>(desc.bmAttributes),
+                             desc.wMaxPacketSize, desc.bInterval);
     if (ret != 0)
     {
         return false;

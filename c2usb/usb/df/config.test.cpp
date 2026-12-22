@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ios>
 #include <iterator>
 #include <ostream>
@@ -63,6 +64,34 @@ class dummy_function : public usb::df::function
 constexpr auto bulk_ep(uint8_t addr, uint16_t mps = 64)
 {
     return usb::standard::descriptor::endpoint::bulk(usb::endpoint::address(addr), mps);
+}
+
+using ep_desc = usb::standard::descriptor::endpoint;
+
+constexpr ep_desc iso_ep(uint8_t addr, uint16_t mps, uint8_t interval)
+{
+    auto desc = ep_desc::isochronous(usb::endpoint::address(addr), mps,
+                                     usb::endpoint::isochronous::sync::NONE,
+                                     usb::endpoint::isochronous::usage::DATA);
+    desc.bInterval = interval;
+    return desc;
+}
+
+std::array<uint8_t, sizeof(ep_desc)> desc_bytes(const ep_desc& desc)
+{
+    std::array<uint8_t, sizeof(ep_desc)> bytes{};
+    std::memcpy(bytes.data(), &desc, sizeof(desc));
+    return bytes;
+}
+
+/// @brief  Checks that the descriptor survives the trip into a config element and back.
+bool round_trips(const ep_desc& desc, bool unused = false)
+{
+    const usb::df::config::endpoint ep{desc, unused};
+    const auto out = ep.descriptor();
+    return (desc_bytes(out) == desc_bytes(desc)) and ep.valid() and (ep.unused() == unused) and
+           (ep.address() == desc.address()) and (ep.type() == desc.bmAttributes.type) and
+           (ep.max_packet_size() == desc.wMaxPacketSize) and (ep.interval() == desc.bInterval);
 }
 
 } // namespace
@@ -502,5 +531,52 @@ SUITE(usb_df_config)
         const std::array<view, 3> view_arr = {view(cfg), view(cfg2), view()};
         const auto list_from_views = view_list(view_arr);
         CHECK(list_from_views.size() == 2);
+    };
+    TEST_CASE("endpoint element packing")
+    {
+        using usb::endpoint::address;
+        // bulk: full speed, high speed, high speed OUT with a NAK rate, IN with an interval
+        CHECK(round_trips(ep_desc::bulk(address(0x01), 64)));
+        CHECK(round_trips(ep_desc::bulk(address(0x81), 64)));
+        CHECK(round_trips(ep_desc::bulk(address(0x02), 512)));
+        CHECK(round_trips(ep_desc::bulk(address(0x02), 512, 1)));
+        CHECK(round_trips(ep_desc::bulk(address(0x02), 512, 255)));
+        CHECK(round_trips(ep_desc::bulk(address(0x8f), 8, 7)));
+        CHECK(round_trips(ep_desc::bulk(address(0x03), usb::speed::HIGH, true)));
+        CHECK(round_trips(ep_desc::bulk(address(0x83), usb::speed::FULL)));
+        // interrupt: full speed intervals, high speed exponent and mult
+        CHECK(round_trips(ep_desc::interrupt(address(0x81), 8, 1)));
+        CHECK(round_trips(ep_desc::interrupt(address(0x81), 64, 255)));
+        CHECK(round_trips(ep_desc::interrupt(address(0x01), 1024, 16)));
+        CHECK(round_trips(ep_desc::interrupt(address(0x82), 1024 | (1U << 11U), 1)));
+        CHECK(round_trips(ep_desc::interrupt(address(0x82), 1024 | (2U << 11U), 4)));
+        CHECK(round_trips(ep_desc::interrupt(address(0x8e), 2047, 0)));
+        // isochronous: full speed, high speed with mult, every bInterval
+        for (uint8_t interval = 1; interval <= 16; interval++)
+        {
+            CHECK(round_trips(iso_ep(0x01, 1023, interval)));
+            CHECK(round_trips(iso_ep(0x81, 1024 | (2U << 11U), interval)));
+            CHECK(round_trips(iso_ep(0x8f, 0, interval)));
+        }
+        CHECK(round_trips(iso_ep(0x85, 1024 | (1U << 11U), 4)));
+        // the unused flag
+        CHECK(round_trips(ep_desc::interrupt(address(0x8f), 10, 128), true));
+        CHECK(round_trips(ep_desc::bulk(address(0x01), 64), true));
+        CHECK(round_trips(iso_ep(0x01, 1023, 1), true));
+
+        {
+            const config::endpoint ep{ep_desc::bulk(address(0x02), 512, 1)};
+            CHECK(ep.packet_size() == 512);
+            CHECK(ep.additional_transactions() == 0);
+            CHECK(ep.address().direction() == usb::direction::OUT);
+            CHECK(ep.address().number() == 2);
+        }
+        {
+            const config::endpoint ep{iso_ep(0x83, 1024 | (2U << 11U), 4)};
+            CHECK(ep.packet_size() == 1024);
+            CHECK(ep.additional_transactions() == 2);
+            CHECK(ep.interval() == 4);
+            CHECK(ep.address().direction() == usb::direction::IN);
+        }
     };
 };

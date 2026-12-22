@@ -8,7 +8,6 @@
 #include "usb/df/mac.hpp"
 #include "usb/df/message.hpp"
 #include "usb/df/transfer.hpp"
-#include "usb/standard/descriptors.hpp"
 #include "usb/standard/requests.hpp"
 
 namespace usb::df
@@ -206,7 +205,7 @@ uint8_t function::describe_endpoints(const config::interface& iface, df::buffer&
     uint8_t count = 0;
     for (const auto& ep : iface.endpoints())
     {
-        buffer.append(static_cast<const standard::descriptor::endpoint&>(ep));
+        buffer.append(ep.descriptor());
         count++;
     }
     return count;

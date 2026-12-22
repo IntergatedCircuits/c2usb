@@ -61,7 +61,7 @@ class function : public df::named_function
     {
         assert(!iface.primary());
         assert(iface.endpoints().size() == 2);
-        in_ep_mps_ = iface.endpoints()[1].wMaxPacketSize;
+        in_ep_mps_ = iface.endpoints()[1].max_packet_size();
         open_eps(iface.endpoints(), data_ephs_);
     }
 

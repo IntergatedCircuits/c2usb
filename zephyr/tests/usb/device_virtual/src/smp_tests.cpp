@@ -396,4 +396,46 @@ ZTEST(c2usb_usb_device_virtual, test_smp_console_dtr_resets_partial_frame)
                                                    "not-present"),
                  "SMP console did not recover after DTR reset a partial frame");
 }
+
+ZTEST(c2usb_usb_device_virtual, test_smp_console_retries_a_failed_submit)
+{
+    auto* dev = usb::test::host::wait_for_device();
+    zassert_not_null(dev, "No USB device enumerated on virtual host");
+    zassert_true(c2usb::device_virtual::configure_cdc_interface(dev, 0),
+                 "Failed to configure the SMP console CDC function");
+
+    auto request = make_echo_packet("retried", MGMT_OP_WRITE, 57, 'd');
+    auto response = make_echo_packet("retried", MGMT_OP_WRITE_RSP, 57, 'r', true);
+    zassert_true(request.size > 0 and response.size > 0, "Failed to build retry SMP frames");
+
+    // The request's reception frees its UDC buffer, which the next reception takes: the
+    // response fails to be submitted while the UDC has no buffer, and it's the SMP thread's last
+    // write, so only the console's retry of the failed submit sends it once the buffers are back.
+    static std::array<net_buf*, CONFIG_UDC_BUF_COUNT + 1> held{};
+    zassert_true(c2usb::device_virtual::take_udc_buffers(held) < held.size(),
+                 "Failed to exhaust the UDC buffer pool");
+    zassert_equal(c2usb::device_virtual::send_bulk(dev, {request.bytes.data(), request.size}), 0,
+                  "Failed to send SMP request");
+    this_thread::sleep_for(20ms);
+    c2usb::device_virtual::give_udc_buffers(held);
+
+    std::array<uint8_t, 512> output{};
+    size_t output_size{};
+    zassert_true(c2usb::device_virtual::read_until(dev, output, output_size,
+                                                   {response.bytes.data(), response.size}, 0,
+                                                   "not-present"),
+                 "SMP response of a failed submit was not retried");
+
+    // the reception goes on
+    auto next_request = make_echo_packet("next", MGMT_OP_WRITE, 58, 'd');
+    auto next_response = make_echo_packet("next", MGMT_OP_WRITE_RSP, 58, 'r', true);
+    zassert_equal(
+        c2usb::device_virtual::send_bulk(dev, {next_request.bytes.data(), next_request.size}), 0,
+        "Failed to send SMP request after the retry");
+    output_size = 0;
+    zassert_true(c2usb::device_virtual::read_until(dev, output, output_size,
+                                                   {next_response.bytes.data(), next_response.size},
+                                                   0, "not-present"),
+                 "SMP console did not receive after the retry");
+}
 #endif

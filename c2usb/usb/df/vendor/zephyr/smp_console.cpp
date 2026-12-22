@@ -3,13 +3,17 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <tuple>
+#include "c2usb.hpp"
 #include "usb/df/class/cdc_acm.hpp"
 #include "usb/df/vendor/zephyr/smp_console.hpp"
 #include <mgmt/mcumgr/transport/smp_internal.h>
 #include <zephyr/autoconf.h>
+#include <zephyr/drivers/usb/usb_buf.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net_buf.h>
@@ -20,14 +24,15 @@ namespace usb::df::zephyr
 {
 smp_console& smp_console::handle()
 {
+    // the buffers and their slots have to be USB transfer aligned
+    static_assert(((CONFIG_C2USB_MCUMGR_SMP_CONSOLE_TX_BUFFER_SIZE / 2) %
+                   c2usb::USB_TRANSFER_ALIGNMENT) == 0);
     static_assert(
-        ((CONFIG_C2USB_MCUMGR_SMP_CONSOLE_TX_BUFFER_SIZE / 2) % alignof(std::uintptr_t)) == 0);
-    static_assert(
-        ((CONFIG_C2USB_MCUMGR_SMP_CONSOLE_RX_BUFFER_SIZE / 2) % alignof(std::uintptr_t)) == 0);
-    static std::array<uint8_t, CONFIG_C2USB_MCUMGR_SMP_CONSOLE_TX_BUFFER_SIZE> tx alignas(
-        std::uintptr_t);
-    static std::array<uint8_t, CONFIG_C2USB_MCUMGR_SMP_CONSOLE_RX_BUFFER_SIZE> rx alignas(
-        std::uintptr_t);
+        (CONFIG_C2USB_MCUMGR_SMP_CONSOLE_RX_BUFFER_SIZE % c2usb::USB_TRANSFER_ALIGNMENT) == 0);
+    // placed and aligned as the UDC driver needs it
+    static_assert((UDC_BUF_ALIGN % c2usb::USB_TRANSFER_ALIGNMENT) == 0);
+    UDC_STATIC_BUF_DEFINE(tx, CONFIG_C2USB_MCUMGR_SMP_CONSOLE_TX_BUFFER_SIZE);
+    UDC_STATIC_BUF_DEFINE(rx, CONFIG_C2USB_MCUMGR_SMP_CONSOLE_RX_BUFFER_SIZE);
     static smp_console transport(tx, rx);
     return transport;
 }
@@ -35,9 +40,10 @@ smp_console& smp_console::handle()
 smp_console::smp_console(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer)
     : function(CONFIG_C2USB_MCUMGR_SMP_CONSOLE_FUNCTION_NAME[0]
                    ? CONFIG_C2USB_MCUMGR_SMP_CONSOLE_FUNCTION_NAME
-                   : nullptr),
-      tx_buffer_{tx_buffer},
-      rx_buffer_{rx_buffer}
+                   : nullptr,
+               rx_, tx_),
+      tx_{*this, tx_buffer},
+      rx_{*this, rx_buffer}
 {
     smp_.functions.output = smp_tx_packet;
     // still called by older Zephyr versions
@@ -54,7 +60,20 @@ smp_console::smp_console(const std::span<uint8_t>& tx_buffer, const std::span<ui
 
 smp_console::~smp_console()
 {
+    retry_work_.cancel();
     reset_rx();
+}
+
+void smp_console::schedule_retry()
+{
+    // a retry that is scheduled already isn't postponed
+    std::ignore = retry_work_.schedule(std::chrono::milliseconds(5));
+}
+
+void smp_console::retry_work_handler([[maybe_unused]] ::zephyr::work_delayable* work)
+{
+    assert(work == &handle().retry_work_);
+    handle().resume();
 }
 
 void smp_console::set_line(const line_config& old_cfg, const line_config& new_cfg)
@@ -74,12 +93,12 @@ void smp_console::set_active(bool active)
 {
     LOG_DBG("active? %d", active);
     active_.store(active);
-    // data of the previous session isn't sent, a transfer in flight keeps its buffer side
-    tx_buffer_.discard();
+    // data of the previous session isn't sent
+    tx_.discard();
     reset_rx();
     if (active)
     {
-        receive_data(rx_buffer_);
+        resume();
     }
     else
     {
@@ -88,33 +107,27 @@ void smp_console::set_active(bool active)
     }
 }
 
-void smp_console::data_closed()
+smp_console::rx_stream::size_type
+smp_console::rx_stream::on_received([[maybe_unused]] slot_index slot,
+                                    const std::span<uint8_t>& data)
 {
-    // the transfer in flight ended with the endpoint, without a completion
-    tx_buffer_.abort_consume();
-}
-
-void smp_console::data_received(const std::span<uint8_t>& rx)
-{
-    if (not get_line_config().data_terminal_ready())
+    if (owner_.get_line_config().data_terminal_ready())
     {
-        return;
+        // process each line delimited by '\n'
+        for (size_t offset = 0; offset < data.size();)
+        {
+            auto remaining = data.subspan(offset);
+            auto newline = std::ranges::find(remaining, '\n');
+            size_t length = newline == remaining.end()
+                                ? remaining.size()
+                                : static_cast<size_t>(newline - remaining.begin()) + 1;
+
+            owner_.process_rx_range(remaining.first(length));
+            offset += length;
+        }
     }
-
-    // process each line delimited by '\n'
-    for (size_t offset = 0; offset < rx.size();)
-    {
-        auto remaining = rx.subspan(offset);
-        auto newline = std::ranges::find(remaining, '\n');
-        size_t length = newline == remaining.end()
-                            ? remaining.size()
-                            : static_cast<size_t>(newline - remaining.begin()) + 1;
-
-        process_rx_range(remaining.first(length));
-        offset += length;
-    }
-
-    receive_data(rx_buffer_);
+    // nothing to publish
+    return 0;
 }
 
 void smp_console::process_rx_range(const std::span<uint8_t>& rx)
@@ -160,49 +173,27 @@ void smp_console::reset_rx()
     smp_rx_ctxt_.pkt_len = 0;
 }
 
-void smp_console::data_sent(const std::span<const uint8_t>& tx, bool needs_zlp)
-{
-    auto next = tx_buffer_.advance(tx, needs_zlp);
-    if (not next.has_value() or not next->empty())
-    {
-        // buffer space got available, unless ZLP is next
-        tx_signal_.release();
-    }
-
-    if (next.has_value())
-    {
-        if (auto result = send_data(next.value()); result != usb::result::ok)
-        {
-            tx_buffer_.cancel_consume(next.value());
-        }
-    }
-}
-
 int smp_console::smp_tx_raw(const void* data, int len)
 {
     auto* self = &handle();
     assert(len > 0);
-    while (len > 0)
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    auto rest = static_cast<size_t>(len);
+    while (rest > 0)
     {
         if (not self->active_.load())
         {
             return -ENOTCONN;
         }
-        auto count = static_cast<size_t>(len);
-        if (auto to_consume =
-                self->tx_buffer_.write(reinterpret_cast<const uint8_t*>(data), &count);
-            to_consume)
+        if (auto count = self->tx_.write({bytes, rest}); count > 0)
         {
-            if (auto result = self->send_data(to_consume.value()); result != usb::result::ok)
-            {
-                self->tx_buffer_.cancel_consume(to_consume.value());
-                return result.to_int();
-            }
+            bytes += count;
+            rest -= count;
         }
-        if (count > 0)
+        else if (not self->tx_.running())
         {
-            data = static_cast<const uint8_t*>(data) + count;
-            len -= static_cast<int>(count);
+            // the data interface is down
+            return -ENOTCONN;
         }
         else
         {

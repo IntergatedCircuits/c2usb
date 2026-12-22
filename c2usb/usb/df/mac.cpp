@@ -316,7 +316,7 @@ void mac::ep_transfer_complete(endpoint::address addr, const transfer& t)
     if (not ep_handle_current(t.endpoint())) [[unlikely]]
     {
         // submitted with the handle of a previous configuration, after the endpoint was closed
-        return ep_transfer_dropped(addr);
+        return ep_transfer_dropped(addr, t);
     }
     assert(configured());
     const auto& ep = ep_address_to_config(addr);
@@ -333,13 +333,20 @@ void mac::ep_transfer_complete(endpoint::address addr, const transfer& t)
     }
 }
 
-void mac::ep_transfer_dropped(endpoint::address addr)
+void mac::ep_transfer_dropped(endpoint::address addr, const transfer& t)
 {
+    const auto& ep = ep_address_to_config(addr);
+    auto* const stream = ep.stream();
+    if (stream and t.endpoint().valid() and ep_handle_current(t.endpoint())) [[unlikely]]
+    {
+        // reported after the close: the stream doesn't reuse the transfer's buffer before this
+        return stream->complete(transfer(t.data(), 0, transfer::outcome::CANCELLED, t.endpoint()));
+    }
     // The element of the active configuration tells whether the transfer held the busy claim.
     // For the transfer of a previous configuration that's a guess: it's wrong if the endpoint
     // changed between streamed and direct across the configurations (a direct transfer's
     // claim is then kept, or a stream's transfer releases a direct sender's claim).
-    if (not ep_address_to_config(addr).is_stream())
+    if (not stream)
     {
         busy_flags_.clear(addr);
     }

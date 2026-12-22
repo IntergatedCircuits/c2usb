@@ -2,6 +2,12 @@
 #include <algorithm>
 #include <cstring>
 #include <zephyr/kernel.h>
+#include <zephyr/usb/usb_ch9.h>
+extern "C"
+{
+// the UDC API has no C++ linkage guard
+#include <zephyr/drivers/usb/udc.h>
+}
 
 using namespace std::chrono_literals;
 using namespace zephyr;
@@ -113,4 +119,31 @@ bool read_until(usb::test::device* dev, std::span<uint8_t> output, size_t& outpu
     }
     return false;
 }
+size_t take_udc_buffers(std::span<net_buf*> held)
+{
+    const auto* udc = DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0));
+    size_t count = 0;
+    for (; count < held.size(); ++count)
+    {
+        held[count] = udc_ep_buf_alloc(udc, USB_CONTROL_EP_IN, 0);
+        if (held[count] == nullptr)
+        {
+            break;
+        }
+    }
+    return count;
+}
+
+void give_udc_buffers(std::span<net_buf*> held)
+{
+    for (auto*& buf : held)
+    {
+        if (buf != nullptr)
+        {
+            net_buf_unref(buf);
+            buf = nullptr;
+        }
+    }
+}
+
 } // namespace c2usb::device_virtual

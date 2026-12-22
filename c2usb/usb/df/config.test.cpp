@@ -5,20 +5,20 @@
 #include <bit>
 #include <chrono>
 #include <concepts>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ios>
 #include <iterator>
 #include <ostream>
+#include "acm_fixture.hpp"
+#include "death_test.hpp"
 #include "hid/example/high_resolution_mouse.hpp"
 #include "hid/example/simple_keyboard.hpp"
 #include "test_framework.hpp"
 #include "usb/base.hpp"
 #include "usb/class/cdc.hpp"
 #include "usb/class/hid.hpp"
-#include "usb/df/class/cdc_acm.hpp"
 #include "usb/df/class/dfu.hpp"
 #include "usb/df/class/hid.hpp"
 #include "usb/df/config_factory.hpp"
@@ -27,8 +27,6 @@
 #include "usb/df/vendor/microsoft/xinput.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/standard/descriptors.hpp"
-#include <sys/wait.h>
-#include <unistd.h>
 
 namespace usb::df::config
 {
@@ -104,7 +102,9 @@ class dummy_stream : public usb::df::stream::base
   public:
     constexpr dummy_stream() = default;
 
-    void attach(usb::df::mac&, usb::df::ep_handle, uint8_t) override {}
+    void attach(usb::df::mac&, usb::df::ep_handle, const usb::df::config::endpoint&,
+                uint8_t) override
+    {}
     void detach() override {}
     void complete(const usb::df::transfer&) override {}
     [[nodiscard]] bool in_flight() const override { return false; }
@@ -133,7 +133,9 @@ class plain_values_stream : public usb::df::stream::base
   public:
     constexpr plain_values_stream() = default;
 
-    void attach(usb::df::mac&, usb::df::ep_handle, uint8_t) override {}
+    void attach(usb::df::mac&, usb::df::ep_handle, const usb::df::config::endpoint&,
+                uint8_t) override
+    {}
     void detach() override {}
     void complete(const usb::df::transfer&) override {}
     [[nodiscard]] bool in_flight() const override { return false; }
@@ -148,23 +150,6 @@ bool iso_round_trips(const ep_desc& desc)
     return (desc_bytes(out) == desc_bytes(desc)) and ep.valid() and ep.is_stream() and
            (ep.address() == desc.address()) and (ep.type() == desc.bmAttributes.type) and
            (ep.max_packet_size() == desc.wMaxPacketSize) and (ep.interval() == desc.bInterval);
-}
-
-/// @brief  Tells whether the callable aborts (fails an assertion), in a child process.
-template <typename F>
-bool aborts(F&& f)
-{
-    const pid_t pid = fork();
-    if (pid == 0)
-    {
-        // the child's assertion message isn't part of the test output
-        close(STDERR_FILENO);
-        std::forward<F>(f)();
-        _exit(0);
-    }
-    int status{};
-    waitpid(pid, &status, 0);
-    return WIFSIGNALED(status) and (WTERMSIG(status) == SIGABRT);
 }
 
 } // namespace
@@ -273,7 +258,7 @@ SUITE(usb_df_config)
     TEST_CASE("full config")
     {
         static constexpr auto speed = usb::speed::FULL;
-        static cdc::acm::function serial{};
+        static test::acm_serial serial{};
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
         static microsoft::xfunction xpad_kb{high_resolution_mouse::instance()};
@@ -398,7 +383,7 @@ SUITE(usb_df_config)
     TEST_CASE("mutating configuration")
     {
         constexpr auto config_header = header(power::bus(500, remote_wakeup));
-        static cdc::acm::function serial{};
+        static test::acm_serial serial{};
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
         static microsoft::xfunction xpad_kb{high_resolution_mouse::instance()};
@@ -449,7 +434,7 @@ SUITE(usb_df_config)
     TEST_CASE("removing functions with endpoints")
     {
         constexpr auto config_header = header(power::bus(500, remote_wakeup));
-        static cdc::acm::function serial{};
+        static test::acm_serial serial{};
         static usb::df::hid::function hid_kb{simple_keyboard::instance(),
                                              usb::hid::boot_protocol_mode::KEYBOARD};
         static dfu::runtime_function dfu_runtime{"dfu", [] {}};
@@ -724,20 +709,20 @@ SUITE(usb_df_config)
 
 #ifndef NDEBUG
         // interrupt endpoints can't be streamed
-        CHECK(aborts(
+        CHECK(test::aborts(
             []
             {
                 const config::endpoint ep{ep_desc::interrupt(address(0x81), 8, 1), stream};
                 std::ignore = ep;
             }));
-        CHECK(!aborts(
+        CHECK(!test::aborts(
             []
             {
                 const config::endpoint ep{ep_desc::bulk(address(0x81), 8), stream};
                 std::ignore = ep;
             }));
         // the NAK rate of a streamed bulk endpoint is 0 or 1
-        CHECK(aborts(
+        CHECK(test::aborts(
             []
             {
                 const config::endpoint ep{ep_desc::bulk(address(0x01), 512, 2), stream};

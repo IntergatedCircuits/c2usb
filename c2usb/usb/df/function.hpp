@@ -17,7 +17,14 @@ class function : public message_target
 {
   public:
     void handle_control_request(message& msg, const config::interface& iface);
-    void handle_control_request(message& msg, ep_handle eph);
+    /// @brief  Called once per control transfer addressed to one of the function's endpoints, of
+    ///         any request type, at the same point as @ref control_request(). By default only the
+    ///         standard requests are handled. An override handles what it specializes, and passes
+    ///         the rest to @ref handle_std_ep_request().
+    ///         The request must be replied to exactly once before returning.
+    /// @param  msg: the control message to reply to
+    /// @param  eph: the handle of the endpoint the request is addressed to, which may be closed
+    virtual void handle_control_request(message& msg, ep_handle eph);
 
     virtual void describe_config(const config::interface& iface, uint8_t if_index,
                                  df::buffer& buffer) const = 0;
@@ -142,15 +149,17 @@ class function : public message_target
     /// @param  msg: the control message to reply to
     /// @param  iface: the interface the request is addressed to
     virtual void control_request(message& msg, const config::interface& iface);
-    /// @brief  Called when the host requests an endpoint HALT state change.
-    ///         The MAC must reset the endpoint's data toggle when the halt is cleared.
-    /// @return true to accept the change, false to STALL the request
-    virtual bool control_endpoint_state([[maybe_unused]] ep_handle eph,
-                                        // NOLINTNEXTLINE(performance-unnecessary-value-param)
-                                        [[maybe_unused]] standard::endpoint::status new_state)
+    /// @brief  What the host has done to an endpoint's halt, even if it was in that state already.
+    enum class halt_change : uint8_t
     {
-        return true;
-    }
+        NONE,
+        SET,
+        CLEARED,
+    };
+    /// @brief  Handles the standard endpoint requests, and rejects any other, so it always replies.
+    ///         The MAC must reset the endpoint's data toggle when the halt is cleared.
+    /// @return the HALT change that was applied, e.g. to resume a stream once the halt is cleared
+    halt_change handle_std_ep_request(message& msg, ep_handle eph);
 
     virtual void send_string(uint8_t rel_index, string_message& smsg);
 

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <array>
 #include <atomic>
 #include <optional>
 #include "usb/df/class/cdc_acm.hpp"
-#include "usb/serial_buffer.hpp"
+#include "usb/df/stream/bulk.hpp"
+#include "usb/df/stream/bulk_out.hpp"
+#include "usb/df/stream/byte_in.hpp"
 #include <zephyr/shell/shell.h>
 #include <zephyr/work_queue.hpp>
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
@@ -22,16 +25,44 @@ class shell : public usb::df::cdc::acm::function
 #endif
 
   private:
+    using slot_index = stream::bulk::slot_index;
+    static constexpr slot_index SLOTS = 2;
+    class tx_stream final : public stream::byte_in
+    {
+      public:
+        tx_stream(shell& owner, const std::span<uint8_t>& buffer)
+            : stream::byte_in(buffer, SLOTS), owner_(owner)
+        {}
+
+      private:
+        void on_space() override { owner_.tx_done_handler(); }
+        void on_retry_needed() override { owner_.schedule_retry(); }
+
+        shell& owner_;
+    };
+    class rx_stream final : public stream::bulk_out
+    {
+      public:
+        rx_stream(shell& owner, const std::span<uint8_t>& buffer)
+            : stream::bulk_out(buffer, SLOTS), owner_(owner)
+        {}
+
+      private:
+#if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
+        // takes the SMP frames out of the data, the shell reads the rest
+        size_type on_received(slot_index slot, const std::span<uint8_t>& data) override;
+#endif
+        void on_data() override { owner_.rx_ready_handler(); }
+        void on_retry_needed() override { owner_.schedule_retry(); }
+
+        shell& owner_;
+    };
+
     shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer);
     ~shell();
 
     void set_line(const line_config& old_cfg, const line_config& new_cfg) override;
     void reset_line() override;
-    void data_sent(const std::span<const uint8_t>& tx, bool needs_zlp) override;
-    void data_received(const std::span<uint8_t>& rx) override;
-    void data_closed() override;
-
-    void receive_buffer_data();
 
     static int shell_tp_init(const ::shell_transport* transport, const void* config,
                              ::shell_transport_handler_t evt_handler, void* context);
@@ -56,26 +87,18 @@ class shell : public usb::df::cdc::acm::function
 
     static void state_work_handler(::zephyr::work_delayable* work);
     void state_work();
+    void schedule_retry();
 
     ::shell_transport_handler_t tp_handler_{};
     void* shell_context_{};
     ::zephyr::work_delayable state_work_{&shell::state_work_handler};
     std::atomic<bool> active_;
-    serial_tx_buffer tx_buffer_;
+    tx_stream tx_;
+    rx_stream rx_;
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
-    class rx_buffer : public serial_rx_buffer
-    {
-      public:
-        using serial_rx_buffer::read;
-        using serial_rx_buffer::serial_rx_buffer;
-
-      private:
-        std::array<uint8_t, 2> restored_bytes_{};
-
-      public:
-        size_type read(uint8_t* data, size_type length, bool restore);
-        bool set_produced(const std::span<uint8_t>& data, uint8_t restored_byte);
-    } rx_buffer_;
+    // Per slot, a byte to read before its data, 0 if none: the end of the previous slot, held back
+    // as a possible SMP frame start.
+    std::array<uint8_t, SLOTS> restored_bytes_{};
     ::smp_transport smp_{};
     ::mcumgr_serial_rx_ctxt smp_rx_ctxt_{};
     std::array<uint8_t, MCUMGR_SERIAL_MAX_FRAME> smp_rx_fragment_{};
@@ -85,9 +108,6 @@ class shell : public usb::df::cdc::acm::function
     static uint16_t smp_get_mtu(const ::net_buf* buf);
     static int smp_tx_raw(const void* data, int len);
     std::optional<uint8_t> consume_smp_data(std::span<uint8_t>& rx);
-
-#else
-    serial_rx_buffer rx_buffer_;
 #endif // CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
 };
 

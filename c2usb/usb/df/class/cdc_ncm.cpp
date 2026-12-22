@@ -178,8 +178,10 @@ void function::disable(const config::interface& iface)
 {
     if (iface.primary())
     {
+        close_notify_ep();
+        return;
     }
-    else if (auto old_state = state_.exchange(state::DISABLED); old_state != state::DISABLED)
+    if (auto old_state = state_.exchange(state::DISABLED); old_state != state::DISABLED)
     {
         // TODO: clear more flags?
         in_flags_.fetch_and(flag_type(~NTB_CONNECTED_FLAG));
@@ -192,8 +194,7 @@ void function::disable(const config::interface& iface)
 
         cancel_ep(ep_notify_handle());
     }
-    // close endpoints
-    cdc::function::disable(iface);
+    close_data_eps();
 }
 
 void function::power_state_change(power::state power_state, [[maybe_unused]] bool remote_wake)

@@ -59,7 +59,8 @@ class transfer;
 ///           direct transfers, without the busy flag: the stream claims with its own in-flight
 ///           count. The direct transfers are rejected on the endpoint.
 ///         - ep_transfer_complete() hands its transfers to stream::base::complete() instead of the
-///           function's callback, and doesn't touch its busy flag. ep_cancel() and
+///           function's callback, and doesn't touch its busy flag. So does ep_transfer_dropped()
+///           with a transfer of the active configuration, as cancelled. ep_cancel() and
 ///           ep_change_stall() work as for any endpoint, their cancellations reach the stream.
 class mac : public message_target
 {
@@ -249,9 +250,10 @@ class mac : public message_target
     void ep_transfer_complete(endpoint::address addr, const transfer& t);
 
     /// @brief  The port calls this instead of @ref ep_transfer_complete() for a transfer whose
-    ///         completion isn't delivered: only releases the endpoint's claim, unless the endpoint
-    ///         is streamed in the active configuration (a stream's transfer holds no claim).
-    void ep_transfer_dropped(endpoint::address addr);
+    ///         completion isn't delivered (e.g. reported after its endpoint was closed). It
+    ///         releases the endpoint's claim, or reports the transfer to its stream as cancelled.
+    /// @param  t: the transfer, with its data pointer and the handle it was submitted with
+    void ep_transfer_dropped(endpoint::address addr, const transfer& t);
 
     /// @brief  Tells whether the endpoint is open, see @ref ep_open() and @ref ep_close().
     [[nodiscard]] bool ep_is_open(endpoint::address addr) const { return open_flags_.test(addr); }

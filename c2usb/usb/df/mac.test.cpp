@@ -4,7 +4,11 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
+#include "death_test.hpp"
+#include "fake_mac.hpp"
 #include "test_framework.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/config_factory.hpp"
@@ -29,13 +33,6 @@ std::vector<std::string>& events()
     return log;
 }
 
-std::string hex(uint8_t value)
-{
-    constexpr std::array<char, 16> digits{'0', '1', '2', '3', '4', '5', '6', '7',
-                                          '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
-    return {digits[value >> 4U], digits[value & 0xfU]};
-}
-
 std::string outcome(const transfer& t)
 {
     if (t.success())
@@ -45,98 +42,8 @@ std::string outcome(const transfer& t)
     return t.cancelled() ? "cancelled" : "stall";
 }
 
-/// @brief  A port that holds the enqueued transfers until the test completes them, and reports
-///         their cancellations synchronously, as the MCUX port does.
-class fake_mac : public usb::df::mac
-{
-  public:
-    struct pending
-    {
-        address addr;
-        transfer xfer;
-    };
-
-    /// @brief  Completes the oldest pending transfer of the endpoint.
-    bool complete(address addr, uint16_t size)
-    {
-        auto it =
-            std::ranges::find_if(pending_, [addr](const pending& p) { return p.addr == addr; });
-        if (it == pending_.end())
-        {
-            return false;
-        }
-        auto t = transfer(it->xfer.data(), size, transfer::outcome::SUCCESS, it->xfer.endpoint());
-        pending_.erase(it);
-        ep_transfer_complete(addr, t);
-        return true;
-    }
-    [[nodiscard]] size_t pending_count(address addr) const
-    {
-        return static_cast<size_t>(
-            std::ranges::count_if(pending_, [addr](const pending& p) { return p.addr == addr; }));
-    }
-    /// @brief  Takes the oldest pending transfer of the endpoint without reporting it, to report
-    ///         it later, e.g. after a configuration change.
-    transfer take(address addr)
-    {
-        auto it =
-            std::ranges::find_if(pending_, [addr](const pending& p) { return p.addr == addr; });
-        auto t = it->xfer;
-        pending_.erase(it);
-        return t;
-    }
-    void report(address addr, const transfer& t) { ep_transfer_complete(addr, t); }
-    void drop(address addr) { ep_transfer_dropped(addr); }
-    [[nodiscard]] bool claimed(address addr) const { return ep_is_claimed(addr); }
-
-    std::vector<ep_desc> enabled_; // NOLINT(*-non-private-member-variables-in-classes)
-
-  private:
-    bool ep_enable(const ep_desc& desc) override
-    {
-        events().push_back("enable " + hex(desc.address()));
-        enabled_.push_back(desc);
-        return true;
-    }
-    usb::result ep_disable(address addr) override
-    {
-        events().push_back("disable " + hex(addr));
-        cancel(addr);
-        return usb::result::ok;
-    }
-    usb::result ep_enqueue(const transfer& xfer) override
-    {
-        auto addr = ep_handle_to_address(xfer.endpoint());
-        events().push_back("enqueue " + hex(addr));
-        pending_.push_back({addr, xfer});
-        return usb::result::ok;
-    }
-    usb::result ep_dequeue(address addr) override
-    {
-        cancel(addr);
-        return usb::result::ok;
-    }
-    usb::result ep_halt(address addr, bool stall) override
-    {
-        if (stall and ep_is_claimed(addr))
-        {
-            events().push_back("halt dequeue " + hex(addr));
-            cancel(addr);
-        }
-        return usb::result::ok;
-    }
-    void cancel(address addr)
-    {
-        while (pending_count(addr) > 0)
-        {
-            auto t = take(addr);
-            ep_transfer_complete(addr,
-                                 transfer(t.data(), 0, transfer::outcome::CANCELLED, t.endpoint()));
-        }
-    }
-
-    std::vector<pending> pending_;
-};
+using test::fake_mac;
+using test::hex;
 
 /// @brief  A stream that records the MAC's calls, and resubmits from its completions while
 ///         told to.
@@ -165,7 +72,8 @@ class loop_stream : public usb::df::stream::base
     [[nodiscard]] unsigned completions() const { return completions_; }
     [[nodiscard]] bool in_flight() const override { return in_flight_ > 0; }
 
-    void attach(usb::df::mac& m, ep_handle eph, uint8_t alt_setting) override
+    void attach(usb::df::mac& m, ep_handle eph, const usb::df::config::endpoint&,
+                uint8_t alt_setting) override
     {
         events().push_back(std::string("attach ") + name_);
         mac_ = &m;
@@ -278,6 +186,10 @@ struct fixture
                    usb::df::config::endpoint(ep_desc::bulk(PLAIN_IN, 64))})))
     {
         events().clear();
+        mac.log = [](const std::string& text)
+        {
+            events().push_back(text);
+        };
     }
 
     void configure(uint8_t alt_setting = 0)
@@ -294,6 +206,76 @@ struct fixture
         mac.set_config({});
     }
 };
+
+/// @brief  A function with a single endpoint, opened according to its config element.
+class single_ep_function final : public usb::df::function
+{
+  public:
+    single_ep_function()
+        : usb::df::function(0)
+    {}
+
+    void describe_config(const usb::df::config::interface&, uint8_t,
+                         usb::df::buffer&) const override
+    {}
+    usb::result send() { return send_ep(ephs_[0], data_); }
+    usb::result stall(bool stall) { return stall_ep(ephs_[0], stall); }
+    [[nodiscard]] ep_handle handle() const { return ephs_[0]; }
+
+  private:
+    void enable(const usb::df::config::interface& iface, uint8_t) override
+    {
+        const auto eps = iface.endpoints();
+        streamed_ = eps[0].is_stream();
+        streamed_ ? open_streams(eps, ephs_) : open_eps(eps, ephs_);
+    }
+    void disable(const usb::df::config::interface&) override
+    {
+        streamed_ ? close_streams(ephs_) : close_eps(ephs_);
+    }
+
+    std::array<ep_handle, 1> ephs_{};
+    std::array<uint8_t, 8> data_{};
+    bool streamed_{};
+};
+
+struct single_ep_fixture
+{
+    fake_mac mac;
+    single_ep_function func;
+    usb::df::config::elements<4> cfg;
+
+    explicit single_ep_fixture(const usb::df::config::endpoint& ep)
+        : cfg(usb::df::config::make_config(
+              usb::df::config::header(usb::df::config::power::bus(100)),
+              usb::df::config::to_elements({usb::df::config::interface(func), ep})))
+    {
+        events().clear();
+        mac.log = [](const std::string& text)
+        {
+            events().push_back(text);
+        };
+        const auto cfg_view = usb::df::config::view(cfg);
+        mac.set_config(cfg_view);
+        func.init(cfg_view.interfaces()[0], &mac);
+    }
+    ~single_ep_fixture()
+    {
+        const auto cfg_view = usb::df::config::view(cfg);
+        func.deinit(cfg_view.interfaces()[0]);
+        mac.set_config({});
+    }
+    single_ep_fixture(const single_ep_fixture&) = delete;
+    single_ep_fixture& operator=(const single_ep_fixture&) = delete;
+    single_ep_fixture(single_ep_fixture&&) = delete;
+    single_ep_fixture& operator=(single_ep_fixture&&) = delete;
+};
+
+constexpr ep_desc iso_desc(address addr)
+{
+    return ep_desc::isochronous(addr, 64, usb::endpoint::isochronous::sync::NONE,
+                                usb::endpoint::isochronous::usage::DATA);
+}
 
 bool events_are(std::initializer_list<const char*> expected)
 {
@@ -355,16 +337,16 @@ SUITE(usb_df_mac_stream)
         f.deconfigure();
     };
 
-    TEST_CASE("direct transfers are rejected on a streamed endpoint")
+    TEST_CASE("a stream and direct transfers on their own endpoints")
     {
         fixture f;
         f.configure();
         events().clear();
-        CHECK((f.func.receive(0) == result::operation_not_permitted));
-        CHECK((f.func.send(1) == result::operation_not_permitted));
-        CHECK(f.mac.pending_count(STREAM_OUT) == 0);
-        CHECK(f.mac.pending_count(STREAM_IN) == 0);
-        // the rejection left no claim: the stream submits, and the plain endpoint sends, twice
+#ifndef NDEBUG
+        // a direct transfer on a streamed endpoint
+        CHECK(test::aborts([&] { std::ignore = f.func.receive(0); }));
+        CHECK(test::aborts([&] { std::ignore = f.func.send(1); }));
+#endif
         CHECK((f.in.start() == result::ok));
         CHECK((f.func.send(2) == result::ok));
         CHECK((f.func.send(2) == result::device_or_resource_busy));
@@ -377,6 +359,7 @@ SUITE(usb_df_mac_stream)
         f.deconfigure();
     };
 
+#ifndef NDEBUG
     TEST_CASE("a stream can only submit on a streamed endpoint")
     {
         fixture f;
@@ -384,7 +367,9 @@ SUITE(usb_df_mac_stream)
         // what a stream would submit with the plain endpoint's handle
         struct rogue : usb::df::stream::base
         {
-            void attach(usb::df::mac&, ep_handle, uint8_t) override {}
+            void attach(usb::df::mac&, ep_handle, const usb::df::config::endpoint&,
+                        uint8_t) override
+            {}
             void detach() override {}
             void complete(const transfer&) override {}
             [[nodiscard]] bool in_flight() const override { return false; }
@@ -393,10 +378,10 @@ SUITE(usb_df_mac_stream)
                 return submit(m, transfer(eph, nullptr, 0));
             }
         };
-        CHECK((rogue::try_submit(f.mac, f.func.handle(2)) == result::operation_not_permitted));
-        CHECK(f.mac.pending_count(PLAIN_IN) == 0);
+        CHECK(test::aborts([&] { std::ignore = rogue::try_submit(f.mac, f.func.handle(2)); }));
         f.deconfigure();
     };
+#endif
 
     TEST_CASE("cancel and close deliver the cancellations to the attached stream")
     {
@@ -457,5 +442,142 @@ SUITE(usb_df_mac_stream)
         CHECK(f.mac.complete(PLAIN_IN, 4));
         CHECK(events_are({"enqueue 82", "enqueue 01", "complete out ok", "callback 82 ok"}));
         f.deconfigure();
+    };
+
+#ifndef NDEBUG
+    TEST_CASE("only the allowed endpoint variants are opened")
+    {
+        CHECK(test::aborts([] { const single_ep_fixture f{iso_desc(PLAIN_IN)}; }));
+
+        // the MAC's own check, as the element's constructor asserts for an interrupt endpoint
+        loop_stream in{"in"};
+        single_ep_fixture f{{ep_desc::bulk(STREAM_IN, 64), in}};
+        CHECK(test::aborts([&]
+                           { std::ignore = f.mac.ep_open(ep_desc::interrupt(STREAM_IN, 64, 1)); }));
+    };
+#endif
+
+    TEST_CASE("a streamed isochronous endpoint")
+    {
+        loop_stream in{"in"};
+        single_ep_fixture f{{iso_desc(STREAM_IN), in}};
+        CHECK(f.func.handle().valid());
+        CHECK(events_are({"enable 81", "attach in"}));
+#ifndef NDEBUG
+        CHECK(test::aborts([&] { std::ignore = f.func.send(); }));
+        CHECK(test::aborts([&] { std::ignore = f.func.stall(true); }));
+        CHECK(test::aborts([&] { std::ignore = f.func.stall(false); }));
+#endif
+    };
+};
+
+SUITE(usb_df_mac_sof)
+{
+    TEST_CASE("SOFs reach the functions of the interfaces that request them")
+    {
+        class sof_function final : public usb::df::function
+        {
+          public:
+            sof_function()
+                : usb::df::function(0)
+            {}
+            void describe_config(const usb::df::config::interface&, uint8_t,
+                                 usb::df::buffer&) const override
+            {}
+            void sof_callback(const usb::df::config::interface& iface, uint32_t ticks) override
+            {
+                calls.emplace_back(&iface, ticks);
+            }
+
+            std::vector<std::pair<const usb::df::config::interface*, uint32_t>> calls;
+        };
+        fake_mac mac;
+        sof_function func;
+        sof_function silent;
+        const auto cfg = usb::df::config::make_config(
+            usb::df::config::header(usb::df::config::power::bus(100)),
+            usb::df::config::to_elements({usb::df::config::interface(func, 0, 0, true)}),
+            usb::df::config::to_elements({usb::df::config::interface(silent)}));
+        const auto view = usb::df::config::view(cfg);
+        const auto called = [&](std::initializer_list<uint32_t> expected)
+        {
+            return std::ranges::equal(func.calls, expected,
+                                      [&](const auto& call, uint32_t ticks)
+                                      {
+                                          return (call.first == &view.interfaces()[0]) and
+                                                 (call.second == ticks);
+                                      }) and
+                   silent.calls.empty();
+        };
+
+        mac.sof_event(1);
+        CHECK(called({}));
+        mac.set_config(view);
+        mac.sof_event(2);
+        mac.sof_event(5);
+        CHECK(called({2, 5}));
+        mac.set_config({});
+        mac.sof_event(6);
+        CHECK(called({2, 5}));
+    };
+
+    TEST_CASE("a function forwards the SOFs to its open streams")
+    {
+        class sof_stream final : public usb::df::stream::base
+        {
+          public:
+            void attach(usb::df::mac&, ep_handle, const usb::df::config::endpoint&,
+                        uint8_t) override
+            {}
+            void detach() override {}
+            void complete(const transfer&) override {}
+            [[nodiscard]] bool in_flight() const override { return false; }
+            void sof_callback(uint32_t ticks) override { calls.push_back(ticks); }
+
+            std::vector<uint32_t> calls;
+        };
+        class forwarding_function final : public usb::df::function
+        {
+          public:
+            forwarding_function()
+                : usb::df::function(0)
+            {}
+            void describe_config(const usb::df::config::interface&, uint8_t,
+                                 usb::df::buffer&) const override
+            {}
+            void sof_callback(const usb::df::config::interface& iface, uint32_t ticks) override
+            {
+                forward_sof(iface, ticks);
+            }
+
+          private:
+            void enable(const usb::df::config::interface& iface, uint8_t) override
+            {
+                open_streams(iface.endpoints(), ephs_);
+            }
+            void disable(const usb::df::config::interface&) override { close_streams(ephs_); }
+
+            std::array<ep_handle, 1> ephs_{};
+        };
+        fake_mac mac;
+        sof_stream stream;
+        forwarding_function func;
+        const auto cfg = usb::df::config::make_config(
+            usb::df::config::header(usb::df::config::power::bus(100)),
+            usb::df::config::to_elements({usb::df::config::interface(func, 0, 0, true),
+                                          usb::df::config::endpoint(iso_desc(STREAM_IN), stream)}));
+        const auto view = usb::df::config::view(cfg);
+
+        mac.set_config(view);
+        mac.sof_event(1);
+        CHECK(stream.calls.empty());
+        func.init(view.interfaces()[0], &mac);
+        mac.sof_event(2);
+        mac.sof_event(5);
+        CHECK((stream.calls == std::vector<uint32_t>{2, 5}));
+        func.deinit(view.interfaces()[0]);
+        mac.sof_event(6);
+        CHECK(stream.calls.size() == 2U);
+        mac.set_config({});
     };
 };

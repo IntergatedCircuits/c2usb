@@ -105,7 +105,9 @@ void function::enable(const config::interface& iface, [[maybe_unused]] uint8_t a
     }
     else
     {
-        open_data_eps(iface);
+        open_data_streams(iface);
+        rx_.start();
+        tx_.start();
     }
 }
 
@@ -115,26 +117,31 @@ void function::disable(const config::interface& iface)
     {
         reset_line();
         line_config_ = {};
+        close_notify_ep();
     }
-    cdc::function::disable(iface);
-    if (not iface.primary())
+    else
     {
-        data_closed();
+        tx_.stop();
+        rx_.stop();
+        close_data_streams();
     }
 }
 
-void function::ep_callback(const transfer& xfer)
+void function::power_state_change(usb::power::state new_state, bool remote_wake)
 {
-    if (xfer.endpoint() == ep_out_handle())
+    cdc::function::power_state_change(new_state, remote_wake);
+    if (new_state == usb::power::state::L0_ON)
     {
-        return data_received(std::span<uint8_t>(xfer.data(), xfer.transferred_size()));
+        resume();
     }
-    if (xfer.endpoint() == ep_in_handle())
+}
+
+void function::handle_control_request(message& msg, ep_handle eph)
+{
+    if (handle_std_ep_request(msg, eph) == halt_change::CLEARED)
     {
-        return data_sent(std::span<const uint8_t>(xfer.data(), xfer.transferred_size()),
-                         xfer.needs_zlp(in_ep_mps()));
+        resume();
     }
-    // notification sent
 }
 
 } // namespace usb::df::cdc::acm

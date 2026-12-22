@@ -92,31 +92,40 @@ void function::handle_control_request(message& msg, const config::interface& ifa
 
 void function::handle_control_request(message& msg, ep_handle eph)
 {
+    handle_std_ep_request(msg, eph);
+}
+
+function::halt_change function::handle_std_ep_request(message& msg, ep_handle eph)
+{
     using namespace standard::endpoint;
-    status ep_status{};
 
     switch (msg.request())
     {
     case SET_FEATURE:
     case CLEAR_FEATURE:
-        if (msg.request().wValue == feature::HALT)
+    {
+        const bool halt = msg.request() == SET_FEATURE;
+        if ((msg.request().wValue == feature::HALT) and (stall_ep(eph, halt) == result::ok))
         {
-            ep_status.halt = msg.request() == SET_FEATURE;
-            if (control_endpoint_state(eph, ep_status) and
-                (stall_ep(eph, ep_status.halt) == result::ok))
-            {
-                return msg.confirm();
-            }
+            msg.confirm();
+            return halt ? halt_change::SET : halt_change::CLEARED;
         }
-        return msg.reject();
+        break;
+    }
 
     case GET_STATUS:
+    {
+        status ep_status{};
         ep_status.halt = mac_.load()->ep_is_stalled(eph);
-        return msg.send_value(ep_status);
+        msg.send_value(ep_status);
+        return halt_change::NONE;
+    }
 
     default:
-        return msg.reject();
+        break;
     }
+    msg.reject();
+    return halt_change::NONE;
 }
 
 void function::init(const config::interface& iface, mac* m)
@@ -158,7 +167,7 @@ ep_handle function::open_stream(const config::endpoint& ep, uint8_t alt_setting)
         const auto eph = mac_ptr->ep_open(ep.descriptor(alt_setting));
         if (eph.valid())
         {
-            stream->attach(*mac_ptr, eph, alt_setting);
+            stream->attach(*mac_ptr, eph, ep, alt_setting);
         }
         return eph;
     }

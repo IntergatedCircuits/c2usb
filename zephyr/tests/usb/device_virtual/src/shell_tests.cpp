@@ -150,3 +150,32 @@ ZTEST(c2usb_usb_device_virtual, test_shell_cdc_dtr_toggle_keeps_receiving)
         c2usb::device_virtual::read_until(dev, output, output_size, {}, 1, "C2USB_EDGE_MARK"),
         "Shell output was not received after a DTR toggle");
 }
+
+ZTEST(c2usb_usb_device_virtual, test_shell_cdc_retries_a_failed_submit)
+{
+    auto* dev = usb::test::host::wait_for_device();
+    zassert_not_null(dev, "No USB device enumerated on virtual host");
+    zassert_true(c2usb::device_virtual::configure_cdc_shell(dev),
+                 "Failed to configure the CDC shell");
+    const auto* sh = c2usb_shell_handle();
+    for (size_t attempt = 0; attempt < 100 and not ::shell_ready(sh); ++attempt)
+    {
+        this_thread::sleep_for(1ms);
+    }
+    zassert_true(::shell_ready(sh), "Shell did not become ready");
+
+    // the shell's output fails to be submitted while the UDC has no buffer: nothing but the
+    // shell's retry of the failed submit sends it once the buffers are back
+    static std::array<net_buf*, CONFIG_UDC_BUF_COUNT + 1> held{};
+    zassert_true(c2usb::device_virtual::take_udc_buffers(held) < held.size(),
+                 "Failed to exhaust the UDC buffer pool");
+    shell_print(sh, "C2USB_RETRY_MARK");
+    this_thread::sleep_for(20ms);
+    c2usb::device_virtual::give_udc_buffers(held);
+
+    std::array<uint8_t, 512> output{};
+    size_t output_size{};
+    zassert_true(
+        c2usb::device_virtual::read_until(dev, output, output_size, {}, 1, "C2USB_RETRY_MARK"),
+        "Shell output of a failed submit was not retried");
+}

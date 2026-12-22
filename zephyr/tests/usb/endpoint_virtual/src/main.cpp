@@ -503,7 +503,8 @@ class test_stream : public usb::df::stream::base
     [[nodiscard]] usb::df::ep_handle handle() const { return eph_.load(); }
     [[nodiscard]] bool in_flight() const override { return in_flight_.load(); }
 
-    void attach(usb::df::mac& m, usb::df::ep_handle eph, uint8_t alt_setting) override
+    void attach(usb::df::mac& m, usb::df::ep_handle eph, const usb::df::config::endpoint&,
+                uint8_t alt_setting) override
     {
         mac_.store(&m);
         eph_.store(eph);

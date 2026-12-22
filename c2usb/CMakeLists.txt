@@ -40,8 +40,10 @@ if(CONFIG_C2USB_DF)
             usb/df/function.cpp
             usb/df/mac.cpp
             usb/df/message.cpp
+            usb/df/stream/bulk.cpp
+            usb/df/stream/bulk_in.cpp
+            usb/df/stream/bulk_out.cpp
             usb/standard/descriptors.cpp
-            usb/serial_buffer.cpp
     )
 endif()
 if(CONFIG_C2USB_I2C_HID)

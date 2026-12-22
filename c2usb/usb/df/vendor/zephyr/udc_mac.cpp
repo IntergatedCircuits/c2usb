@@ -514,8 +514,13 @@ void udc_mac::discard_ep_event(::net_buf* buf)
         return ctrl_release(buf);
     }
     // each transfer has its own buffer, and the endpoint's claim ends with it
+    const auto& info = *udc_get_buf_info(buf);
+    // the data pointer and the handle tell a stream which of its transfers this was
+    auto eph = create_ep_handle(static_cast<uint8_t>(reinterpret_cast<uintptr_t>(info.owner)));
+    const auto xfer = transfer(addr.direction() == direction::OUT ? buf->data : buf->__buf, 0,
+                               transfer::outcome::CANCELLED, eph);
     net_buf_unref(buf);
-    ep_transfer_dropped(addr);
+    ep_transfer_dropped(addr, xfer);
 }
 
 //------------------------------------------------------------------------------------------------

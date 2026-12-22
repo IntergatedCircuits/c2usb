@@ -496,7 +496,7 @@ inline void mcux_mac::process_ep_notification(const _usb_device_callback_message
     {
         // Defensive: no sequence is known to cause it. The cancellations of the
         // deconfiguration arrive before it, while the functions are deinitialized.
-        ep_transfer_dropped(addr);
+        ep_transfer_dropped(addr, transfer(message.buffer, 0, transfer::outcome::CANCELLED));
         return;
     }
     // No transfer outlives the configuration it was submitted in, so the current handle is

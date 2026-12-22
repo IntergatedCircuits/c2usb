@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/zephyr/shell.hpp"
-#include <array>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
+#include <tuple>
 #include "c2usb.hpp"
 #include "usb/df/class/cdc_acm.hpp"
-#include "usb/serial_buffer.hpp"
+#include <zephyr/drivers/usb/usb_buf.h>
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
+#include <optional>
 #include <mgmt/mcumgr/transport/smp_internal.h>
 #include <zephyr/net_buf.h>
 #endif
@@ -26,13 +26,15 @@ namespace usb::df::zephyr
 
 shell& shell::handle()
 {
-    // the buffers and their midpoints have to be USB transfer aligned
-    static_assert(((CONFIG_C2USB_SHELL_BACKEND_TX_BUFFER_SIZE / 2) % alignof(std::uintptr_t)) == 0);
-    static_assert(((CONFIG_C2USB_SHELL_BACKEND_RX_BUFFER_SIZE / 2) % alignof(std::uintptr_t)) == 0);
-    static std::array<uint8_t, CONFIG_C2USB_SHELL_BACKEND_TX_BUFFER_SIZE> tx alignas(
-        std::uintptr_t);
-    static std::array<uint8_t, CONFIG_C2USB_SHELL_BACKEND_RX_BUFFER_SIZE> rx alignas(
-        std::uintptr_t);
+    // the buffers and their slots have to be USB transfer aligned
+    static_assert(
+        ((CONFIG_C2USB_SHELL_BACKEND_TX_BUFFER_SIZE / SLOTS) % c2usb::USB_TRANSFER_ALIGNMENT) == 0);
+    static_assert(
+        ((CONFIG_C2USB_SHELL_BACKEND_RX_BUFFER_SIZE / SLOTS) % c2usb::USB_TRANSFER_ALIGNMENT) == 0);
+    // placed and aligned as the UDC driver needs it
+    static_assert((UDC_BUF_ALIGN % c2usb::USB_TRANSFER_ALIGNMENT) == 0);
+    UDC_STATIC_BUF_DEFINE(tx, CONFIG_C2USB_SHELL_BACKEND_TX_BUFFER_SIZE);
+    UDC_STATIC_BUF_DEFINE(rx, CONFIG_C2USB_SHELL_BACKEND_RX_BUFFER_SIZE);
     static shell sh(tx, rx);
     return sh;
 }
@@ -53,11 +55,7 @@ void shell::change_active(bool active)
 {
     // called from the USB dispatch context, which must not block on the shell lock
     active_.store(active);
-    if (active)
-    {
-        receive_buffer_data();
-    }
-    else
+    if (not active)
     {
         // unblock a shell thread waiting for TX space, its writes are dropped from now on
         tx_done_handler();
@@ -96,9 +94,8 @@ void shell::state_work()
         {
             if (not active_.load())
             {
-                // the transfers in flight keep their buffer sides
-                tx_buffer_.discard();
-                rx_buffer_.discard();
+                tx_.discard();
+                rx_.discard();
             }
             ::k_sem_give(&sh->ctx->lock_sem);
             ret = ::shell_stop(sh);
@@ -108,6 +105,13 @@ void shell::state_work()
     {
         state_work_.reschedule(retry_delay);
     }
+    resume();
+}
+
+void shell::schedule_retry()
+{
+    // resumes the streams in state_work(), work that is scheduled already isn't postponed
+    std::ignore = state_work_.schedule(std::chrono::milliseconds(5));
 }
 
 void shell::set_line(const line_config& old_cfg, const line_config& new_cfg)
@@ -123,19 +127,13 @@ void shell::reset_line()
     change_active(false);
 }
 
-void shell::data_closed()
-{
-    // the buffer sides held by the transfers in flight are released here
-    tx_buffer_.abort_consume();
-    rx_buffer_.release_armed();
-}
-
 shell::shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer)
     : function(sizeof(CONFIG_SHELL_C2USB_FUNCTION_NAME) > sizeof("")
                    ? CONFIG_SHELL_C2USB_FUNCTION_NAME
-                   : nullptr),
-      tx_buffer_{tx_buffer},
-      rx_buffer_{rx_buffer}
+                   : nullptr,
+               rx_, tx_),
+      tx_{*this, tx_buffer},
+      rx_{*this, rx_buffer}
 {
     assert(c2usb_shell_transport.ctx == nullptr);
     c2usb_shell_transport.ctx = this;
@@ -205,107 +203,48 @@ int shell::shell_tp_write(const ::shell_transport* transport, const void* data, 
     {
         // drop data while the pipe is not ready
         self->tx_done_handler();
+        return 0;
     }
-    else if (auto to_consume = self->tx_buffer_.write(static_cast<const uint8_t*>(data), cnt);
-             to_consume)
+    *cnt = self->tx_.write({static_cast<const uint8_t*>(data), length});
+    if ((*cnt == 0) and not self->tx_.running())
     {
-        auto result = self->send_data(to_consume.value());
-        if (result != usb::result::ok)
-        {
-            self->tx_buffer_.cancel_consume(to_consume.value());
-        }
+        // the data interface is down: drop the data, as when the pipe is not ready
+        *cnt = length;
+        self->tx_done_handler();
     }
     return 0;
-}
-
-void shell::data_sent(const std::span<const uint8_t>& tx, bool needs_zlp)
-{
-    auto next = tx_buffer_.advance(tx, needs_zlp);
-    if (not next.has_value() or not next->empty())
-    {
-        tx_done_handler();
-    }
-    else
-    {
-        // next is ZLP, no buffer space freed
-    }
-
-    if (next.has_value())
-    {
-        auto result = send_data(next.value());
-        if (result != usb::result::ok)
-        {
-            tx_buffer_.cancel_consume(next.value());
-        }
-    }
 }
 
 int shell::shell_tp_read(const struct shell_transport* transport, void* data, size_t length,
                          size_t* cnt)
 {
-    // read some data from the buffer (character-by-character)
     auto* self = static_cast<shell*>(transport->ctx);
+    auto* bytes = static_cast<uint8_t*>(data);
 #ifdef CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
-    *cnt = self->rx_buffer_.read(static_cast<uint8_t*>(data), length, true);
-#else
-    *cnt = self->rx_buffer_.read(static_cast<uint8_t*>(data), length);
+    // a byte restored by the SMP demultiplexer goes before its slot's data
+    if (not self->rx_.front().empty() and (length > 0))
+    {
+        if (auto& restored_byte = self->restored_bytes_[self->rx_.front_slot()]; restored_byte != 0)
+        {
+            *bytes = restored_byte;
+            restored_byte = 0;
+            *cnt = 1;
+            return 0;
+        }
+    }
 #endif
-    self->receive_buffer_data();
+    *cnt = self->rx_.read({bytes, length});
     return 0;
 }
 
-void shell::receive_buffer_data()
-{
-    auto read_to = rx_buffer_.empty_side();
-    if (not read_to.empty() and (receive_data(read_to) != usb::result::ok))
-    {
-        // e.g. the other side is in flight, or the endpoint is closed
-        rx_buffer_.release(read_to);
-    }
-}
-
-void shell::data_received(const std::span<uint8_t>& rx)
-{
 #if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
-    auto shell_data = rx;
-    auto restored_byte = consume_smp_data(shell_data);
-    bool ready_to_rx = rx_buffer_.set_produced(shell_data, restored_byte.value_or(0));
-#else
-    bool ready_to_rx = rx_buffer_.set_produced(rx);
-#endif
-    if (ready_to_rx)
-    {
-        receive_buffer_data();
-    }
-    rx_ready_handler();
-}
-
-#if CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT
-bool shell::rx_buffer::set_produced(const std::span<uint8_t>& data, uint8_t restored_byte)
+shell::rx_stream::size_type shell::rx_stream::on_received(slot_index slot,
+                                                          const std::span<uint8_t>& data)
 {
-    // stored before the data is published, which makes it visible to the reader
-    restored_bytes_[side_of(data)] = restored_byte;
-    return serial_rx_buffer::set_produced(data);
-}
-
-serial_rx_buffer::size_type shell::rx_buffer::read(uint8_t* data, size_type length, bool restore)
-{
-    if (restore)
-    {
-        auto consume_pos = consume_pos_.load();
-        const size_t consume_idx = (consume_pos >= size()) ? 1 : 0;
-        auto produce_pos = produce_pos_[consume_idx].load();
-
-        // current side is empty, and restored byte is present
-        if (auto& restored_byte = restored_bytes_[1 - consume_idx];
-            not has_data(produce_pos) and (restored_byte != 0))
-        {
-            *data = restored_byte;
-            restored_byte = 0;
-            return 1;
-        }
-    }
-    return read(data, length);
+    // in place: the shell's data is moved to the slot's start
+    auto shell_data = data;
+    owner_.restored_bytes_[slot] = owner_.consume_smp_data(shell_data).value_or(0);
+    return static_cast<size_type>(shell_data.size());
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): byte stream demultiplexer

@@ -164,18 +164,18 @@ struct endpoint_attributes_impl;
 template <>
 struct endpoint_attributes_impl<std::endian::little>
 {
-    usb::endpoint::type type : 2;
-    usb::endpoint::isochronous::sync iso_sync : 2;
-    usb::endpoint::isochronous::usage iso_usage : 2;
-    uint8_t : 2;
+    usb::endpoint::type type : 2 = {};
+    usb::endpoint::isochronous::sync iso_sync : 2 = {};
+    usb::endpoint::isochronous::usage iso_usage : 2 = {};
+    uint8_t reserved : 2 = 0; // named, so that it's always zero
 };
 template <>
 struct endpoint_attributes_impl<std::endian::big>
 {
-    uint8_t : 2;
-    usb::endpoint::isochronous::usage iso_usage : 2;
-    usb::endpoint::isochronous::sync iso_sync : 2;
-    usb::endpoint::type type : 2;
+    uint8_t reserved : 2 = 0; // named, so that it's always zero
+    usb::endpoint::isochronous::usage iso_usage : 2 = {};
+    usb::endpoint::isochronous::sync iso_sync : 2 = {};
+    usb::endpoint::type type : 2 = {};
 };
 
 struct endpoint : public usb::descriptor<endpoint>

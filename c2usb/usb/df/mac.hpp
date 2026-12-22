@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <atomic>
+#include <cstdint>
 #include "usb/df/config.hpp"
+#include "usb/df/ep_flags.hpp"
 #include "usb/df/message.hpp"
 #include "usb/speeds.hpp"
 #include "usb/standard/descriptors.hpp"
@@ -16,6 +18,29 @@ class transfer;
 ///         allowing access to bus resources.
 ///         It is a @ref message_target itself, to apply SET_ADDRESS and TEST_MODE
 ///         after their status stage.
+///
+///         The USB dispatch context is where the stack processes bus events, control requests and
+///         transfer completions, one at a time, each run to completion (ep_close() reports the
+///         cancellation nested in it). The port provides it: the c2usb thread on Zephyr, the USB
+///         ISR on MCUX.
+///
+///         The data endpoint calls follow one protocol on every port, implemented here,
+///         on top of the port's hooks (ep_enable(), ep_disable(), ep_enqueue(), ep_dequeue(),
+///         ep_halt(), and the atomic section of begin_atomic() and end_atomic()):
+///         - The endpoints are opened and closed in the USB dispatch context only. ep_open()
+///           sets the endpoint's open flag after the port enabled it, ep_close() clears it before
+///           the port disables it.
+///         - ep_send() and ep_receive() may be called from any thread. They claim the endpoint's
+///           busy flag first: one transfer per endpoint. Then, in the atomic section, they check
+///           that the endpoint is open and that the handle is current, and enqueue. A failure
+///           after the claim releases it. As the claim comes before the open check, and the close
+///           clears the open flag before it disables the endpoint, a sender that passed the check
+///           has its enqueue fail on the disabled endpoint, or its transfer is cancelled by the
+///           close.
+///         - ep_cancel() and ep_change_stall() may be called from any thread. They check the
+///           handle's generation and call the port in the atomic section.
+///         - The port reports a completion with ep_transfer_complete(), which releases the claim
+///           before the function's callback, so the callback may submit the next transfer.
 class mac : public message_target
 {
   public:
@@ -56,20 +81,34 @@ class mac : public message_target
     {
         return endpoint::packet_size_limit(endpoint::type::CONTROL, speed);
     }
-    [[nodiscard]] virtual ep_handle ep_open([[maybe_unused]] const config::endpoint& ep)
-    {
-        return {};
-    }
-    virtual result ep_send([[maybe_unused]] const transfer& xfer) = 0;
-    virtual result ep_receive([[maybe_unused]] const transfer& xfer) = 0;
-    virtual result ep_cancel([[maybe_unused]] ep_handle eph) { return result::not_supported; }
-    virtual result ep_close([[maybe_unused]] ep_handle& eph) { return result::not_supported; }
+
+    /// @brief  Opens a data endpoint, in the USB dispatch context.
+    /// @return The endpoint's handle, invalid if the port couldn't enable it.
+    [[nodiscard]] ep_handle ep_open(const config::endpoint& ep);
+
+    /// @brief  Starts sending a transfer on an IN endpoint, from any thread.
+    /// @return ok if the transfer is started, device_or_resource_busy if the endpoint has one
+    ///         in flight, connection_reset if the endpoint is closed or the handle stale,
+    ///         or the port's error.
+    result ep_send(const transfer& xfer) { return ep_transfer(xfer, direction::IN); }
+
+    /// @brief  Starts receiving a transfer on an OUT endpoint, from any thread.
+    /// @return As @ref ep_send().
+    result ep_receive(const transfer& xfer) { return ep_transfer(xfer, direction::OUT); }
+
+    /// @brief  Cancels the endpoint's transfer, from any thread.
+    /// @return connection_reset if the handle is stale, otherwise the port's result.
+    result ep_cancel(ep_handle eph);
+
+    /// @brief  Closes a data endpoint, in the USB dispatch context. Its transfer's cancellation is
+    ///         reported while the handle is still valid, then the handle is cleared. Closing it
+    ///         again (e.g. from the cancellation callback) does nothing.
+    result ep_close(ep_handle& eph);
 
     [[nodiscard]] virtual bool ep_is_stalled([[maybe_unused]] ep_handle eph) const { return false; }
-    virtual result ep_change_stall([[maybe_unused]] ep_handle eph, [[maybe_unused]] bool stall)
-    {
-        return result::not_supported;
-    }
+    /// @brief  Sets or clears the endpoint's halt, from any thread.
+    /// @return connection_reset if the handle is stale, otherwise the port's result.
+    result ep_change_stall(ep_handle eph, bool stall);
 
     void init(device& dev_if, const usb::speeds& speeds);
     void deinit(device& dev_if);
@@ -107,6 +146,7 @@ class mac : public message_target
     ///         on SET_INTERFACE: an endpoint address belongs to the same function across the
     ///         alternate settings of a configuration.
     [[nodiscard]] ep_handle ep_address_to_handle(endpoint::address addr) const;
+
     [[nodiscard]] ep_handle ep_config_to_handle(const config::endpoint& ep) const
     {
         return ep_address_to_handle(ep.address());
@@ -119,8 +159,7 @@ class mac : public message_target
     /// @brief  Tells whether the handle belongs to the current configuration.
     [[nodiscard]] bool ep_handle_current(ep_handle eph) const
     {
-        return (static_cast<unsigned>(eph) & EP_HANDLE_GENERATION_MASK) ==
-               ep_generation_.load();
+        return (static_cast<unsigned>(eph) & EP_HANDLE_GENERATION_MASK) == ep_generation_.load();
     }
 
     /// @brief  Check whether a high-speed test mode is supported. Only called while the bus
@@ -165,24 +204,83 @@ class mac : public message_target
     ///           a zero-length data stage, which is still followed by a status OUT stage
     ///         - no data stage: start the status IN stage
     [[nodiscard]] transfer control_ep_setup();
+
     /// @brief  The port calls this when a data stage finished.
     ///         For a control write, @p t is the received data in the control buffer, and the
     ///         request is dispatched with it.
     /// @return true to proceed with the status stage, false to STALL the control endpoint
     ///         (rejected, or not a data stage of the ongoing transfer)
     [[nodiscard]] bool control_ep_data(direction ep_dir, const transfer& t);
+
     /// @brief  The port calls this when the status stage finished. A port whose controller
     ///         doesn't report the status OUT stage of a control read calls it when the
     ///         data IN stage finished instead. The registered target is told once,
     ///         so a later real report is harmless.
     void control_ep_status() { control_ep_end(true); }
-    void ep_transfer_complete(endpoint::address addr, const transfer& t) const;
+
+    /// @brief  The port calls this in the USB dispatch context when a data endpoint's transfer
+    ///         completed or was cancelled. Releases the endpoint's claim, then calls the function's
+    ///         callback, unless the transfer was submitted with the handle of a previous
+    ///         configuration.
+    void ep_transfer_complete(endpoint::address addr, const transfer& t);
+
+    /// @brief  The port calls this instead of @ref ep_transfer_complete() for a transfer whose
+    ///         completion isn't delivered: only releases the endpoint's claim.
+    void ep_transfer_dropped(endpoint::address addr) { busy_flags_.clear(addr); }
+
+    /// @brief  Tells whether the endpoint is open, see @ref ep_open() and @ref ep_close().
+    [[nodiscard]] bool ep_is_open(endpoint::address addr) const { return open_flags_.test(addr); }
+
+    /// @brief  Tells whether the endpoint is claimed: a transfer is in flight, or a sender is
+    ///         about to enqueue one (and may still fail to).
+    [[nodiscard]] bool ep_is_claimed(endpoint::address addr) const
+    {
+        return busy_flags_.test(addr);
+    }
+    /// @brief  Checks that the endpoint is open and the handle current, and enqueues the transfer
+    ///         with the port, in the atomic section. The caller has claimed the endpoint already,
+    ///         and releases its claim if this fails.
+    /// @return connection_reset if the endpoint is closed or closing (e.g. called from its
+    ///         cancellation callback), or the handle belongs to a previous configuration;
+    ///         otherwise the port's result.
+    result ep_submit(const transfer& xfer, direction dir);
+
+    /// @brief  The state that @ref begin_atomic() saves for @ref end_atomic().
+    using atomic_state = uint32_t;
+
+    /// @brief  Starts a section in which the endpoint calls can't interleave with the USB dispatch
+    ///         context. A section may start inside another one, so @ref end_atomic() must restore
+    ///         the state that its @ref begin_atomic() saved.
+    [[nodiscard]] virtual atomic_state begin_atomic() const { return {}; }
+    /// @brief  Ends the section started by @ref begin_atomic().
+    virtual void end_atomic([[maybe_unused]] atomic_state state) const {}
+
+    /// @brief  Enables the data endpoint in the controller.
+    /// @return true if the endpoint is enabled
+    [[nodiscard]] virtual bool ep_enable(const config::endpoint& ep) = 0;
+
+    /// @brief  Disables the data endpoint in the controller. Its transfer's cancellation
+    ///         must be reported before returning.
+    virtual result ep_disable(endpoint::address addr) = 0;
+
+    /// @brief  Hands the transfer to the controller, in the atomic section. The endpoint is
+    ///         claimed and was found open, but the port must still fail if it's disabled since.
+    virtual result ep_enqueue(const transfer& xfer, direction dir) = 0;
+
+    /// @brief  Aborts the endpoint's transfer, in the atomic section.
+    virtual result ep_dequeue(endpoint::address addr) = 0;
+
+    /// @brief  Sets or clears the endpoint's halt, in the atomic section.
+    virtual result ep_halt(endpoint::address addr, bool stall) = 0;
+
     virtual void init([[maybe_unused]] const usb::speeds& speeds) {}
     virtual void deinit() {}
+
     virtual bool set_attached(bool attached) { return attached; }
-    /// @brief  The subclass calls this in the MAC context after stop() detached the controller:
-    ///         the host forgets the device, so it's deconfigured.
+    /// @brief  The subclass calls this in the USB dispatch context after stop() detached the
+    ///         controller: the host forgets the device, so it's deconfigured.
     void detached();
+
     virtual result signal_remote_wakeup() { return result::operation_not_supported; }
 
     [[nodiscard]] bool is_set_address_message() const;
@@ -238,7 +336,7 @@ class mac : public message_target
     static constexpr uint16_t REMOTE_WAKEUP = 1U << decltype(status_t::remote_wakeup)::offset();
 
     /// @brief  Sets or clears a bit of the standard status atomically, as the application
-    ///         and the USB thread both modify it.
+    ///         and the USB dispatch context both modify it.
     void set_std_status_bit(uint16_t bit, bool value)
     {
         if (value)
@@ -263,21 +361,33 @@ class mac : public message_target
     const transfer& control_ep_dispatch(buffer::size_type received = 0);
 
     message_control ctrl_msg_{};
-    // the raw standard::device::status, which isn't trivially copyable
     std::atomic<uint16_t> std_status_;
     std::atomic<power::state> power_state_;
-    // the application's intent, set before acting on it, so the USB thread follows it
     std::atomic<bool> active_;
-    // the generation of the endpoint handles, changed by every set_config(),
-    // kept in its handle bit positions (EP_HANDLE_GENERATION_MASK)
     std::atomic<uint8_t> ep_generation_;
 #ifndef NDEBUG
     // start() or stop() is running, only to detect overlapping calls
     std::atomic<bool> transitioning_;
 #endif
-    // written by the MAC context, read by any context
     std::atomic<config::view> active_config_;
     device* dev_if_{};
+    // claimed by a sender, or a transfer is in flight: one direct transfer per endpoint
+    ep_flags busy_flags_;
+    // set when the endpoint is opened, cleared first when it's closed, checked after the claim
+    ep_flags open_flags_;
+
+    /// @brief  Runs @p f in the port's atomic section, and returns its result.
+    template <typename F>
+    [[nodiscard]] result in_atomic_section(const F& f) const
+    {
+        const auto state = begin_atomic();
+        const result res = f();
+        end_atomic(state);
+        return res;
+    }
+
+    /// @brief  Claims the endpoint for a direct transfer and submits it.
+    result ep_transfer(const transfer& xfer, direction dir);
 };
 
 } // namespace usb::df

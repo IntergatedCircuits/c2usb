@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "usb/df/ep_flags.hpp"
 #include <cstdint>
 #include <span>
 #include "usb/df/mac.hpp"
@@ -11,10 +10,10 @@
 #define C2USB_HAS_NXP_LPCIP3511 (USB_DEVICE_CONFIG_LPCIP3511FS or USB_DEVICE_CONFIG_LPCIP3511HS)
 #define C2USB_HAS_NXP_DWC3 (0)
 // a controller that runs at high-speed is built in
-#define C2USB_HAS_NXP_HIGH_SPEED \
+#define C2USB_HAS_NXP_HIGH_SPEED                                                                   \
     (C2USB_HAS_NXP_EHCI or USB_DEVICE_CONFIG_LPCIP3511HS or C2USB_HAS_NXP_DWC3)
 
-#if (C2USB_HAS_NXP_KHCI or C2USB_HAS_NXP_EHCI) and                                                \
+#if (C2USB_HAS_NXP_KHCI or C2USB_HAS_NXP_EHCI) and                                                 \
     ((C2USB_HAS_NXP_KHCI + C2USB_HAS_NXP_EHCI + C2USB_HAS_NXP_LPCIP3511 + C2USB_HAS_NXP_DWC3) > 1)
 #include <usb.h> // the controller index, to tell KHCI and EHCI apart at runtime
 #endif
@@ -27,6 +26,10 @@ namespace usb::df::nxp
 struct controller_interface;
 
 /// @brief  The mcux_mac implements the MAC interface to the NXP USB device stack.
+///         The USB dispatch context is the USB ISR: the bus events, the completions, and the
+///         endpoint open and close calls all run there. Endpoint calls (ep_send(), ep_receive(),
+///         ep_cancel(), ep_change_stall()) may come from threads as well, following the endpoint
+///         protocol of df::mac, whose atomic section masks the USB IRQ.
 class mcux_mac : public df::mac
 {
   public:
@@ -82,10 +85,6 @@ class mcux_mac : public df::mac
     void* handle_{};
     const controller_interface& driver_;
     int index_; // usb_controller_index_t
-    // claimed by a sender, or a transfer is in flight: one transfer per endpoint
-    ep_flags busy_flags_;
-    // set when the endpoint is opened, cleared first when it's closed, checked after the claim
-    ep_flags open_flags_;
     // whether the controller is running (attached), the USB ISR changes it to follow active()
     bool running_{};
 
@@ -116,24 +115,20 @@ class mcux_mac : public df::mac
     void init(const usb::speeds& speeds) override;
     void deinit() override;
     bool set_attached(bool attached) override;
+    [[nodiscard]] atomic_state begin_atomic() const override;
+    void end_atomic(atomic_state was_enabled) const override;
+
     usb::result signal_remote_wakeup() override;
 
     [[nodiscard]] usb::speed speed() const override;
 
-    usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
-    /// @brief  Masks the USB IRQ, so that the caller's checks and driver calls can't interleave
-    ///         with the MAC context (the USB ISR).
-    /// @return Whether the IRQ was enabled, to pass to @ref restore_usb_irq().
-    [[nodiscard]] bool mask_usb_irq() const;
-    void restore_usb_irq(bool was_enabled) const;
-    usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
-    usb::result ep_send(const usb::df::transfer& xfer) override;
-    usb::result ep_receive(const usb::df::transfer& xfer) override;
-    usb::result ep_close(usb::df::ep_handle& eph) override;
-    usb::result ep_cancel(usb::df::ep_handle eph) override;
+    [[nodiscard]] bool ep_enable(const usb::df::config::endpoint& ep) override;
+    usb::result ep_disable(usb::endpoint::address addr) override;
+    usb::result ep_enqueue(const usb::df::transfer& xfer, usb::direction dir) override;
+    usb::result ep_dequeue(usb::endpoint::address addr) override;
+    usb::result ep_halt(usb::endpoint::address addr, bool stall) override;
 
     [[nodiscard]] bool ep_is_stalled(usb::df::ep_handle eph) const override;
-    usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
 
 #if C2USB_HAS_NXP_HIGH_SPEED
     bool setup_test_mode(uint8_t mode_selector) override;

@@ -222,7 +222,7 @@ bool mcux_mac::set_attached(bool attached)
     assert((__get_IPSR() == 0U) and (__get_PRIMASK() == 0U));
     // The controller is started and stopped in the USB ISR, along with the deconfiguration and
     // the callbacks it causes, so that every callback stays in the ISR, and the endpoints are
-    // closed only there (see ep_transfer()). Every ISR run applies active(), which the caller
+    // closed only there (see ep_enqueue()). Every ISR run applies active(), which the caller
     // has already published, so it's only triggered here.
     NVIC_SetPendingIRQ(usb_irqn(index_));
     // The ISR has run by now, unless another thread is in an endpoint call that masks the USB
@@ -231,6 +231,24 @@ bool mcux_mac::set_attached(bool attached)
     __DSB();
     __ISB();
     return attached;
+}
+
+mac::atomic_state mcux_mac::begin_atomic() const
+{
+    // The previous state is restored, as deinit() keeps the IRQ disabled. (Endpoint calls from
+    // ISRs with a higher priority than the USB IRQ aren't supported: they could preempt a close.)
+    const auto irqn = usb_irqn(index_);
+    const atomic_state was_enabled = NVIC_GetEnableIRQ(irqn);
+    DisableIRQ(irqn);
+    return was_enabled;
+}
+
+void mcux_mac::end_atomic(atomic_state was_enabled) const
+{
+    if (was_enabled != 0U)
+    {
+        EnableIRQ(usb_irqn(index_));
+    }
 }
 
 void mcux_mac::apply_attachment()
@@ -374,115 +392,36 @@ bool mcux_mac::ep_init(usb::endpoint::address addr, usb::endpoint::type type, ui
            kStatus_USB_Success;
 }
 
-usb::df::ep_handle mcux_mac::ep_open(const config::endpoint& ep)
+bool mcux_mac::ep_enable(const config::endpoint& ep)
 {
-    if (not ep_init(ep.address(), ep.type(), ep.max_packet_size(), ep.interval()))
-    {
-        return {};
-    }
-    // opened last, so that a sender sees the endpoint open only when it is
-    open_flags_.test_and_set(ep.address());
-    return ep_config_to_handle(ep);
+    return ep_init(ep.address(), ep.type(), ep.max_packet_size(), ep.interval());
 }
 
-bool mcux_mac::mask_usb_irq() const
+usb::result mcux_mac::ep_enqueue(const transfer& xfer, usb::direction dir)
 {
-    // The previous state is restored, as deinit() keeps the IRQ disabled. (Endpoint calls from
-    // ISRs with a higher priority than the USB IRQ aren't supported: they could preempt a close.)
-    const auto irqn = usb_irqn(index_);
-    const bool was_enabled = NVIC_GetEnableIRQ(irqn) != 0U;
-    DisableIRQ(irqn);
-    return was_enabled;
-}
-
-void mcux_mac::restore_usb_irq(bool was_enabled) const
-{
-    if (was_enabled)
-    {
-        EnableIRQ(usb_irqn(index_));
-    }
-}
-
-usb::result mcux_mac::ep_transfer(const transfer& xfer, usb::direction dir)
-{
+    // Called with the USB IRQ masked, so the endpoint can't be closed, nor the configuration
+    // changed, between the mac's checks and the submission: the KHCI and IP3511 drivers don't
+    // reject a transfer on a closed endpoint, it would be primed, and sent once the endpoint is
+    // reopened.
     auto addr = ep_handle_to_address(xfer.endpoint());
-    assert(addr.direction() == dir);
-
-    if (busy_flags_.test_and_set(addr))
-    {
-        return usb::result::device_or_resource_busy;
-    }
-
-    // The checks and the submission must not interleave with an endpoint close or a
-    // configuration change, which run in the MAC context: the USB ISR.
-    // The KHCI and IP3511 drivers don't reject a transfer on a closed endpoint: it would be
-    // primed, and sent once the endpoint is reopened. So the USB IRQ is masked meanwhile.
-    const bool irq_enabled = mask_usb_irq();
-    usb::result result = usb::result::connection_reset;
-    if (not open_flags_.test(addr) or not ep_handle_current(xfer.endpoint()))
-    {
-        // the endpoint is closed or closing (e.g. called from the cancellation callback of
-        // ep_close()), or the handle belongs to a previous configuration
-        busy_flags_.clear(addr);
-    }
-    else
-    {
-        result = to_result((dir == direction::IN)
-                               ? driver_.deviceSend(handle(), addr, xfer.data(), xfer.size())
-                               : driver_.deviceRecv(handle(), addr, xfer.data(), xfer.size()));
-        if (result != c2usb::result::ok)
-        {
-            busy_flags_.clear(addr);
-        }
-    }
-    restore_usb_irq(irq_enabled);
-    return result;
+    return to_result((dir == direction::IN)
+                         ? driver_.deviceSend(handle(), addr, xfer.data(), xfer.size())
+                         : driver_.deviceRecv(handle(), addr, xfer.data(), xfer.size()));
 }
 
-usb::result mcux_mac::ep_send(const transfer& xfer)
+usb::result mcux_mac::ep_dequeue(endpoint::address addr)
 {
-    return ep_transfer(xfer, direction::IN);
-}
-
-usb::result mcux_mac::ep_receive(const transfer& xfer)
-{
-    return ep_transfer(xfer, direction::OUT);
-}
-
-usb::result mcux_mac::ep_cancel(ep_handle eph)
-{
-    auto addr = ep_handle_to_address(eph);
-    // The generation check and the cancellation must not interleave with a configuration
-    // change in the USB ISR. The drivers report the cancellation synchronously, so the
+    // Called with the USB IRQ masked. The drivers report the cancellation synchronously, so the
     // function's callback runs here, with the USB IRQ masked: it can't interleave with the
-    // function's callbacks in the ISR either.
-    const bool irq_enabled = mask_usb_irq();
-    usb::result result = usb::result::connection_reset;
-    if (ep_handle_current(eph))
-    {
-        result = to_result(driver_.deviceCancel(handle(), addr));
-    }
-    restore_usb_irq(irq_enabled);
-    return result;
+    // function's callbacks in the ISR.
+    return to_result(driver_.deviceCancel(handle(), addr));
 }
 
-usb::result mcux_mac::ep_close(ep_handle& eph)
+usb::result mcux_mac::ep_disable(endpoint::address addr)
 {
-    auto addr = ep_handle_to_address(eph);
-    if (not open_flags_.test(addr))
-    {
-        // called again from the cancellation callback
-        return usb::result::ok;
-    }
-    // No new transfer can be started from here on, not even in the cancellation callback.
-    open_flags_.clear(addr);
-    // The deinit cancels the pending transfer, and reports it synchronously (also clearing the
-    // busy flag). The handle is cleared only after it, so the function can tell which endpoint
-    // the cancellation belongs to.
-    auto result =
-        to_result(driver_.device_control(handle(), kUSB_DeviceControlEndpointDeinit, &addr));
-    eph = {};
-    return result;
+    // Called in the USB ISR. The deinit cancels the pending transfer, and reports it
+    // synchronously (also releasing the claim).
+    return to_result(driver_.device_control(handle(), kUSB_DeviceControlEndpointDeinit, &addr));
 }
 
 bool mcux_mac::ep_is_stalled(ep_handle eph) const
@@ -495,21 +434,13 @@ bool mcux_mac::ep_is_stalled(ep_handle eph) const
     return ep_status.endpointStatus == kUSB_DeviceEndpointStateStalled;
 }
 
-usb::result mcux_mac::ep_change_stall(ep_handle eph, bool stall)
+usb::result mcux_mac::ep_halt(endpoint::address addr, bool stall)
 {
-    auto addr = ep_handle_to_address(eph);
-    // as in ep_cancel(): stalling cancels the pending transfer, and reports it synchronously
-    const bool irq_enabled = mask_usb_irq();
-    usb::result result = usb::result::connection_reset;
-    if (ep_handle_current(eph))
-    {
-        auto status = driver_.device_control(
-            handle(), stall ? kUSB_DeviceControlEndpointStall : kUSB_DeviceControlEndpointUnstall,
-            &addr);
-        result = (status == kStatus_USB_Success) ? usb::result::ok : usb::result::not_connected;
-    }
-    restore_usb_irq(irq_enabled);
-    return result;
+    // as in ep_dequeue(): stalling cancels the pending transfer, and reports it synchronously
+    auto status = driver_.device_control(
+        handle(), stall ? kUSB_DeviceControlEndpointStall : kUSB_DeviceControlEndpointUnstall,
+        &addr);
+    return (status == kStatus_USB_Success) ? usb::result::ok : usb::result::not_connected;
 }
 
 #if C2USB_HAS_NXP_HIGH_SPEED
@@ -561,15 +492,15 @@ inline void mcux_mac::process_ep_notification(const _usb_device_callback_message
         return;
     }
 
-    busy_flags_.clear(addr);
     if (not configured()) [[unlikely]]
     {
         // Defensive: no sequence is known to cause it. The cancellations of the
         // deconfiguration arrive before it, while the functions are deinitialized.
+        ep_transfer_dropped(addr);
         return;
     }
     // No transfer outlives the configuration it was submitted in, so the current handle is
-    // the one it was submitted with: ep_transfer() checks and submits with the USB IRQ
+    // the one it was submitted with: mac::ep_submit() checks and enqueues with the USB IRQ
     // masked, so an endpoint close can't come in between; and the close (deinit) reports
     // the cancellation synchronously, before set_config() changes the generation.
     // This relies on endpoints being closed only in the USB ISR, and on no endpoint calls
@@ -740,7 +671,7 @@ void mcux_mac::process_notification(const _usb_device_callback_message_struct& m
     case kUSB_DeviceNotifyError:
         break;
 #endif
-#if ((USB_STACK_VERSION_MAJOR << 16U) | (USB_STACK_VERSION_MINOR << 8U) |                         \
+#if ((USB_STACK_VERSION_MAJOR << 16U) | (USB_STACK_VERSION_MINOR << 8U) |                          \
      USB_STACK_VERSION_BUGFIX) >= 0x020C02U
     // since USB stack 2.12.2 (Zephyr's hal_nxp may have an older one)
     case kUSB_DeviceNotifyNoop:

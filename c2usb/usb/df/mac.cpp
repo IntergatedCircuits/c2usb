@@ -208,8 +208,103 @@ bool mac::control_ep_data(direction ep_dir, const transfer& t)
                    .stalled();
 }
 
-void mac::ep_transfer_complete(endpoint::address addr, const transfer& t) const
+ep_handle mac::ep_open(const config::endpoint& ep)
 {
+    if (not ep_enable(ep))
+    {
+        return {};
+    }
+    // Opened last, so that a sender sees the endpoint open only when it is
+    open_flags_.test_and_set(ep.address());
+    return ep_config_to_handle(ep);
+}
+
+result mac::ep_close(ep_handle& eph)
+{
+    auto addr = ep_handle_to_address(eph);
+    if (not open_flags_.test(addr))
+    {
+        // called again from the cancellation callback
+        return result::ok;
+    }
+    // No new transfer can be started from here on, not even in the cancellation callbacks
+    open_flags_.clear(addr);
+    // The cancellations are delivered while the handle is still valid
+    auto res = ep_disable(addr);
+    eph = {};
+    return res;
+}
+
+result mac::ep_transfer(const transfer& xfer, direction dir)
+{
+    auto addr = ep_handle_to_address(xfer.endpoint());
+    // Claim first, then check that the endpoint is open (see ep_submit()).
+    if (busy_flags_.test_and_set(addr))
+    {
+        return result::device_or_resource_busy;
+    }
+    auto res = ep_submit(xfer, dir);
+    if (res != result::ok)
+    {
+        busy_flags_.clear(addr);
+    }
+    return res;
+}
+
+result mac::ep_submit(const transfer& xfer, direction dir)
+{
+    // The checks and the enqueue must not interleave with an endpoint close or a configuration
+    // change, where those run in an ISR.
+    auto addr = ep_handle_to_address(xfer.endpoint());
+    assert(addr.direction() == dir);
+    return in_atomic_section(
+        [&]() -> result
+        {
+            if (not open_flags_.test(addr) or not ep_handle_current(xfer.endpoint()))
+            {
+                // the endpoint is closed or closing (e.g. called from its cancellation callback),
+                // or the handle belongs to a previous configuration
+                return result::connection_reset;
+            }
+            return ep_enqueue(xfer, dir);
+        });
+}
+
+result mac::ep_cancel(ep_handle eph)
+{
+    // The generation check and the cancellation must not interleave with a configuration
+    // change, where that runs in an ISR.
+    return in_atomic_section(
+        [&]() -> result
+        {
+            if (not ep_handle_current(eph))
+            {
+                // the handle belongs to a previous configuration, its endpoint may be reopened
+                return result::connection_reset;
+            }
+            return ep_dequeue(ep_handle_to_address(eph));
+        });
+}
+
+result mac::ep_change_stall(ep_handle eph, bool stall)
+{
+    // as in ep_cancel(): stalling cancels the pending transfer
+    return in_atomic_section(
+        [&]() -> result
+        {
+            if (not ep_handle_current(eph))
+            {
+                // the handle belongs to a previous configuration, its endpoint may be reopened
+                return result::connection_reset;
+            }
+            return ep_halt(ep_handle_to_address(eph), stall);
+        });
+}
+
+void mac::ep_transfer_complete(endpoint::address addr, const transfer& t)
+{
+    // End the claim before the callback, which may submit the next transfer.
+    busy_flags_.clear(addr);
     if (not ep_handle_current(t.endpoint())) [[unlikely]]
     {
         // submitted with the handle of a previous configuration, after the endpoint was closed

@@ -49,7 +49,6 @@ class smp_console : public usb::df::cdc::acm::function
     std::array<uint8_t, MCUMGR_SERIAL_MAX_FRAME> smp_rx_fragment_{};
     size_t smp_rx_fragment_size_{};
     ::zephyr::binary_semaphore tx_signal_{0};
-    // the line state for the SMP thread, which can't read the line config the USB thread writes
     std::atomic<bool> active_;
 };
 

@@ -27,7 +27,7 @@ class message_target : public interface
 {
   protected:
     /// @brief  Called exactly once for each control transfer this target was registered for,
-    ///         in the MAC context, before the next request or bus event is processed.
+    ///         in the USB dispatch context, before the next request or bus event is processed.
     ///         Ignores them by default, so only the targets that register need to override it.
     /// @param  msg: the transfer's message: its request() is valid, its data() is not
     /// @param  success: true if the device has finished its side of the transfer: the status

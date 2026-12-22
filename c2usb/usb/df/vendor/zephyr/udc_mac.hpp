@@ -25,8 +25,10 @@ namespace usb::df::zephyr
 ///         3. The FIFO entries are dispatched to the control endpoint's stage handling, or
 ///            to the data endpoints' transfer completion callbacks.
 ///         Endpoint calls (ep_send(), ep_receive(), ep_cancel(), ep_change_stall()) may come
-///         from any thread, everything else runs in the c2usb thread, except the lifecycle
-///         calls (init(), deinit(), set_attached()) from the application.
+///         from any thread, following the endpoint protocol of df::mac; everything else runs in
+///         the c2usb thread (the USB dispatch context), except the lifecycle calls (init(),
+///         deinit(), set_attached()) from the application. The protocol's atomic section is the UDC
+///         driver's lock, which the c2usb thread needs to close or reopen an endpoint.
 class udc_mac : public df::mac
 {
   public:
@@ -103,10 +105,6 @@ class udc_mac : public df::mac
 
     const ::device* dev_;
     usb::df::ep_flags stall_flags_;
-    // claimed by a sender, or a transfer is in flight: one direct transfer per endpoint
-    usb::df::ep_flags busy_flags_;
-    // set when the endpoint is opened, cleared first when it's closed, checked after the claim
-    usb::df::ep_flags open_flags_;
     // the control buffer's memory; when c2usb runs the control stages, also the data stage's
     // buffer, along with the SETUP and status stage buffers (all three kept for the lifetime)
     ::net_buf* ctrl_buf_{};
@@ -128,6 +126,8 @@ class udc_mac : public df::mac
     void init(const usb::speeds& speeds) override;
     void deinit() override;
     bool set_attached(bool attached) override;
+    [[nodiscard]] atomic_state begin_atomic() const override;
+    void end_atomic(atomic_state locked) const override;
 
     // UDC driver events, in the driver's context (ISR or driver thread)
     static int dispatch_event(const ::device* dev, const ::udc_event* event);
@@ -184,17 +184,14 @@ class udc_mac : public df::mac
     // data endpoints
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;
-    usb::df::ep_handle ep_open(const usb::df::config::endpoint& ep) override;
-    usb::result ep_close(usb::df::ep_handle& eph) override;
-    usb::result ep_send(const usb::df::transfer& xfer) override;
-    usb::result ep_receive(const usb::df::transfer& xfer) override;
-    usb::result ep_transfer(const usb::df::transfer& xfer, usb::direction dir);
-    usb::result ep_submit(const usb::df::transfer& xfer, usb::direction dir);
+    [[nodiscard]] bool ep_enable(const usb::df::config::endpoint& ep) override;
+    usb::result ep_disable(endpoint::address addr) override;
+    usb::result ep_enqueue(const usb::df::transfer& xfer, usb::direction dir) override;
+    usb::result ep_dequeue(endpoint::address addr) override;
+    usb::result ep_halt(endpoint::address addr, bool stall) override;
     void complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome result);
-    usb::result ep_cancel(usb::df::ep_handle eph) override;
     usb::result abort_ep_transfers(endpoint::address addr);
     [[nodiscard]] bool ep_is_stalled(usb::df::ep_handle eph) const override;
-    usb::result ep_change_stall(usb::df::ep_handle eph, bool stall) override;
     usb::result ep_set_stall(endpoint::address addr);
     usb::result ep_clear_stall(endpoint::address addr);
 

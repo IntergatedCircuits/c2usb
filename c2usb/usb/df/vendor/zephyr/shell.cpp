@@ -51,7 +51,7 @@ inline const ::shell_transport_api& shell::shell_tp_api()
 
 void shell::change_active(bool active)
 {
-    // called from the USB thread, which must not block on the shell lock
+    // called from the USB dispatch context, which must not block on the shell lock
     active_.store(active);
     if (active)
     {

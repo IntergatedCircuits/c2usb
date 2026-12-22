@@ -81,11 +81,11 @@ class function : public message_target
     result stall_ep(ep_handle eph, bool stall);
     /// @brief  Cancels the pending transfer of the endpoint, which is reported to
     ///         @ref ep_callback() as cancelled. A new transfer may be started in that callback.
-    /// @note   In the USB device's own context (e.g. in a callback) the cancellation is reported
+    /// @note   In the USB dispatch context (e.g. in a callback) the cancellation is reported
     ///         before this returns, so the transfer's buffer can be released afterwards.
     ///         From other contexts it depends on the MAC: some report it before returning,
     ///         in the calling context (e.g. MCUX), others only request it, and report it later,
-    ///         in the device's context, or the completion if the transfer finished first
+    ///         in the USB dispatch context, or the completion if the transfer finished first
     ///         (e.g. Zephyr UDC). The buffer must be kept until the callback.
     result cancel_ep(ep_handle eph);
 
@@ -148,7 +148,6 @@ class function : public message_target
         enable(iface, alt_sel);
     }
 
-    // written by the MAC context, read by the endpoint calls from any context
     std::atomic<mac*> mac_;
     const istring istr_count_{};
     istring istr_base_{};

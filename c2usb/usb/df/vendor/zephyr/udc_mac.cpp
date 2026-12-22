@@ -336,6 +336,25 @@ bool udc_mac::set_attached(bool attached)
     return false;
 }
 
+mac::atomic_state udc_mac::begin_atomic() const
+{
+    if (in_usb_thread())
+    {
+        return 0;
+    }
+    // reuse the udc recursive lock
+    static_cast<const udc_api*>(dev_->api)->lock(dev_);
+    return 1;
+}
+
+void udc_mac::end_atomic(atomic_state locked) const
+{
+    if (locked != 0U)
+    {
+        static_cast<const udc_api*>(dev_->api)->unlock(dev_);
+    }
+}
+
 //------------------------------------------------------------------------------------------------
 // UDC driver events, in the driver's context (ISR or driver thread): only recorded here
 //------------------------------------------------------------------------------------------------
@@ -500,7 +519,7 @@ void udc_mac::discard_ep_event(::net_buf* buf)
     }
     // each transfer has its own buffer, and the endpoint's claim ends with it
     net_buf_unref(buf);
-    busy_flags_.clear(addr);
+    ep_transfer_dropped(addr);
 }
 
 //------------------------------------------------------------------------------------------------
@@ -618,7 +637,7 @@ void udc_mac::process_ep_event(::net_buf* buf)
     {
         return process_ctrl_ep_event(buf);
     }
-    if (not open_flags_.test(addr)) [[unlikely]]
+    if (not ep_is_open(addr)) [[unlikely]]
     {
         // closing the endpoint delivered the cancellations of the reported transfers
         LOG_WRN("EP %x completion reported after closing", info.ep);
@@ -635,8 +654,8 @@ void udc_mac::process_ep_event(::net_buf* buf)
     {
         LOG_ERR("EP %x error:%d", info.ep, info.err);
     }
-    complete_ep_transfer(buf, info.err == 0 ? transfer::outcome::SUCCESS
-                                            : transfer::outcome::CANCELLED);
+    complete_ep_transfer(buf,
+                         info.err == 0 ? transfer::outcome::SUCCESS : transfer::outcome::CANCELLED);
 }
 
 //------------------------------------------------------------------------------------------------
@@ -1115,98 +1134,42 @@ void udc_mac::allocate_endpoints([[maybe_unused]] config::active_endpoint_view c
     // the UDC driver reports SOF only when it's enabled at build time
     assert((IS_ENABLED(CONFIG_UDC_ENABLE_SOF) or not notify_sof) and
            "SOF notification is requested, but CONFIG_UDC_ENABLE_SOF is not enabled");
-    // A data endpoint takes one buffer at a time (see ep_submit()). The control endpoint keeps
+    // A data endpoint takes one buffer at a time (see ep_enqueue()). The control endpoint keeps
     // its SETUP, status and data stage buffers when c2usb runs the stages; when the driver does,
     // it keeps the control buffer, and a request holds the driver's SETUP, data and status ones.
     [[maybe_unused]] constexpr size_t ctrl_ep_bufs = UDC_MANAGED_CTRL ? 4 : 3;
     assert(CONFIG_UDC_BUF_COUNT >= (ctrl_ep_bufs + config.count()));
 }
 
-usb::df::ep_handle udc_mac::ep_open(const usb::df::config::endpoint& ep)
+bool udc_mac::ep_enable(const usb::df::config::endpoint& ep)
 {
     auto ret = udc_ep_enable(dev_, ep.address(), std::bit_cast<uint8_t>(ep.bmAttributes),
                              ep.wMaxPacketSize, ep.bInterval);
     if (ret != 0)
     {
-        return {};
+        return false;
     }
-
     stall_flags_.clear(ep.address());
-    // Opened last, so that a sender sees the endpoint open only when it is.
-    // The busy flag isn't touched: it belongs to a transfer of the previous opening that's still
-    // being reported, or to a sender that is about to see the endpoint closed.
-    open_flags_.test_and_set(ep.address());
-    return ep_config_to_handle(ep);
+    return true;
 }
 
-usb::result udc_mac::ep_close(usb::df::ep_handle& eph)
+usb::result udc_mac::ep_disable(endpoint::address addr)
 {
     // the cancellation callbacks must run in the c2usb thread
     assert(in_usb_thread());
-    auto addr = ep_handle_to_address(eph);
-    if (not open_flags_.test(addr))
-    {
-        // called again from the cancellation callback
-        return usb::result::ok;
-    }
-
-    // No new transfer can be started from here on, not even in the cancellation callbacks.
-    // A sender that claimed the endpoint before either sees this, or its enqueue fails
-    // on the disabled endpoint.
-    open_flags_.clear(addr);
+    // A sender that passed the open check before the close, and enqueues from here on, has its
+    // enqueue fail on the disabled endpoint, or its transfer is aborted below.
     auto result = c2usb::result(udc_ep_disable(dev_, addr));
-    // Dequeue even when disabling failed, the driver must give the buffers back. The
-    // cancellations are delivered while the handle is still valid, so the function can tell
-    // which endpoint they belong to.
+    // Dequeue even when disabling failed, the driver must give the buffers back.
     auto dequeue_result = abort_ep_transfers(addr);
     if (result == usb::result::ok)
     {
         result = dequeue_result;
     }
-
-    // The busy flag is left alone: it belongs to the reported transfers, which cleared it,
-    // or to a sender that releases it when it sees the endpoint closed.
-    eph = {};
     return result;
 }
 
-usb::result udc_mac::ep_send(const usb::df::transfer& xfer)
-{
-    return ep_transfer(xfer, direction::IN);
-}
-
-usb::result udc_mac::ep_receive(const usb::df::transfer& xfer)
-{
-    return ep_transfer(xfer, direction::OUT);
-}
-
-usb::result udc_mac::ep_transfer(const transfer& xfer, usb::direction dir)
-{
-    auto addr = ep_handle_to_address(xfer.endpoint());
-    assert(addr.direction() == dir);
-
-    // Claim first, then check that the endpoint is open. ep_close() clears the open flag before
-    // it disables and dequeues the endpoint, so either this check fails, or the enqueue does.
-    if (busy_flags_.test_and_set(addr))
-    {
-        return result::device_or_resource_busy;
-    }
-    if (not open_flags_.test(addr) or not ep_handle_current(xfer.endpoint()))
-    {
-        // the endpoint is closed or closing (e.g. called from its cancellation callback),
-        // or the handle belongs to a previous configuration
-        busy_flags_.clear(addr);
-        return result::connection_reset;
-    }
-    auto result = ep_submit(xfer, dir);
-    if (result != usb::result::ok)
-    {
-        busy_flags_.clear(addr);
-    }
-    return result;
-}
-
-inline usb::result udc_mac::ep_submit(const transfer& xfer, usb::direction dir)
+usb::result udc_mac::ep_enqueue(const transfer& xfer, usb::direction dir)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
     // Each transfer has its own buffer, so nothing that a sender uses can be freed under it by
@@ -1242,21 +1205,14 @@ void udc_mac::complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome re
     // the received length of OUT, the requested length of IN transfers
     auto xfer = addr.direction() == direction::OUT ? transfer(buf->data, buf->len, result, eph)
                                                    : transfer(buf->__buf, buf->size, result, eph);
-    // Free the buffer and end the claim before the callback, which may submit the next
-    // transfer: an endpoint never needs more than one buffer from the pool.
+    // Free the buffer before the callback (which the mac calls after ending the claim), as it
+    // may submit the next transfer: an endpoint never needs more than one buffer from the pool.
     net_buf_unref(buf);
-    busy_flags_.clear(addr);
     ep_transfer_complete(addr, xfer);
 }
 
-usb::result udc_mac::ep_cancel(usb::df::ep_handle eph)
+usb::result udc_mac::ep_dequeue(endpoint::address addr)
 {
-    if (not ep_handle_current(eph))
-    {
-        // the handle belongs to a previous configuration, its endpoint may be reopened
-        return result::connection_reset;
-    }
-    auto addr = ep_handle_to_address(eph);
     if (not in_usb_thread())
     {
         // The c2usb thread might be processing a completion of this endpoint, popped from the
@@ -1301,21 +1257,15 @@ bool udc_mac::ep_is_stalled(usb::df::ep_handle eph) const
     return stall_flags_.test(ep_handle_to_address(eph));
 }
 
-usb::result udc_mac::ep_change_stall(usb::df::ep_handle eph, bool stall)
+usb::result udc_mac::ep_halt(endpoint::address addr, bool stall)
 {
-    if (not ep_handle_current(eph))
-    {
-        // the handle belongs to a previous configuration, its endpoint may be reopened
-        return result::connection_reset;
-    }
-    auto addr = ep_handle_to_address(eph);
     return stall ? ep_set_stall(addr) : ep_clear_stall(addr);
 }
 
 /// @brief  Also used for the control endpoint.
 usb::result udc_mac::ep_set_stall(endpoint::address addr)
 {
-    if ((addr.number() != 0) and busy_flags_.test(addr))
+    if ((addr.number() != 0) and ep_is_claimed(addr))
     {
         // stall shall abort any pending transfer
         // (dequeue first, as some UDC drivers clear the halted state on dequeue)

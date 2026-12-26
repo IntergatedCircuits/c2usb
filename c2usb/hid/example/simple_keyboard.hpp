@@ -43,7 +43,8 @@ class simple_keyboard : public hid::application
             // clang-format on
         }
     };
-    attributes_report attributes{};
+    /// @brief  Sent to the host directly from here
+    c2usb::usb_transfer_buffer<attributes_report> attributes{};
 
     class session final : public hid::session
     {
@@ -51,7 +52,7 @@ class simple_keyboard : public hid::application
         session(const hid::session::params& par)
             : hid::session(par)
         {
-            receive_report(&leds_buffer_);
+            receive_report(&*leds_buffer_);
         }
         ~session()
         {
@@ -71,7 +72,7 @@ class simple_keyboard : public hid::application
                     cb(out_report->leds);
                 }
             }
-            receive_report(&leds_buffer_);
+            receive_report(&*leds_buffer_);
         }
         std::span<const uint8_t>
         get_report(hid::report::selector select,
@@ -79,15 +80,15 @@ class simple_keyboard : public hid::application
         {
             if (select == keys_report::selector())
             {
-                return std::span<const uint8_t>(keys_buffer_.data(), sizeof(keys_buffer_));
+                return std::span<const uint8_t>(keys_buffer_->data(), sizeof(*keys_buffer_));
             }
             if (select == kb_leds_report::selector())
             {
-                return std::span<const uint8_t>(leds_buffer_.data(), sizeof(leds_buffer_));
+                return std::span<const uint8_t>(leds_buffer_->data(), sizeof(*leds_buffer_));
             }
             if (select == attributes_report::selector())
             {
-                return std::span<const uint8_t>(simple_keyboard::instance().attributes.data(),
+                return std::span<const uint8_t>(simple_keyboard::instance().attributes->data(),
                                                 sizeof(attributes_report));
             }
             return {};
@@ -95,8 +96,8 @@ class simple_keyboard : public hid::application
 
       private:
         friend class simple_keyboard;
-        alignas(std::uintptr_t) keys_report keys_buffer_{};
-        alignas(std::uintptr_t) kb_leds_report leds_buffer_{};
+        c2usb::usb_transfer_buffer<keys_report> keys_buffer_{};
+        c2usb::usb_transfer_buffer<kb_leds_report> leds_buffer_{};
     };
 
     static simple_keyboard& instance()
@@ -112,8 +113,8 @@ class simple_keyboard : public hid::application
             return c2usb::result::not_connected;
         }
         // TODO: use alternating buffers when send rate is high
-        session_->keys_buffer_.scancodes.set(key, set);
-        return session_->send_report(&session_->keys_buffer_);
+        session_->keys_buffer_->scancodes.set(key, set);
+        return session_->send_report(&*session_->keys_buffer_);
     }
     hid::session& start([[maybe_unused]] const hid::session::params& params) override
     {

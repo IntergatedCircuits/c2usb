@@ -231,7 +231,7 @@ ZTEST(i2c_hid_loopback, test_get_report_command)
                       "unexpected input report content");
 
     // feature report: keyboard attributes
-    auto& attrs = simple_keyboard::instance().attributes;
+    auto& attrs = *simple_keyboard::instance().attributes;
     attrs.layout = hid::app::keyboard::layout::_102;
     report_data<attributes_report> feature{.length = 0};
     zassert_ok(host.get_report(feature));
@@ -349,7 +349,7 @@ ZTEST(i2c_hid_linux_boot, test_boot_sequence)
     report_data<attributes_report> feature{.length = 0};
     zassert_ok(host.get_report(feature));
     zassert_equal(feature.length, sizeof(feature));
-    zassert_mem_equal(&feature.report, &simple_keyboard::instance().attributes,
+    zassert_mem_equal(&feature.report, &*simple_keyboard::instance().attributes,
                       sizeof(attributes_report));
 
     // i2c_hid_open() -> hid-input syncs the keyboard LED state via the output register

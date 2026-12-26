@@ -198,7 +198,7 @@ int main(void)
     GPIO_PinInit(BOARD_LED_GREEN_GPIO, BOARD_LED_GREEN_GPIO_PIN, &led_config);
 
     // keyboard layout localization, using country code and extended attributes
-    auto& kb_attrs = simple_keyboard::instance().attributes;
+    auto& kb_attrs = *simple_keyboard::instance().attributes;
     kb_attrs.form_factor = hid::app::keyboard::form_factor::FULL_SIZE;
     kb_attrs.key_type = hid::app::keyboard::key_type::FULL_TRAVEL;
     kb_attrs.layout = hid::app::keyboard::layout::_102;

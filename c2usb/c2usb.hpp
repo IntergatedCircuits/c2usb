@@ -17,8 +17,22 @@
 #define C2USB_UNUSED(A) (void)sizeof(A)
 #endif
 
+/// @brief  Declares an object that USB transfers read or write, with the alignment that they need.
+///         With a data cache the object mustn't share a cache line with anything else, as the USB
+///         port cleans or invalidates whole lines for the DMA. This aligns the start only, the size
+///         of the object has to be a multiple of the line as well. For objects that aren't, use
+///         @ref c2usb::usb_transfer_buffer.
+///         Zephyr configures the line size; on other platforms with a data cache that covers the
+///         USB buffers, define this macro accordingly.
+///         With `CONFIG_UDC_BUF_FORCE_NOCACHE` the buffers are in non-cached memory, so there is
+///         no line to share, and the alignment is the same as Zephyr's `UDC_BUF_ALIGN`.
 #ifndef C2USB_USB_TRANSFER_ALIGN
+#if defined(CONFIG_DCACHE) && !defined(CONFIG_UDC_BUF_FORCE_NOCACHE)
+#define C2USB_USB_TRANSFER_ALIGN(TYPE, ID)                                                         \
+    alignas(std::uintptr_t) alignas(CONFIG_DCACHE_LINE_SIZE) TYPE ID
+#else
 #define C2USB_USB_TRANSFER_ALIGN(TYPE, ID) alignas(std::uintptr_t) TYPE ID
+#endif
 #endif
 
 #define C2USB_HAS_STATIC_CONSTEXPR (__cpp_constexpr >= 202211L)
@@ -162,6 +176,39 @@ constexpr auto join(const std::array<Type, SIZES>&... arrays)
     ((std::copy_n(arrays.begin(), SIZES, result.begin() + index), index += SIZES), ...);
     return result;
 }
+
+namespace detail
+{
+struct usb_transfer_aligned
+{
+    C2USB_USB_TRANSFER_ALIGN(uint8_t, data) {};
+};
+} // namespace detail
+
+/// @brief  The alignment that @ref C2USB_USB_TRANSFER_ALIGN() gives, in bytes.
+inline constexpr size_t USB_TRANSFER_ALIGNMENT = alignof(detail::usb_transfer_aligned);
+
+/// @brief  Holds a small object that USB transfers read or write, such as a HID report, aligned and
+///         padded to @ref USB_TRANSFER_ALIGNMENT, so nothing else shares its cache lines.
+///         The size of a transfer is the object's: `sizeof(*buffer)`, not `sizeof(buffer)`, which
+///         includes the padding.
+/// @tparam T: the type of the object
+template <typename T>
+class usb_transfer_buffer
+{
+  public:
+    using value_type = T;
+
+    [[nodiscard]] constexpr T& operator*() { return value_; }
+    [[nodiscard]] constexpr const T& operator*() const { return value_; }
+    [[nodiscard]] constexpr T* operator->() { return &value_; }
+    [[nodiscard]] constexpr const T* operator->() const { return &value_; }
+
+  private:
+    C2USB_USB_TRANSFER_ALIGN(T, value_) {};
+};
+static_assert((sizeof(usb_transfer_buffer<uint8_t>) == USB_TRANSFER_ALIGNMENT) and
+              (alignof(usb_transfer_buffer<uint8_t>) == USB_TRANSFER_ALIGNMENT));
 
 template <typename T>
 constexpr unsigned aligned_size(size_t size)

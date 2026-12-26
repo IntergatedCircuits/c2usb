@@ -47,7 +47,7 @@ class high_resolution_mouse : public hid::application
             {
                 cb(1, 1);
             }
-            receive_report(&multiplier_report_);
+            receive_report(&*multiplier_report_);
         }
 
         void set_report(hid::report::type type, const std::span<const uint8_t>& data) override
@@ -55,36 +55,36 @@ class high_resolution_mouse : public hid::application
             if ((type == resolution_multiplier_report::type()) and
                 (data.size() == sizeof(resolution_multiplier_report)))
             {
-                multiplier_report_ =
+                *multiplier_report_ =
                     *reinterpret_cast<const resolution_multiplier_report*>(data.data());
                 if (auto cb = high_resolution_mouse::instance().resolution_cbk_; cb != nullptr)
                 {
-                    cb(multiplier_report_.vertical_scroll_multiplier(),
-                       multiplier_report_.horizontal_scroll_multiplier());
+                    cb(multiplier_report_->vertical_scroll_multiplier(),
+                       multiplier_report_->horizontal_scroll_multiplier());
                 }
             }
-            receive_report(&multiplier_report_);
+            receive_report(&*multiplier_report_);
         }
         std::span<const uint8_t>
         get_report(hid::report::selector select,
                    [[maybe_unused]] const std::span<uint8_t>& buffer) override
         {
-            if (select == in_report_.selector())
+            if (select == in_report_->selector())
             {
-                return std::span<const uint8_t>(in_report_.data(), sizeof(in_report_));
+                return std::span<const uint8_t>(in_report_->data(), sizeof(*in_report_));
             }
-            if (select == multiplier_report_.selector())
+            if (select == multiplier_report_->selector())
             {
-                return std::span<const uint8_t>(multiplier_report_.data(),
-                                                sizeof(multiplier_report_));
+                return std::span<const uint8_t>(multiplier_report_->data(),
+                                                sizeof(*multiplier_report_));
             }
             return {};
         }
-        const auto& multiplier_report() const { return multiplier_report_; }
+        const auto& multiplier_report() const { return *multiplier_report_; }
 
       private:
-        alignas(std::uintptr_t) mouse_report in_report_{};
-        alignas(std::uintptr_t) resolution_multiplier_report multiplier_report_{};
+        c2usb::usb_transfer_buffer<mouse_report> in_report_{};
+        c2usb::usb_transfer_buffer<resolution_multiplier_report> multiplier_report_{};
     };
 
     static constexpr auto report_desc()
@@ -123,6 +123,9 @@ class high_resolution_mouse : public hid::application
         // clang-format on
     }
 
+    /// @brief  Sends a report to the host.
+    /// @param  report: sent directly from here, so it must be valid and unchanged until
+    ///         it's sent, and be held by a @ref c2usb::usb_transfer_buffer
     c2usb::result send_report(const mouse_report& report)
     {
         if (!session_)

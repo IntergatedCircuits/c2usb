@@ -22,8 +22,8 @@ struct class_info
     uint8_t protocol_code{};
 
     constexpr class_info() = default;
-    template <typename TSC, typename TP>
-    constexpr class_info(uint8_t class_c, TSC subclass_c, TP protocol_c)
+    template <typename TSubclass, typename TProtocol>
+    constexpr class_info(uint8_t class_c, TSubclass subclass_c, TProtocol protocol_c)
         : class_code(class_c),
           subclass_code(static_cast<uint8_t>(subclass_c)),
           protocol_code(static_cast<uint8_t>(protocol_c))

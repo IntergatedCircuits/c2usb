@@ -31,6 +31,7 @@ class ncm_netif : public cdc::ncm::network_interface
     static constexpr freertos::thread::notify_value STATE_CHANGE_FLAG = 1;
     static constexpr freertos::thread::notify_value DATA_RECEIVED_FLAG = 2;
     static constexpr freertos::thread::notify_value TERMINATE_FLAG = 4;
+    static constexpr freertos::thread::notify_value RETRY_FLAG = 8;
 
     void notify_worker(freertos::thread::notify_value value) { notifier_.set_flags(value); }
 
@@ -40,11 +41,11 @@ class ncm_netif : public cdc::ncm::network_interface
                       cdc::ncm::state new_state) override;
     void data_received(cdc::ncm::function& function) override;
     void tx_buffer_available(cdc::ncm::function& function) override;
+    void transfer_retry_needed(cdc::ncm::function& function) override;
 
     ::netif netif_{};
     std::atomic<cdc::ncm::function*> function_{};
     std::atomic<freertos::thread*> tx_thread_{};
-    std::span<const uint8_t> rx_dg_{};
     freertos::thread::notifier notifier_;
 };
 

@@ -9,6 +9,7 @@ target_sources(${PROJECT_NAME}-test
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/reference_array_view.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/bluetooth/hid_over_gatt_sci.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/class/cdc_ncm_ntb.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/class/cdc_ncm.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/config.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/function.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/mac.test.cpp

@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <tuple>
+#include <utility>
 #include "c2usb.hpp"
 #include "usb/base.hpp"
 #include "usb/class/cdc.hpp"
@@ -12,6 +14,7 @@
 #include "usb/df/config.hpp"
 #include "usb/df/function.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/stream/bulk.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/df/vendor/microsoft/os_extension.hpp"
 #include <system_error>
@@ -36,6 +39,7 @@ void function::describe_config(const config::interface& iface, uint8_t if_index,
         ncm_descs->enet.iMACAddress = to_istring(istring(is_named()));
         // ncm_descs->enet.wMaxSegmentSize = ethernet_networking::DEFAULT_MAX_SEGMENT_SIZE;
 
+        ncm_descs->ncm.bmNetworkCapabilities.eth_packet_filter = true;
 #if CONFIG_C2USB_NTB_IN_MAX_DG
         ncm_descs->ncm.bmNetworkCapabilities.ntb_input_size_8byte = true;
 #endif
@@ -96,8 +100,8 @@ void function::control_request(message& msg, const config::interface& iface)
     }
 
 #if 1 // TODO: test if this is needed
-    notify_payload_.speed_change.wIndex = msg.request().wIndex;
-    notify_payload_.connection.wIndex = msg.request().wIndex;
+    notifications_.speed_change.wIndex = msg.request().wIndex;
+    notifications_.connection.wIndex = msg.request().wIndex;
 #endif
 
     using namespace usb::cdc::control;
@@ -111,15 +115,16 @@ void function::control_request(message& msg, const config::interface& iface)
 
         static_assert(NTB_SIZE == 16);
         params->bmNtbFormatsSupported.ntb16 = true;
-        params->dwNtbInMaxSize = ntb_in_.size();
+        params->dwNtbInMaxSize = tx_.slot_size();
         params->wNdpInDivisor = sizeof(uint32_t);
         params->wNdpInAlignment = alignof(uint32_t);
         params->wNdpInPayloadRemainder = 0;
-        params->dwNtbOutMaxSize = ntb_out_.size();
+        params->dwNtbOutMaxSize = rx_.slot_size();
         params->wNdpOutDivisor = sizeof(uint32_t);
         params->wNdpOutAlignment = alignof(uint32_t);
         params->wNdpOutPayloadRemainder = 0;
-        params->wNtbOutMaxDatagrams = ntb_out_.max_datagram_count();
+        params->wNtbOutMaxDatagrams =
+            static_cast<uint16_t>(ntb_layout::max_datagram_count(rx_.slot_size()));
 
         return msg.send_buffer();
     }
@@ -128,17 +133,30 @@ void function::control_request(message& msg, const config::interface& iface)
 #if CONFIG_C2USB_NTB_IN_MAX_DG
     {
         auto* ntb_input = msg.buffer().allocate<input_size>();
-        ntb_input->dwNtbInMaxSize = ntb_in_.max_size;
-        ntb_input->wNtbInMaxDatagrams = ntb_in_.dg_max_limit;
+        const auto limits = tx_.get_limits();
+        ntb_input->dwNtbInMaxSize = limits.max_size;
+        ntb_input->wNtbInMaxDatagrams = limits.max_datagrams;
         return msg.send_buffer();
     }
 #else
-        return msg.send_value(ntb_in_.max_size);
+        return msg.send_value(uint32_t{tx_.get_limits().max_size});
 #endif
 
     case SET_NTB_INPUT_SIZE:
-        // TODO: guard against race with allocate / commit datagram
-        return msg.set_reply(ntb_in_.set_input_size(msg.data()));
+    {
+        // applies from the next NTB on, see tx_stream::get_limits()
+        auto limits = tx_.get_limits();
+        const bool valid = limits.set(msg.data(), tx_.slot_size());
+        if (valid)
+        {
+            tx_.set_limits(limits);
+        }
+        return msg.set_reply(valid);
+    }
+
+    case SET_ENET_PACKET_FILTER:
+        // the filter isn't applied, but macOS may disable the data interface without this request
+        return msg.confirm();
 
     default:
         return msg.reject();
@@ -147,28 +165,20 @@ void function::control_request(message& msg, const config::interface& iface)
 
 void function::enable(const config::interface& iface, uint8_t alt_sel)
 {
-    using namespace usb::cdc::ncm::ntb;
-
     if (iface.primary())
     {
         open_notify_ep(iface);
 
-        // Set initial max IN NTB size
-        ntb_in_.max_size = ntb_in_.size();
+        tx_.set_limits(tx_.default_limits());
     }
     else if (alt_sel != 0)
     {
-        // data interface only enabled when alternate setting 1 is set
-        open_data_eps(iface);
+        // data interface only enabled when alternate setting 1 is set;
+        // its streams are started once the link is connected
+        open_data_streams(iface);
 
-        ntb_in_.reset();
-        // an allocated datagram stays owned by the application,
-        // commit_datagram() drops it if the reset moved the NTB's tail
-        in_flags_.fetch_and(NTB_MANIPULATE_FLAG);
-        in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
-
-        ntb_out_.page = {};
-        out_flags_.store(0);
+        tx_.restart_sequence();
+        notifying_.store(false);
 
         netif_.state_change(*this, state_.exchange(state::ENABLED), state::ENABLED);
     }
@@ -183,18 +193,13 @@ void function::disable(const config::interface& iface)
     }
     if (auto old_state = state_.exchange(state::DISABLED); old_state != state::DISABLED)
     {
-        // TODO: clear more flags?
-        in_flags_.fetch_and(flag_type(~NTB_CONNECTED_FLAG));
+        tx_.stop();
+        rx_.stop();
         netif_.state_change(*this, old_state, state::DISABLED);
-
-        // abort the ongoing transfer before releasing its buffer
-        cancel_ep(ep_in_handle());
-        ntb_in_.disarm();
-        out_flags_.store(0);
 
         cancel_ep(ep_notify_handle());
     }
-    close_data_eps();
+    close_data_streams();
 }
 
 void function::power_state_change(power::state power_state, [[maybe_unused]] bool remote_wake)
@@ -213,7 +218,7 @@ void function::power_state_change(power::state power_state, [[maybe_unused]] boo
         {
             // new_state = state::DISABLED;
         }
-        else if ((in_flags_.load() & NTB_CONNECTED_FLAG) != 0)
+        else if (tx_.running())
         {
             new_state = state::CONNECTED;
         }
@@ -225,77 +230,87 @@ void function::power_state_change(power::state power_state, [[maybe_unused]] boo
         {
             netif_.state_change(*this, old_state, new_state);
         }
-        if (get_state() == state::CONNECTED)
-        {
-            try_send();
-        }
+        retry_transfers();
+    }
+}
+
+void function::handle_control_request(message& msg, ep_handle eph)
+{
+    if (handle_std_ep_request(msg, eph) == halt_change::CLEARED)
+    {
+        retry_transfers();
     }
 }
 
 c2usb::result function::connect()
 {
-    uint32_t bitrate = in_ep_mps() > 64 // 64 is full speed maximum packet size
-                           ? speed_to_bitrate(usb::speed::HIGH)
-                           : speed_to_bitrate(usb::speed::FULL);
+    uint32_t bitrate = speed_to_bitrate(high_speed() ? usb::speed::HIGH : usb::speed::FULL);
     return connect(bitrate);
+}
+
+/// @brief  Claims the notifications for a link change.
+/// @param  from: the state that the link is changed in
+c2usb::result function::begin_link_change(state from)
+{
+    const auto current = get_state();
+    if (current == state::DISABLED)
+    {
+        return std::errc::connection_reset;
+    }
+    if (current == state::SUSPENDED)
+    {
+        return std::errc::network_down;
+    }
+    if (current != from)
+    {
+        return std::errc::connection_already_in_progress;
+    }
+    if (notifying_.exchange(true))
+    {
+        return std::errc::device_or_resource_busy;
+    }
+    return c2usb::result::ok;
+}
+
+/// @brief  Sends the first @p size bytes of the notifications, or gives up the claim.
+c2usb::result function::send_notifications(size_t size)
+{
+    // NOLINTNEXTLINE(*-type-reinterpret-cast)
+    const auto result = notify(std::span(reinterpret_cast<const uint8_t*>(&notifications_), size));
+    if (result != c2usb::result::ok)
+    {
+        notifying_.store(false);
+    }
+    return result;
 }
 
 c2usb::result function::connect(uint32_t bitrate)
 {
-    switch (get_state())
+    if (const auto result = begin_link_change(state::ENABLED); result != c2usb::result::ok)
     {
-    case state::DISABLED:
-        return std::errc::connection_reset;
-    case state::CONNECTED:
-        return std::errc::connection_already_in_progress;
-    case state::SUSPENDED:
-        return std::errc::network_down;
-    default:
-        break;
-    }
-    if ((in_flags_.fetch_or(NTB_NOTIFY_FLAG) & NTB_NOTIFY_FLAG) != 0)
-    {
-        return std::errc::device_or_resource_busy;
+        return result;
     }
 
     // send two notifications in one go: speed change and connection
-    notify_payload_.speed_change.DLBitRate = bitrate;
-    notify_payload_.speed_change.ULBitRate = bitrate;
-    notify_payload_.connection.wValue = 1;
-    auto result = notify( // NOLINTNEXTLINE(*-type-reinterpret-cast)
-        std::span(reinterpret_cast<const uint8_t*>(&notify_payload_), sizeof(notify_payload_)));
-    if (result != c2usb::result::ok)
-    {
-        in_flags_.fetch_and(flag_type(~NTB_NOTIFY_FLAG));
-    }
-    return result;
+    // (built anew, as a disconnection overwrites the header of the first)
+    notifications_.speed_change = usb::cdc::notification::speed_change{bitrate};
+    notifications_.speed_change.wIndex = notifications_.connection.wIndex;
+    notifications_.connection.wValue = 1;
+    return send_notifications(sizeof(notifications_));
 }
 
 c2usb::result function::disconnect()
 {
-    switch (get_state())
+    if (const auto result = begin_link_change(state::CONNECTED); result != c2usb::result::ok)
     {
-    case state::DISABLED:
-        return std::errc::connection_reset;
-    case state::ENABLED:
-        return std::errc::connection_already_in_progress;
-    case state::SUSPENDED:
-        return std::errc::network_down;
-    default:
-        break;
-    }
-    if ((in_flags_.fetch_or(NTB_NOTIFY_FLAG) & NTB_NOTIFY_FLAG) != 0)
-    {
-        return std::errc::device_or_resource_busy;
+        return result;
     }
 
-    notify_payload_.connection.wValue = 0;
-    auto result = notify(notify_payload_.connection);
-    if (result != c2usb::result::ok)
-    {
-        in_flags_.fetch_and(flag_type(~NTB_NOTIFY_FLAG));
-    }
-    return result;
+    notifications_.connection.wValue = 0;
+    // send it from the start of the buffer, which is aligned for the transfer
+    usb::cdc::notification::header& header = notifications_.speed_change;
+    header = notifications_.connection;
+    return send_notifications(sizeof(header));
 }
 
 c2usb::result function::allocate_datagram(size_t size, std::span<uint8_t>& dg)
@@ -313,304 +328,123 @@ c2usb::result function::allocate_datagram(size_t size, std::span<uint8_t>& dg)
     default:
         return std::errc::not_connected;
     }
-    if (int(size) > ntb_in_.max_datagram_size())
+    const auto result = tx_.begin_write(size, dg);
+    if (result == std::errc::message_size)
     {
+        // doesn't fit in an empty NTB
         return std::errc::not_enough_memory;
     }
-    // take ownership of the NTB being assembled, so it isn't finalized while it's written
-    if ((in_flags_.fetch_or(NTB_MANIPULATE_FLAG) & NTB_MANIPULATE_FLAG) != 0)
-    {
-        // try_send() is finalizing it on another core, and signals tx_buffer_available()
-        return std::errc::resource_unavailable_try_again;
-    }
-    dg = ntb_in_.allocate_datagram(size);
-    if (dg.empty())
-    {
-        // the NTB is full: sending it frees it, which tx_buffer_available() signals
-        release_assembly();
-        return std::errc::resource_unavailable_try_again;
-    }
-    return c2usb::result::ok;
+    return result;
 }
 
-c2usb::result function::commit_datagram(const std::span<uint8_t>& dg)
+c2usb::result function::commit_datagram(const std::span<uint8_t>& dg, bool hold)
 {
-    assert((in_flags_.load() & NTB_MANIPULATE_FLAG) != 0);
-
-    c2usb::result result = c2usb::result::ok;
-    // the data interface may have been reset since the allocation
-    if ((get_state() != state::DISABLED) and (dg.data() == ntb_in_.tail()))
-    {
-        ntb_in_.commit_datagram(dg);
-        in_flags_.fetch_or(NTB_PENDING_FLAG);
-    }
-    else
-    {
-        result = std::errc::connection_reset;
-    }
-    release_assembly();
-    return result;
+    return tx_.end_write(dg, true, hold and tx_.fits_another(dg));
 }
 
 void function::discard_datagram()
 {
-    assert((in_flags_.load() & NTB_MANIPULATE_FLAG) != 0);
-    release_assembly();
-}
-
-void function::release_assembly()
-{
-    // without a transfer in progress, send now, otherwise the transfer's completion sends
-    if ((in_flags_.fetch_and(flag_type(~NTB_MANIPULATE_FLAG)) & NTB_CLEAR_TO_SEND_FLAG) != 0)
-    {
-        try_send();
-    }
-}
-
-void function::try_send()
-{
-    bool buffer_freed = false;
-    while (true)
-    {
-        // only the context that clears the clear to send flag may send
-        auto flags = in_flags_.fetch_and(flag_type(~NTB_CLEAR_TO_SEND_FLAG));
-        if ((flags & NTB_CLEAR_TO_SEND_FLAG) == 0)
-        {
-            // a transfer is in progress, its completion sends the next NTB
-            break;
-        }
-        if ((flags & NTB_CONNECTED_FLAG) != 0)
-        {
-            // finalize the NTB being assembled, unless a datagram is being written into it
-            if (not ntb_in_.armed() and ((flags & NTB_PENDING_FLAG) != 0) and
-                ((in_flags_.fetch_or(NTB_MANIPULATE_FLAG) & NTB_MANIPULATE_FLAG) == 0))
-            {
-                ntb_in_.arm();
-                constexpr auto armed_flags =
-                    static_cast<flag_type>(NTB_MANIPULATE_FLAG | NTB_PENDING_FLAG);
-                in_flags_.fetch_and(flag_type(~armed_flags));
-                buffer_freed = true;
-            }
-            if (ntb_in_.armed() and (send_data(ntb_in_.armed_ntb()) == c2usb::result::ok))
-            {
-                break;
-            }
-        }
-        // nothing was sent
-        flags = in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
-        // a datagram committed meanwhile saw no clear to send, so it's sent from here;
-        // an armed NTB failed to send, it's retried by the next trigger (e.g. resume)
-        if (((flags & NTB_CONNECTED_FLAG) == 0) or ((flags & NTB_PENDING_FLAG) == 0) or
-            ((flags & NTB_MANIPULATE_FLAG) != 0) or ntb_in_.armed())
-        {
-            break;
-        }
-    }
-    if (buffer_freed)
-    {
-        netif_.tx_buffer_available(*this);
-    }
+    std::ignore = tx_.end_write({}, false);
 }
 
 void function::notify_ep_callback(const transfer& xfer)
 {
-    if (xfer.success())
+    notifying_.store(false);
+    if (not xfer.success())
     {
-        bool connected = notify_payload_.connection.wValue != 0;
-        [[maybe_unused]] auto flags = in_flags_.fetch_xor(NTB_CONNECTED_FLAG | NTB_NOTIFY_FLAG);
-        assert(((flags & NTB_NOTIFY_FLAG) != 0) and
-               (((flags & NTB_CONNECTED_FLAG) == 0) == connected));
-        if (not connected)
-        {
-            // abort the ongoing transfer before releasing its buffer
-            cancel_ep(ep_in_handle());
-            ntb_in_.disarm();
-        }
-
-        state old_state = connected ? state::ENABLED : state::CONNECTED;
-        state new_state = connected ? state::CONNECTED : state::ENABLED;
-        if (state_.compare_exchange_strong(old_state, new_state))
-        {
-            netif_.state_change(*this, old_state, new_state);
-        }
-        else
-        {
-            // function disabled during notification?
-        }
-        if (connected and not ntb_receive(0) and not ntb_receive(1))
-        {
-            assert(false and "Failed to start receiving on either buffer");
-        }
-    }
-    else
-    {
-        [[maybe_unused]] auto flags = in_flags_.fetch_and(flag_type(~NTB_NOTIFY_FLAG));
         // the state didn't change, but the netif needs to be updated that the change attempt failed
         auto state = get_state();
         netif_.state_change(*this, state, state);
-    }
-}
-
-void function::ep_in_callback(const transfer& xfer)
-{
-    if (xfer.endpoint() == ep_notify_handle())
-    {
-        notify_ep_callback(xfer);
-        // send what was held back while connecting
-        try_send();
         return;
     }
-    if (xfer.endpoint() != ep_in_handle())
+    if ((get_state() == state::DISABLED) or not ep_out_handle().valid())
     {
+        // the data interface was disabled during the notification
         return;
     }
-    if (xfer.success())
+
+    const bool connected = notifications_.connection.wValue != 0;
+    state old_state = connected ? state::ENABLED : state::CONNECTED;
+    const state new_state = connected ? state::CONNECTED : state::ENABLED;
+    if (connected)
     {
-        ntb_in_.disarm();
+        rx_.start();
+        tx_.start();
     }
-    // a failed transfer's NTB stays armed, and is sent again
-    auto flags = in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
-    if ((flags & NTB_CONNECTED_FLAG) == 0)
+    // while suspended, the state is only changed by the resume, which follows the streams
+    const bool changed = state_.compare_exchange_strong(old_state, new_state);
+    if (not connected)
     {
-        return;
+        tx_.stop();
+        rx_.stop();
     }
-    // send ZLP when necessary, and there is nothing else to send
-    if (xfer.success() and not ntb_in_.armed() and ((flags & NTB_PENDING_FLAG) == 0) and
-        (xfer.size() < ntb_in_.max_size) and xfer.needs_zlp(in_ep_mps()) and
-        ((in_flags_.fetch_and(flag_type(~NTB_CLEAR_TO_SEND_FLAG)) & NTB_CLEAR_TO_SEND_FLAG) != 0))
+    if (changed)
     {
-        if (send_data({}) == c2usb::result::ok)
-        {
-            return;
-        }
-        in_flags_.fetch_or(NTB_CLEAR_TO_SEND_FLAG);
+        netif_.state_change(*this, old_state, new_state);
     }
-    try_send();
 }
 
-bool function::pop_datagram_from(page_type page, std::span<const uint8_t>& dg)
+std::span<const uint8_t> function::peek_datagram()
 {
-    const auto pending_flag = flags_by_page(NTB_PENDING_FLAG, page);
-    const auto processing_flags = flags_by_page(NTB_PENDING_FLAG | NTB_MANIPULATE_FLAG, page);
-
-    // only ep_out_callback() sets the pending flag, and only the consumer clears it,
-    // the page may still be receiving without it
-    if ((out_flags_.load() & pending_flag) == 0)
+    while (true)
     {
-        return false;
-    }
-    const auto manipulate_flag = flags_by_page(NTB_MANIPULATE_FLAG, page);
-    if ((out_flags_.fetch_or(manipulate_flag) & manipulate_flag) == 0)
-    {
-        if (not usb::cdc::ncm::is_valid_ntb<NTB_SIZE>(ntb_out_.span(page)))
+        const auto received = rx_.front_space();
+        if (received.empty())
         {
-            // invalid NTB, clear the processing flags for this page
-            out_flags_.fetch_and(flag_type(~processing_flags));
-            return false;
+            // starts a reception if the last attempt failed
+            rx_.resume();
+            return {};
         }
-
-        // first time accessing this NTB, set the header pointer to the beginning of the buffer
-        ntb_out_.page = page;
-        ntb_out_.set_header(ntb_out_.data(page));
+        const bool advance = std::exchange(rx_advance_, false);
+        if (rx_.newly_taken())
+        {
+            // to the first datagram
+            rx_ntb_ = rx_ntb::open(received);
+        }
+        else if (advance)
+        {
+            rx_ntb_ = rx_ntb_->next();
+        }
+        if (rx_ntb_ == nullptr)
+        {
+            // the slot is fully processed, or invalid
+            rx_.release();
+            continue;
+        }
+        return rx_ntb_->datagram();
     }
-
-    // see if there is an unconsumed datagram available in the NTB
-    dg = ntb_out_.pop_datagram();
-
-    // TODO: add capability to check if the NTB is fully processed at the last datagram,
-    // to speed up reception
-
-    if (not dg.empty())
-    {
-        return true;
-    }
-    // NTB is fully processed or malformed
-    out_flags_.fetch_and(flag_type(~processing_flags));
-    return false;
 }
 
-std::span<const uint8_t> function::pop_datagram()
+void function::tx_stream::format_init([[maybe_unused]] slot_index slot,
+                                      const std::span<uint8_t>& space)
 {
-    // TODO: add protection against concurrent calls to this function?
-    auto page = ntb_out_.page;
-
-    std::span<const uint8_t> dg{};
-    if (pop_datagram_from(page, dg))
-    {
-        return dg;
-    }
-
-    // at this point the current NTB is empty
-    // switch to consuming the other NTB if available
-    if (pop_datagram_from(other(page), dg))
-    {
-        ntb_receive(page);
-    }
-    else if (flag_type prev_flags = 0; out_flags_.compare_exchange_strong(
-                 prev_flags, flags_by_page(NTB_RECEIVING_FLAG, page)))
-    {
-        // both NTBs are empty, initiate reception on the current page
-        ntb_receive(page, true);
-    }
-    return dg;
+    tx_ntb::create(space, get_limits(), sequence_.fetch_add(1));
 }
 
-bool function::ntb_receive(page_type page, bool raised_flag)
+std::span<uint8_t> function::tx_stream::format_allocate([[maybe_unused]] slot_index slot,
+                                                        const std::span<uint8_t>& space,
+                                                        size_t size)
 {
-    if (get_state() != state::CONNECTED)
+    auto* ntb = &tx_ntb::in(space);
+    if (ntb->empty() and not ntb->has_limits(space, get_limits()))
     {
-        return false;
+        // the limits may have changed since it was started (e.g. by a discarded datagram)
+        ntb = &tx_ntb::create(space, get_limits(), ntb->sequence());
     }
-    const flag_type rx_flag = flags_by_page(NTB_RECEIVING_FLAG, page);
-
-    if (raised_flag or ((out_flags_.fetch_or(rx_flag) & NTB_ALL_RX_FLAGS) == 0))
-    {
-        if (auto result = receive_data({ntb_out_.data(page), ntb_out_.size()});
-            result == c2usb::result::ok)
-        {
-            return true;
-        }
-    }
-    out_flags_.fetch_and(flag_type(~rx_flag));
-    return false;
+    return ntb->allocate_datagram(size);
 }
 
-void function::ep_out_callback(const transfer& xfer)
+void function::tx_stream::format_commit([[maybe_unused]] slot_index slot,
+                                        const std::span<uint8_t>& space,
+                                        const std::span<uint8_t>& written)
 {
-    auto page = page_type(xfer.data() == ntb_out_.data(1));
-    if (get_state() != state::CONNECTED)
-    {
-        out_flags_.fetch_and(flag_type(~flags_by_page(NTB_RECEIVING_FLAG, page)));
-        return;
-    }
-    if (xfer.success())
-    {
-        ntb_out_.length[page] = xfer.size();
-        // the page is received: set its pending flag, and clear its receiving flag
-        const auto pending_flag = flags_by_page(NTB_PENDING_FLAG, page);
-        const auto receiving_flag = flags_by_page(NTB_RECEIVING_FLAG, page);
-        auto flags = out_flags_.load();
-        while (not out_flags_.compare_exchange_weak(
-            flags, flag_type(static_cast<flag_type>(flags | pending_flag) &
-                             static_cast<flag_type>(~receiving_flag))))
-        {
-        }
+    tx_ntb::in(space).commit_datagram(written);
+}
 
-        // if the previous buffer is processed, pass the newly received
-        if ((flags & flags_by_page(NTB_PENDING_FLAG, other(page))) == 0)
-        {
-            ntb_out_.page = page;
-            // switch to the other page for receiving
-            ntb_receive(other(page));
-        }
-
-        netif_.data_received(*this);
-    }
-    else
-    {
-        // repeat receiving
-        ntb_receive(page, true);
-    }
+stream::bulk::size_type function::tx_stream::format_seal([[maybe_unused]] slot_index slot,
+                                                         const std::span<uint8_t>& space)
+{
+    return static_cast<size_type>(tx_ntb::in(space).seal().size());
 }
 
 } // namespace usb::df::cdc::ncm

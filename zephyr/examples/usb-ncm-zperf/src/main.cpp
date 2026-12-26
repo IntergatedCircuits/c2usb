@@ -46,19 +46,15 @@ auto& device()
     return device;
 }
 
-template <std::size_t SIZE>
-using ntb_array = std::array<uint32_t, SIZE>;
-
 int main()
 {
     hwinfo_get_device_id(serial_number.data(), serial_number.size());
 
-    C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, ntb_in){};
-    C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, ntb_out){};
+    static usb::df::cdc::ncm::ntb_buffer<2048> ncm_buffers;
 
     auto* ncm_function =
         usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(DT_NODELABEL(cdc_ncm_eth0))>(
-            ncm_mac_address, {ntb_in, ntb_out}
+            ncm_mac_address, ncm_buffers
 #if 1 // should work both ways
             ,
             DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0))

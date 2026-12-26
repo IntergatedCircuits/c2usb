@@ -15,3 +15,18 @@ tests:
       - usb
       - c2usb
       - net
+  c2usb.usb.cdc_ncm_virtual.no_hold:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_configs:
+      - CONFIG_COMPILER_WARNINGS_AS_ERRORS=n
+      - CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS=0
+    extra_args:
+      - EXTRA_CXXFLAGS=-Wno-error
+    tags:
+      - usb
+      - c2usb
+      - net

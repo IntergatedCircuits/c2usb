@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "usb/df/vendor/lwip/ncm_netif.hpp"
+#include <algorithm>
 #include <lwip/debug.h>
 #include <lwip/etharp.h>
 #include <lwip/netifapi.h>
 #include <netif/ethernet.h>
+#include <optional>
 #include <tuple>
 
 using namespace freertos;
@@ -64,9 +66,10 @@ err_t ncm_netif::link_output(::netif* netif, ::pbuf* packet)
 
     std::span<uint8_t> datagram;
     auto result = function->allocate_datagram(packet->tot_len, datagram);
-    if (result == std::errc::resource_unavailable_try_again)
+    while (result == std::errc::resource_unavailable_try_again)
     {
-        // wait for the TX buffer to become available
+        // wait for the TX buffer to become available, or for a state change
+        // (the signal may be an earlier one, that this thread didn't need to wait for)
         this_thread::wait_signal();
         result = function->allocate_datagram(packet->tot_len, datagram);
     }
@@ -98,11 +101,16 @@ void ncm_netif::worker()
 
     thread::notify_value event_flags{};
     tick_timer::duration timeout{freertos::forever};
+    // when to retry the failed transfers, see transfer_retry_needed()
+    std::optional<tick_timer::time_point> retry_time;
     while (true)
     {
         // the retry flags set below are kept: the wait overwrites its output even on timeout
         thread::notify_value received_flags{};
-        if (this_thread::wait_notification_for(timeout, &received_flags, 0, ~0))
+        const auto wait_time =
+            retry_time ? std::min(timeout, tick_timer::duration(duration_until(*retry_time)))
+                       : timeout;
+        if (this_thread::wait_notification_for(wait_time, &received_flags, 0, ~0))
         {
             event_flags |= received_flags;
         }
@@ -117,6 +125,21 @@ void ncm_netif::worker()
         // when all goes well, only need to wait for the next event
         timeout = freertos::forever;
 
+        if (event_flags & RETRY_FLAG)
+        {
+            event_flags &= ~RETRY_FLAG;
+
+            // after a short delay, so a persistent failure doesn't keep the worker busy
+            if (not retry_time)
+            {
+                retry_time = tick_timer::now() + tick_timer::duration(10ms);
+            }
+        }
+        if (retry_time and (duration_until(*retry_time) == tick_timer::duration::zero()))
+        {
+            retry_time.reset();
+            function.retry_transfers();
+        }
         if (event_flags & STATE_CHANGE_FLAG)
         {
             event_flags &= ~STATE_CHANGE_FLAG;
@@ -156,29 +179,20 @@ void ncm_netif::worker()
                 netifapi_netif_set_link_down(&netif_);
                 break;
             }
-            if (auto state = function.get_state();
-                (state == cdc::ncm::state::DISABLED) or (state == cdc::ncm::state::ENABLED))
-            {
-                // the host disabled the data interface or disconnected,
-                // a datagram that couldn't be delivered points to reused NTB memory
-                rx_dg_ = {};
-            }
         }
         if (event_flags & DATA_RECEIVED_FLAG)
         {
             event_flags &= ~DATA_RECEIVED_FLAG;
 
-            // the last attempted datagram is stored and reused
-            if (rx_dg_.empty())
-            {
-                rx_dg_ = function.pop_datagram();
-            }
-            for (; !rx_dg_.empty(); rx_dg_ = function.pop_datagram())
+            // each datagram is only consumed once the network stack accepted it,
+            // the retry peeks the same one again (unless the link was reset meanwhile)
+            for (auto rx_dg = function.peek_datagram(); not rx_dg.empty();
+                 rx_dg = function.peek_datagram())
             {
                 // allocate packet, insert data and pass it to the network interface
-                auto* packet = pbuf_alloc(PBUF_RAW, rx_dg_.size(), PBUF_POOL);
+                auto* packet = pbuf_alloc(PBUF_RAW, rx_dg.size(), PBUF_POOL);
                 if ((packet == nullptr) or
-                    (pbuf_take(packet, rx_dg_.data(), rx_dg_.size()) != ERR_OK) or
+                    (pbuf_take(packet, rx_dg.data(), rx_dg.size()) != ERR_OK) or
                     (netif_.input(packet, &netif_) != ERR_OK))
                 {
                     LWIP_DEBUGF(NETIF_DEBUG, ("ncm_netif: Failed to pass rx datagram\n"));
@@ -191,6 +205,7 @@ void ncm_netif::worker()
                     event_flags |= DATA_RECEIVED_FLAG;
                     break;
                 }
+                function.consume_datagram();
             }
         }
     }
@@ -211,6 +226,11 @@ void ncm_netif::state_change(cdc::ncm::function& function,
 void ncm_netif::data_received([[maybe_unused]] cdc::ncm::function& function)
 {
     notify_worker(DATA_RECEIVED_FLAG);
+}
+
+void ncm_netif::transfer_retry_needed([[maybe_unused]] cdc::ncm::function& function)
+{
+    notify_worker(RETRY_FLAG);
 }
 
 void ncm_netif::tx_buffer_available([[maybe_unused]] cdc::ncm::function& function)

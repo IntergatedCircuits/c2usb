@@ -12,6 +12,23 @@ if C2USB_CDC_NCM_ETHERNET
 config C2USB_CDC_NCM_ETHERNET_PROMISC_MODE
     bool "c2usb CDC NCM Ethernet promiscuous mode"
 
+config C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS
+    int "Longest time to hold back a packet to combine it with the next ones [ms]"
+    default 2
+    range 0 1000
+    help
+        Packets are held back while there's space for more of the same size, and sent
+        in one USB transfer. This saves CPU time for each packet. They're sent as soon as
+        no other thread is ready to run, except those of the lowest application priority,
+        but at the latest after this time. So it only adds a delay when the CPU is busy.
+        At full speed they're always sent at once.
+        0 sends each packet at once, and saves the thread that this takes.
+
+config C2USB_CDC_NCM_ETHERNET_TX_HOLD_STACK_SIZE
+    int "Stack size of the thread that sends the held back packets"
+    depends on C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+    default 1024
+
 module = C2USB_CDC_NCM_ETHERNET
 module-str = c2usb CDC NCM Ethernet adapter
 source "subsys/logging/Kconfig.template.log_config"

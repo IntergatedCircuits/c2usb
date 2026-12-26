@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -341,84 +343,90 @@ std::vector<uint8_t> make_ntb_empty_ndp()
     return buf;
 }
 
-// Helper: allocate an rx_ctx, copy `ntb` into page 0, set length[0], call set_header.
-// Returns {ctx, storage} - storage must outlive the ctx.
-template <size_t BIT_SIZE>
-auto make_rx_ctx(const std::vector<uint8_t>& ntb)
+std::span<uint8_t> as_buffer(std::vector<uint32_t>& storage)
 {
-    using ctx_t = usb::cdc::ncm::ntb_rx_ctx<BIT_SIZE>;
-    size_t page_bytes = c2usb::aligned_size<uint32_t>(ntb.size());
-    auto storage = std::make_shared<std::vector<uint32_t>>(page_bytes * 2 / sizeof(uint32_t), 0u);
-    ctx_t ctx(std::span<uint32_t>(storage->data(), storage->size()));
-    std::memcpy(ctx.data(false), ntb.data(), ntb.size());
-    ctx.length[0] = static_cast<ctx_t::size_type>(ntb.size());
-    // the storage is never empty, but GCC's -Wnull-dereference can't tell
-    const auto* page = ctx.data(false);
-    [[assume(page != nullptr)]];
-    ctx.set_header(page);
-    return std::pair{ctx, storage};
+    return {c2usb::std_layout_cast<uint8_t*>(storage.data()), storage.size() * sizeof(uint32_t)};
 }
 
-// Helper: build a tx_ctx with two pages of `page_bytes` each, max_size set, init() called.
-// Returns {ctx, storage} - storage must outlive the ctx.
+// Helper: copy `ntb` into a buffer, and open it there.
+// Returns {pointer to the NTB, storage} - storage must outlive the NTB.
 template <size_t BIT_SIZE>
-auto make_tx_ctx(size_t page_bytes)
+auto make_rx_ntb(const std::vector<uint8_t>& ntb)
 {
-    using ctx_t = usb::cdc::ncm::ntb_tx_ctx<BIT_SIZE>;
-    page_bytes = c2usb::aligned_size<uint32_t>(page_bytes);
-    auto storage = std::make_shared<std::vector<uint32_t>>(page_bytes * 2 / sizeof(uint32_t), 0u);
-    ctx_t ctx(std::span<uint32_t>(storage->data(), storage->size()));
-    ctx.max_size = static_cast<uint32_t>(page_bytes);
-    ctx.init();
-    return std::pair{ctx, storage};
+    auto storage = std::make_shared<std::vector<uint32_t>>(
+        c2usb::aligned_size<uint32_t>(ntb.size()) / sizeof(uint32_t), 0u);
+    std::memcpy(storage->data(), ntb.data(), ntb.size());
+    auto* rx = usb::cdc::ncm::rx_ntb<BIT_SIZE>::open(as_buffer(*storage).first(ntb.size()));
+    CHECK(rx != nullptr);
+    return std::pair{rx, storage};
 }
 
-// Helper: drain all datagrams from an rx_ctx into a vector of byte vectors.
+// Helper: return the current datagram, and advance past it; empty at the end.
 template <size_t BIT_SIZE>
-std::vector<std::vector<uint8_t>> drain_rx(usb::cdc::ncm::ntb_rx_ctx<BIT_SIZE>& ctx)
+std::span<const uint8_t> next_datagram(usb::cdc::ncm::rx_ntb<BIT_SIZE>*& rx)
+{
+    if (rx == nullptr)
+    {
+        return {};
+    }
+    const auto dg = rx->datagram();
+    rx = rx->next();
+    return dg;
+}
+
+// Helper: create a tx_ntb in a buffer of `size` bytes, which also limits the NTB.
+// Returns {reference to the NTB, storage} - storage must outlive the NTB.
+template <size_t BIT_SIZE>
+auto make_tx_ntb(size_t size, uint16_t max_datagrams = 0)
+{
+    using ntb_t = usb::cdc::ncm::tx_ntb<BIT_SIZE>;
+    size = c2usb::aligned_size<uint32_t>(size);
+    auto storage = std::make_shared<std::vector<uint32_t>>(size / sizeof(uint32_t), 0u);
+    if (storage->data() == nullptr)
+    {
+        // rules out an empty buffer, which GCC warns about in release builds
+        std::abort();
+    }
+    auto& tx =
+        ntb_t::create(as_buffer(*storage), {static_cast<ntb_t::size_type>(size), max_datagrams}, 0);
+    return std::pair<ntb_t&, decltype(storage)>{tx, storage};
+}
+
+// Helper: drain all datagrams into a vector of byte vectors.
+template <size_t BIT_SIZE>
+std::vector<std::vector<uint8_t>> drain_rx(usb::cdc::ncm::rx_ntb<BIT_SIZE>*& rx)
 {
     std::vector<std::vector<uint8_t>> result;
-    for (auto span = ctx.pop_datagram(); not span.empty(); span = ctx.pop_datagram())
+    for (auto dg = next_datagram(rx); not dg.empty(); dg = next_datagram(rx))
     {
-        result.emplace_back(span.begin(), span.end());
+        result.emplace_back(dg.begin(), dg.end());
     }
     return result;
 }
 
-// ---------------------------------------------------------------------------
-// ntb_tx_ctx armed state test helpers
-// ---------------------------------------------------------------------------
-
 using ntb16 = std::integral_constant<size_t, 16>;
 using ntb32 = std::integral_constant<size_t, 32>;
 
-constexpr size_t TX_PAGE_SIZE = 256;
-
-// the start of the given page in a tx_ctx storage made with TX_PAGE_SIZE
-const uint8_t* tx_page(const std::vector<uint32_t>& storage, size_t page)
+template <size_t BIT_SIZE>
+uint16_t ntb_sequence(const std::span<const uint8_t>& ntb)
 {
-    // NOLINTNEXTLINE(*-type-reinterpret-cast)
-    return reinterpret_cast<const uint8_t*>(storage.data()) + (page * TX_PAGE_SIZE);
+    return c2usb::std_layout_cast<const usb::cdc::ncm::ntb::header<BIT_SIZE>*>(ntb.data())
+        ->Sequence;
 }
 
-uint16_t ntb_sequence(std::span<const uint8_t> ntb)
-{
-    return static_cast<uint16_t>(ntb[6] | (ntb[7] << 8));
-}
-
-template <typename TCtx>
-bool append_filled(TCtx& ctx, uint8_t fill)
+template <typename TNtb>
+bool append_filled(TNtb& tx, uint8_t fill)
 {
     std::array<uint8_t, DG_SIZE> dg{};
     dg.fill(fill);
-    return ctx.append_datagram(dg.begin(), dg.end());
+    return tx.append_datagram(dg.begin(), dg.end());
 }
 
 template <size_t BIT_SIZE>
 std::vector<std::vector<uint8_t>> rx_roundtrip(std::span<const uint8_t> ntb)
 {
     std::vector<uint8_t> ntb_copy(ntb.begin(), ntb.end());
-    auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+    auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
     return drain_rx(rx);
 }
 
@@ -703,65 +711,65 @@ SUITE(cdc_ncm_ntb)
     };
 
     // =======================================================================
-    // ntb_rx_ctx - extract datagrams from builder-constructed NTBs
+    // rx_ntb - extract datagrams from builder-constructed NTBs
     // =======================================================================
     //
-    // pop_datagram() returns spans whose base is this->data(page), so the
-    // NTB bytes must reside in the rx_ctx buffer (use make_rx_ctx helper).
+    // datagram() returns spans into the received data, so the
+    // NTB bytes must reside in the rx_ntb's buffer (use make_rx_ntb helper).
 
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: NDP at end, one datagram", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("rx_ntb: NDP at end, one datagram", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto ntb = make_ntb_ndp_at_end<BIT_SIZE>();
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(ntb);
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(ntb);
 
         // The datagram lives at header_size offset, length DG_SIZE, content all zeros
-        auto dg = ctx.pop_datagram();
+        auto dg = next_datagram(rx);
         CHECK(dg.size() == DG_SIZE);
         CHECK(std::ranges::all_of(dg, [](uint8_t b) { return b == 0; }));
-        CHECK(ctx.pop_datagram().empty());
+        CHECK(next_datagram(rx).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: NDP at front, one datagram", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("rx_ntb: NDP at front, one datagram", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto ntb = make_ntb_ndp_at_front<BIT_SIZE>();
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(ntb);
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(ntb);
 
-        auto dg = ctx.pop_datagram();
+        auto dg = next_datagram(rx);
         CHECK(dg.size() == DG_SIZE);
         CHECK(std::ranges::all_of(dg, [](uint8_t b) { return b == 0; }));
-        CHECK(ctx.pop_datagram().empty());
+        CHECK(next_datagram(rx).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: NDP in middle, two datagrams", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("rx_ntb: NDP in middle, two datagrams", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto ntb = make_ntb_ndp_in_middle<BIT_SIZE>();
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(ntb);
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(ntb);
 
-        auto dg0 = ctx.pop_datagram();
+        auto dg0 = next_datagram(rx);
         CHECK(dg0.size() == DG_SIZE);
-        auto dg1 = ctx.pop_datagram();
+        auto dg1 = next_datagram(rx);
         CHECK(dg1.size() == DG_SIZE);
-        CHECK(ctx.pop_datagram().empty());
+        CHECK(next_datagram(rx).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: two chained NDPs, one datagram each", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("rx_ntb: two chained NDPs, one datagram each", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto ntb = make_ntb_two_ndps<BIT_SIZE>();
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(ntb);
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(ntb);
 
-        auto dg0 = ctx.pop_datagram();
+        auto dg0 = next_datagram(rx);
         CHECK(dg0.size() == DG_SIZE);
-        auto dg1 = ctx.pop_datagram();
+        auto dg1 = next_datagram(rx);
         CHECK(dg1.size() == DG_SIZE);
-        CHECK(ctx.pop_datagram().empty());
+        CHECK(next_datagram(rx).empty());
     };
 
-    // Verify that rx_ctx returns the exact bytes that were placed in the NTB.
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: datagram content is preserved", ntb16, ntb32)
+    // Verify that rx_ntb returns the exact bytes that were placed in the NTB.
+    TEMPLATE_TEST_CASE("rx_ntb: datagram content is preserved", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         using idx_t = ntb_traits<BIT_SIZE>::index_t;
@@ -783,18 +791,18 @@ SUITE(cdc_ncm_ntb)
         ntb_traits<BIT_SIZE>::write_ndp(ntb.data(), ndp_off, 0,
                                         std::span<const std::pair<idx_t, idx_t>>(&dg, 1));
 
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(ntb);
-        auto popped = ctx.pop_datagram();
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(ntb);
+        auto popped = next_datagram(rx);
         CHECK(popped.size() == DG_SIZE);
         for (size_t i = 0; i < DG_SIZE; ++i)
         {
             CHECK(popped[i] == static_cast<uint8_t>(i + 1));
         }
-        CHECK(ctx.pop_datagram().empty());
+        CHECK(next_datagram(rx).empty());
     };
 
     // A single OUT transfer may carry several NTBs back to back.
-    TEMPLATE_TEST_CASE("ntb_rx_ctx: two concatenated NTBs, distinct content", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("rx_ntb: two concatenated NTBs, distinct content", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto ntb0 = make_ntb_ndp_in_middle<BIT_SIZE>();
@@ -811,9 +819,9 @@ SUITE(cdc_ncm_ntb)
 
         std::vector<uint8_t> both(ntb0);
         both.insert(both.end(), ntb1.begin(), ntb1.end());
-        auto [ctx, storage] = make_rx_ctx<BIT_SIZE>(both);
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(both);
 
-        auto dgs = drain_rx(ctx);
+        auto dgs = drain_rx(rx);
         CHECK(dgs.size() == 3);
         if (dgs.size() == 3)
         {
@@ -827,188 +835,140 @@ SUITE(cdc_ncm_ntb)
     };
 
     // =======================================================================
-    // ntb_tx_ctx - construct NTBs and verify output
+    // tx_ntb - construct NTBs and verify output
     // =======================================================================
     //
-    // tx_ctx produces NDP-at-end layout: | header | datagrams | NDP |
+    // tx_ntb produces NDP-at-end layout: | header | datagrams | NDP |
     // BlockLength = NdpIndex + dpt->Length.
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: one datagram, output matches make_ntb_ndp_at_end", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: one datagram, output matches make_ntb_ndp_at_end", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         // make_ntb_ndp_at_end uses a zero-filled datagram of DG_SIZE bytes,
-        // which is exactly what tx_ctx produces for a zero-filled append.
+        // which is exactly what tx_ntb produces for a zero-filled append.
         auto expected = make_ntb_ndp_at_end<BIT_SIZE>();
         size_t page_bytes = expected.size();
 
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(page_bytes);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(page_bytes);
         std::array<uint8_t, DG_SIZE> dg_data{};
-        CHECK(ctx.append_datagram(dg_data.begin(), dg_data.end()));
-        auto ntb = ctx.pop_ntb();
+        CHECK(tx.append_datagram(dg_data.begin(), dg_data.end()));
+        auto ntb = tx.seal();
 
         CHECK(ntb.size() == expected.size());
         CHECK(std::ranges::equal(ntb, std::span<const uint8_t>(expected)));
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: pop_ntb with no datagrams returns empty", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: datagram too small is rejected", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
-        auto ntb = ctx.pop_ntb();
-        CHECK(ntb.empty());
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: datagram too small is rejected", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256);
         std::array<uint8_t, DG_MIN - 1> small{};
-        CHECK(not ctx.append_datagram(small.begin(), small.end()));
+        CHECK(not tx.append_datagram(small.begin(), small.end()));
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: datagram too large for remaining space is rejected", ntb16,
-                       ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: datagram too large for remaining space is rejected", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         // Use a very small page: just enough for header + one DG_SIZE datagram + NDP
         auto expected = make_ntb_ndp_at_end<BIT_SIZE>();
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(expected.size());
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(expected.size());
         std::array<uint8_t, DG_SIZE> dg{};
-        CHECK(ctx.append_datagram(dg.begin(), dg.end()));     // first fits
-        CHECK(not ctx.append_datagram(dg.begin(), dg.end())); // second doesn't
+        CHECK(tx.append_datagram(dg.begin(), dg.end()));     // first fits
+        CHECK(not tx.append_datagram(dg.begin(), dg.end())); // second doesn't
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: sequence number increments across pop_ntb calls", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: output is a valid NTB", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256);
         std::array<uint8_t, DG_SIZE> dg{};
-
-        ctx.append_datagram(dg.begin(), dg.end());
-        auto ntb0 = ctx.pop_ntb();
-        auto seq0 = static_cast<uint16_t>(ntb0[6]) | (static_cast<uint16_t>(ntb0[7]) << 8);
-
-        ctx.append_datagram(dg.begin(), dg.end());
-        auto ntb1 = ctx.pop_ntb();
-        auto seq1 = static_cast<uint16_t>(ntb1[6]) | (static_cast<uint16_t>(ntb1[7]) << 8);
-
-        CHECK(seq1 == static_cast<uint16_t>(seq0 + 1));
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: output is a valid NTB", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
-        std::array<uint8_t, DG_SIZE> dg{};
-        ctx.append_datagram(dg.begin(), dg.end());
-        auto ntb = ctx.pop_ntb();
+        tx.append_datagram(dg.begin(), dg.end());
+        auto ntb = tx.seal();
         CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: output with two datagrams is a valid NTB", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: output with two datagrams is a valid NTB", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(512);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(512);
         std::array<uint8_t, DG_SIZE> dg{};
-        ctx.append_datagram(dg.begin(), dg.end());
-        ctx.append_datagram(dg.begin(), dg.end());
-        auto ntb = ctx.pop_ntb();
+        tx.append_datagram(dg.begin(), dg.end());
+        tx.append_datagram(dg.begin(), dg.end());
+        auto ntb = tx.seal();
         CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
     };
 
     // --- allocate_datagram + commit_datagram ---------------------------------
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: allocate_datagram returns empty for too-small size", ntb16,
-                       ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: allocate_datagram returns empty for too-small size", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
-        CHECK(ctx.allocate_datagram(DG_MIN - 1).empty());
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256);
+        CHECK(tx.allocate_datagram(DG_MIN - 1).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: allocate_datagram returns empty when no space", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: allocate_datagram returns empty when no space", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto expected = make_ntb_ndp_at_end<BIT_SIZE>();
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(expected.size());
-        auto span = ctx.allocate_datagram(DG_SIZE);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(expected.size());
+        auto span = tx.allocate_datagram(DG_SIZE);
         CHECK(not span.empty());
-        ctx.commit_datagram(span);
-        CHECK(ctx.allocate_datagram(DG_SIZE).empty());
+        tx.commit_datagram(span);
+        CHECK(tx.allocate_datagram(DG_SIZE).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: allocate_datagram returns empty when dg_max_limit hit", ntb16,
+    TEMPLATE_TEST_CASE("tx_ntb: allocate_datagram returns empty when max_datagrams hit", ntb16,
                        ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(256);
-        ctx.dg_max_limit = 1;
-        auto span = ctx.allocate_datagram(DG_SIZE);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256, 1);
+        auto span = tx.allocate_datagram(DG_SIZE);
         CHECK(not span.empty());
-        ctx.commit_datagram(span);
-        CHECK(ctx.allocate_datagram(DG_SIZE).empty());
+        tx.commit_datagram(span);
+        CHECK(tx.allocate_datagram(DG_SIZE).empty());
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: allocate+commit output matches make_ntb_ndp_at_end", ntb16,
-                       ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: allocate+commit output matches make_ntb_ndp_at_end", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         auto expected = make_ntb_ndp_at_end<BIT_SIZE>();
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(expected.size());
-        auto span = ctx.allocate_datagram(DG_SIZE);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(expected.size());
+        auto span = tx.allocate_datagram(DG_SIZE);
         CHECK(not span.empty());
         std::fill(span.begin(), span.end(), uint8_t{0});
-        ctx.commit_datagram(span);
-        auto ntb = ctx.pop_ntb();
+        tx.commit_datagram(span);
+        auto ntb = tx.seal();
         CHECK(ntb.size() == expected.size());
         CHECK(std::ranges::equal(ntb, std::span<const uint8_t>(expected)));
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: allocate+commit two datagrams is a valid NTB", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: allocate+commit two datagrams is a valid NTB", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(512);
-        auto sp0 = ctx.allocate_datagram(DG_SIZE);
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(512);
+        auto sp0 = tx.allocate_datagram(DG_SIZE);
         CHECK(not sp0.empty());
-        ctx.commit_datagram(sp0);
-        auto sp1 = ctx.allocate_datagram(DG_SIZE);
+        tx.commit_datagram(sp0);
+        auto sp1 = tx.allocate_datagram(DG_SIZE);
         CHECK(not sp1.empty());
-        ctx.commit_datagram(sp1);
-        auto ntb = ctx.pop_ntb();
+        tx.commit_datagram(sp1);
+        auto ntb = tx.seal();
         CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: set_input_size accepts both request forms", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(512);
-
-        // only dwNtbInMaxSize, in a buffer of exactly that size
-        const std::vector<uint8_t> short_form{0x00, 0x01, 0x00, 0x00};
-        CHECK(ctx.set_input_size(short_form));
-        CHECK(ctx.max_size == 256u);
-
-        // with wNtbInMaxDatagrams and the reserved bytes
-        const std::vector<uint8_t> long_form{0x80, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00};
-        CHECK(ctx.set_input_size(long_form));
-        CHECK(ctx.max_size == 384u);
-
-        CHECK(not ctx.set_input_size({}));
-        CHECK(ctx.max_size == 384u);
-    };
-
     // =======================================================================
-    // Round-trip: tx_ctx -> rx_ctx
+    // Round-trip: tx_ntb -> rx_ntb
     // =======================================================================
     //
-    // Assemble an NTB with tx_ctx, feed the output into rx_ctx, verify all
+    // Assemble an NTB with tx_ntb, feed the output into rx_ntb, verify all
     // popped datagrams equal the originally appended datagrams.
 
     TEMPLATE_TEST_CASE("round-trip: single datagram with known content", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
+        auto [tx, tx_storage] = make_tx_ntb<BIT_SIZE>(page_size);
 
         std::array<uint8_t, DG_SIZE> original{};
         for (size_t i = 0; i < DG_SIZE; ++i)
@@ -1016,11 +976,11 @@ SUITE(cdc_ncm_ntb)
             original[i] = static_cast<uint8_t>(0xA0 + i);
         }
         CHECK(tx.append_datagram(original.begin(), original.end()));
-        auto ntb_span = tx.pop_ntb();
+        auto ntb_span = tx.seal();
 
-        // Copy into rx_ctx buffer
+        // Copy into rx_ntb buffer
         std::vector<uint8_t> ntb_copy(ntb_span.begin(), ntb_span.end());
-        auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+        auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
 
         auto result = drain_rx(rx);
         CHECK(result.size() == 1u);
@@ -1031,7 +991,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
+        auto [tx, tx_storage] = make_tx_ntb<BIT_SIZE>(page_size);
 
         std::array<uint8_t, DG_SIZE> dg0{}, dg1{};
         for (size_t i = 0; i < DG_SIZE; ++i)
@@ -1041,10 +1001,10 @@ SUITE(cdc_ncm_ntb)
         }
         CHECK(tx.append_datagram(dg0.begin(), dg0.end()));
         CHECK(tx.append_datagram(dg1.begin(), dg1.end()));
-        auto ntb_span = tx.pop_ntb();
+        auto ntb_span = tx.seal();
 
         std::vector<uint8_t> ntb_copy(ntb_span.begin(), ntb_span.end());
-        auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+        auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
 
         auto result = drain_rx(rx);
         CHECK(result.size() == 2u);
@@ -1052,58 +1012,20 @@ SUITE(cdc_ncm_ntb)
         CHECK(std::ranges::equal(result[1], dg1));
     };
 
-    TEMPLATE_TEST_CASE("round-trip: consecutive pop_ntb calls produce independent NTBs", ntb16,
-                       ntb32)
+    TEMPLATE_TEST_CASE("round-trip: max datagrams limited by max_datagrams", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
-
-        std::array<uint8_t, DG_SIZE> dg0{}, dg1{};
-        for (size_t i = 0; i < DG_SIZE; ++i)
-        {
-            dg0[i] = static_cast<uint8_t>(0x01 + i);
-            dg1[i] = static_cast<uint8_t>(0x81 + i);
-        }
-
-        // First NTB
-        tx.append_datagram(dg0.begin(), dg0.end());
-        auto span0 = tx.pop_ntb();
-        std::vector<uint8_t> ntb0(span0.begin(), span0.end());
-
-        // Second NTB
-        tx.append_datagram(dg1.begin(), dg1.end());
-        auto span1 = tx.pop_ntb();
-        std::vector<uint8_t> ntb1(span1.begin(), span1.end());
-
-        // Verify NTB0
-        auto [rx0, rx0_storage] = make_rx_ctx<BIT_SIZE>(ntb0);
-        auto result0 = drain_rx(rx0);
-        CHECK(result0.size() == 1u);
-        CHECK(std::ranges::equal(result0[0], dg0));
-
-        // Verify NTB1
-        auto [rx1, rx1_storage] = make_rx_ctx<BIT_SIZE>(ntb1);
-        auto result1 = drain_rx(rx1);
-        CHECK(result1.size() == 1u);
-        CHECK(std::ranges::equal(result1[0], dg1));
-    };
-
-    TEMPLATE_TEST_CASE("round-trip: max datagrams limited by dg_max_limit", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
-        tx.dg_max_limit = 2;
+        auto [tx, tx_storage] = make_tx_ntb<BIT_SIZE>(page_size, 2);
 
         std::array<uint8_t, DG_SIZE> dg{};
         CHECK(tx.append_datagram(dg.begin(), dg.end()));
         CHECK(tx.append_datagram(dg.begin(), dg.end()));
         CHECK(not tx.append_datagram(dg.begin(), dg.end())); // limit hit
 
-        auto ntb_span = tx.pop_ntb();
+        auto ntb_span = tx.seal();
         std::vector<uint8_t> ntb_copy(ntb_span.begin(), ntb_span.end());
-        auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+        auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
         auto result = drain_rx(rx);
         CHECK(result.size() == 2u);
     };
@@ -1112,7 +1034,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
+        auto [tx, tx_storage] = make_tx_ntb<BIT_SIZE>(page_size);
 
         std::array<uint8_t, DG_SIZE> original{};
         for (size_t i = 0; i < DG_SIZE; ++i)
@@ -1124,10 +1046,10 @@ SUITE(cdc_ncm_ntb)
         CHECK(not span.empty());
         std::copy(original.begin(), original.end(), span.begin());
         tx.commit_datagram(span);
-        auto ntb_span = tx.pop_ntb();
+        auto ntb_span = tx.seal();
 
         std::vector<uint8_t> ntb_copy(ntb_span.begin(), ntb_span.end());
-        auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+        auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
         auto result = drain_rx(rx);
         CHECK(result.size() == 1u);
         CHECK(std::ranges::equal(result[0], original));
@@ -1138,7 +1060,7 @@ SUITE(cdc_ncm_ntb)
     {
         constexpr size_t BIT_SIZE = TestType::value;
         constexpr size_t page_size = 512;
-        auto [tx, tx_storage] = make_tx_ctx<BIT_SIZE>(page_size);
+        auto [tx, tx_storage] = make_tx_ntb<BIT_SIZE>(page_size);
 
         std::array<uint8_t, DG_SIZE> dg0{}, dg1{};
         for (size_t i = 0; i < DG_SIZE; ++i)
@@ -1157,9 +1079,9 @@ SUITE(cdc_ncm_ntb)
         std::copy(dg1.begin(), dg1.end(), sp1.begin());
         tx.commit_datagram(sp1);
 
-        auto ntb_span = tx.pop_ntb();
+        auto ntb_span = tx.seal();
         std::vector<uint8_t> ntb_copy(ntb_span.begin(), ntb_span.end());
-        auto [rx, rx_storage] = make_rx_ctx<BIT_SIZE>(ntb_copy);
+        auto [rx, rx_storage] = make_rx_ntb<BIT_SIZE>(ntb_copy);
         auto result = drain_rx(rx);
         CHECK(result.size() == 2u);
         CHECK(std::ranges::equal(result[0], dg0));
@@ -1167,190 +1089,301 @@ SUITE(cdc_ncm_ntb)
     };
 
     // =======================================================================
-    // ntb_tx_ctx - armed state tracking
+    // tx_ntb - the assembly of consecutive NTBs in the slots of a stream
     // =======================================================================
-    //
-    // The armed NTB is the one on the page opposite to the one being populated,
-    // its non-zero BlockLength marks it armed.
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: fresh context is not armed", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(not ctx.armed());
-        CHECK(ctx.armed_ntb().empty());
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: arm without datagrams does nothing", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(not ctx.arm());
-        CHECK(not ctx.armed());
-        CHECK(ctx.armed_ntb().empty());
-        // the empty arm attempt must not have consumed the page or sequence
-        CHECK(append_filled(ctx, 0x5A));
-        CHECK(ctx.arm());
-        CHECK(ntb_sequence(ctx.armed_ntb()) == 0);
-        CHECK(ctx.armed_ntb().data() == tx_page(*storage, 0));
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: arm one datagram, armed NTB matches make_ntb_ndp_at_end", ntb16,
-                       ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto expected = make_ntb_ndp_at_end<BIT_SIZE>();
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(expected.size());
-        std::array<uint8_t, DG_SIZE> dg{};
-        CHECK(ctx.append_datagram(dg.begin(), dg.end()));
-        CHECK(ctx.arm());
-        CHECK(ctx.armed());
-        auto ntb = ctx.armed_ntb();
-        CHECK(ntb.size() == expected.size());
-        CHECK(std::ranges::equal(ntb, std::span<const uint8_t>(expected)));
-        CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: arm while armed keeps the armed NTB intact", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(append_filled(ctx, 0x11));
-        CHECK(ctx.arm());
-        auto first = ctx.armed_ntb();
-        std::vector<uint8_t> first_copy(first.begin(), first.end());
-
-        // datagrams keep being assembled on the other page while one is armed
-        CHECK(append_filled(ctx, 0x22));
-        CHECK(append_filled(ctx, 0x33));
-        CHECK(ctx.arm());
-        auto still = ctx.armed_ntb();
-        CHECK(still.data() == first.data());
-        CHECK(std::ranges::equal(still, first_copy));
-
-        // the armed NTB still decodes to only the first datagram
-        auto dgs = rx_roundtrip<BIT_SIZE>(still);
-        CHECK(dgs.size() == 1u);
-        CHECK(std::ranges::all_of(dgs[0], [](uint8_t b) { return b == 0x11; }));
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: disarm releases the armed NTB", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(append_filled(ctx, 0x11));
-        CHECK(ctx.arm());
-        ctx.disarm();
-        CHECK(not ctx.armed());
-        CHECK(ctx.armed_ntb().empty());
-        // disarming twice is harmless
-        ctx.disarm();
-        CHECK(not ctx.armed());
-        // nothing left to send
-        CHECK(not ctx.arm());
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: datagrams assembled while armed are sent next", ntb16, ntb32)
-    {
-        constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(append_filled(ctx, 0x11));
-        CHECK(ctx.arm());
-        auto seq0 = ntb_sequence(ctx.armed_ntb());
-        CHECK(append_filled(ctx, 0x22));
-        CHECK(append_filled(ctx, 0x33));
-
-        ctx.disarm();
-        CHECK(ctx.arm());
-        auto ntb = ctx.armed_ntb();
-        CHECK(ntb.data() == tx_page(*storage, 1));
-        CHECK(ntb_sequence(ntb) == static_cast<uint16_t>(seq0 + 1));
-        CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
-
-        auto dgs = rx_roundtrip<BIT_SIZE>(ntb);
-        CHECK(dgs.size() == 2u);
-        CHECK(std::ranges::all_of(dgs[0], [](uint8_t b) { return b == 0x22; }));
-        CHECK(std::ranges::all_of(dgs[1], [](uint8_t b) { return b == 0x33; }));
-    };
-
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: arm/disarm cycles alternate pages and increment sequence",
+    TEMPLATE_TEST_CASE("tx_ntb: a buffer is used again after it's sealed, dirty contents and "
+                       "all",
                        ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
+        using ntb_t = usb::cdc::ncm::tx_ntb<BIT_SIZE>;
+        std::vector<uint32_t> storage(64, 0xA5A5A5A5U);
+        const auto buffer = as_buffer(storage);
         for (uint8_t i = 0; i < 6; ++i)
         {
-            auto fill = static_cast<uint8_t>(0x40 + i);
-            CHECK(append_filled(ctx, fill));
-            CHECK(ctx.arm());
-            auto ntb = ctx.armed_ntb();
-            CHECK(ntb.data() == tx_page(*storage, i % 2));
-            CHECK(ntb_sequence(ntb) == i);
-
-            auto dgs = rx_roundtrip<BIT_SIZE>(ntb);
-            CHECK(dgs.size() == 1u);
-            CHECK(std::ranges::all_of(dgs[0], [fill](uint8_t b) { return b == fill; }));
-            ctx.disarm();
-            CHECK(not ctx.armed());
+            auto& tx = ntb_t::create(buffer, {256, 0}, i);
+            CHECK(&ntb_t::in(buffer) == &tx);
+            CHECK(tx.empty());
+            CHECK(tx.sequence() == i);
+            for (uint8_t dg = 0; dg <= i; ++dg)
+            {
+                CHECK(append_filled(tx, static_cast<uint8_t>(0x40 + i + dg)));
+            }
+            CHECK(not tx.empty());
+            const auto ntb = tx.seal();
+            CHECK(ntb.data() == buffer.data());
+            CHECK(ntb_sequence<BIT_SIZE>(ntb) == i);
+            CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
+            const auto dgs = rx_roundtrip<BIT_SIZE>(ntb);
+            CHECK(dgs.size() == (i + 1U));
+            for (uint8_t dg = 0; dg <= i; ++dg)
+            {
+                CHECK(
+                    std::ranges::all_of(dgs[dg], [=](uint8_t b) { return b == (0x40 + i + dg); }));
+            }
         }
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: reset clears stale armed state from a dirty buffer", ntb16,
+    TEMPLATE_TEST_CASE("tx_ntb: create() drops an NTB that isn't sealed", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        using ntb_t = usb::cdc::ncm::tx_ntb<BIT_SIZE>;
+        std::vector<uint32_t> storage(64);
+        auto& dropped = ntb_t::create(as_buffer(storage), {256, 0}, 0);
+        CHECK(append_filled(dropped, 0x11));
+        CHECK(append_filled(dropped, 0x22));
+        auto& ntb = ntb_t::create(as_buffer(storage), {256, 0}, 1);
+        CHECK(ntb.empty());
+        CHECK(append_filled(ntb, 0x33));
+        const auto dgs = rx_roundtrip<BIT_SIZE>(ntb.seal());
+        CHECK(dgs.size() == 1U);
+        CHECK(dgs[0][0] == 0x33);
+    };
+
+    TEMPLATE_TEST_CASE("tx_ntb: independent NTBs in two buffers", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto [first, first_storage] = make_tx_ntb<BIT_SIZE>(256);
+        auto [second, second_storage] = make_tx_ntb<BIT_SIZE>(256);
+        CHECK(append_filled(first, 0x11));
+        CHECK(append_filled(second, 0x22));
+        // sealing one doesn't disturb the other, that is being written
+        const auto dg = second.allocate_datagram(DG_SIZE);
+        const auto sealed = first.seal();
+        std::ranges::fill(dg, 0x33);
+        second.commit_datagram(dg);
+        CHECK((rx_roundtrip<BIT_SIZE>(sealed) ==
+               std::vector<std::vector<uint8_t>>{std::vector<uint8_t>(DG_SIZE, 0x11)}));
+        CHECK((rx_roundtrip<BIT_SIZE>(second.seal()) ==
+               std::vector<std::vector<uint8_t>>{std::vector<uint8_t>(DG_SIZE, 0x22),
+                                                 std::vector<uint8_t>(DG_SIZE, 0x33)}));
+    };
+
+    // Fills NTBs up to every limit, so the saved pointers and the final table overlap in every way:
+    // NTB32 pointers are 8 bytes, but the datagrams are only aligned to 4.
+    TEMPLATE_TEST_CASE("tx_ntb: filled up to any size limit, all datagrams are intact", ntb16,
                        ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        // emulate stale buffer contents, e.g. from a previous session
-        std::ranges::fill(*storage, 0xA5A5A5A5u);
-        ctx.page = 1;
-        ctx.reset();
-        CHECK(ctx.page == 0);
-        CHECK(not ctx.armed());
-        CHECK(ctx.armed_ntb().empty());
-
-        CHECK(append_filled(ctx, 0x77));
-        CHECK(ctx.arm());
-        auto ntb = ctx.armed_ntb();
-        CHECK(ntb.data() == tx_page(*storage, 0));
-        CHECK(ntb_sequence(ntb) == 0);
-        CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
+        using ntb_t = usb::cdc::ncm::tx_ntb<BIT_SIZE>;
+        bool all_intact = true;
+        for (size_t dg_size = DG_MIN; dg_size <= 24; ++dg_size)
+        {
+            for (typename ntb_t::size_type limit = 64; limit <= 512; ++limit)
+            {
+                std::vector<uint32_t> storage(128, 0xA5A5A5A5U);
+                auto& tx = ntb_t::create(as_buffer(storage), {limit, 0}, 0x1234);
+                std::vector<std::vector<uint8_t>> sent;
+                while (true)
+                {
+                    // different sizes, to notice mixed up pointers
+                    const std::vector<uint8_t> dg(dg_size + (sent.size() % 3),
+                                                  static_cast<uint8_t>(sent.size()));
+                    if (not tx.append_datagram(dg.begin(), dg.end()))
+                    {
+                        break;
+                    }
+                    sent.push_back(dg);
+                }
+                if (sent.empty())
+                {
+                    continue;
+                }
+                const auto ntb = tx.seal();
+                all_intact = all_intact and (ntb.size() <= limit) and
+                             (ntb_sequence<BIT_SIZE>(ntb) == 0x1234) and
+                             (rx_roundtrip<BIT_SIZE>(ntb) == sent);
+            }
+        }
+        CHECK(all_intact);
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: reset discards armed and pending datagrams", ntb16, ntb32)
+    TEMPLATE_TEST_CASE("tx_ntb: an empty NTB is created again with other limits", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(append_filled(ctx, 0x11));
-        CHECK(ctx.arm());
-        CHECK(append_filled(ctx, 0x22));
-        ctx.reset();
-        CHECK(not ctx.armed());
-        CHECK(not ctx.arm());
-
-        // sequence numbering restarts
-        CHECK(append_filled(ctx, 0x33));
-        CHECK(ctx.arm());
-        CHECK(ntb_sequence(ctx.armed_ntb()) == 0);
+        using ntb_t = usb::cdc::ncm::tx_ntb<BIT_SIZE>;
+        std::array<uint8_t, 100> large{};
+        std::vector<uint32_t> storage(64);
+        auto& small = ntb_t::create(as_buffer(storage), {80, 0}, 7);
+        CHECK(small.allocate_datagram(large.size()).empty());
+        auto& ntb = ntb_t::create(as_buffer(storage), {256, 1}, small.sequence());
+        CHECK(ntb.append_datagram(large.begin(), large.end()));
+        CHECK(ntb.allocate_datagram(DG_MIN).empty());
+        const auto sealed = ntb.seal();
+        CHECK(ntb_sequence<BIT_SIZE>(sealed) == 7);
+        CHECK(rx_roundtrip<BIT_SIZE>(sealed).size() == 1U);
     };
 
-    TEMPLATE_TEST_CASE("ntb_tx_ctx: pop_ntb releases the armed NTB and arms the next", ntb16, ntb32)
+    // The table's length field is 16 bit wide in NTB32 too.
+    TEST_CASE("tx_ntb: the datagram count is limited by the table's length")
+    {
+        constexpr size_t MAX_COUNT = (65535 - 24) / 8;
+        auto [ntb, storage] = make_tx_ntb<32>(256 * 1024);
+        size_t count = 0;
+        const std::array<uint8_t, DG_MIN> dg{};
+        while (ntb.append_datagram(dg.begin(), dg.end()))
+        {
+            ++count;
+        }
+        CHECK(count == MAX_COUNT);
+        CHECK(rx_roundtrip<32>(ntb.seal()).size() == MAX_COUNT);
+    };
+
+    TEMPLATE_TEST_CASE("tx_ntb: more than 255 datagrams", ntb16, ntb32)
     {
         constexpr size_t BIT_SIZE = TestType::value;
-        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(TX_PAGE_SIZE);
-        CHECK(append_filled(ctx, 0x11));
-        CHECK(ctx.arm());
-        CHECK(append_filled(ctx, 0x22));
+        constexpr size_t COUNT = 600;
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(32768);
+        std::array<uint8_t, DG_MIN> dg{};
+        for (size_t i = 0; i < COUNT; ++i)
+        {
+            dg[0] = static_cast<uint8_t>(i);
+            dg[1] = static_cast<uint8_t>(i >> 8);
+            CHECK(tx.append_datagram(dg.begin(), dg.end()));
+        }
+        const auto dgs = rx_roundtrip<BIT_SIZE>(tx.seal());
+        CHECK(dgs.size() == COUNT);
+        for (size_t i = 0; i < dgs.size(); ++i)
+        {
+            CHECK((dgs[i][0] | (dgs[i][1] << 8)) == static_cast<int>(i));
+        }
+    };
 
-        auto ntb = ctx.pop_ntb();
-        CHECK(ctx.armed());
-        CHECK(ntb.data() == ctx.armed_ntb().data());
-        CHECK(ntb.data() == tx_page(*storage, 1));
-        auto dgs = rx_roundtrip<BIT_SIZE>(ntb);
-        CHECK(dgs.size() == 1u);
-        CHECK(std::ranges::all_of(dgs[0], [](uint8_t b) { return b == 0x22; }));
+    TEMPLATE_TEST_CASE("ntb_input_limits: SET_NTB_INPUT_SIZE validation", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        using limits_t = usb::cdc::ncm::ntb_input_limits<BIT_SIZE>;
+        const auto request = [](uint32_t size, std::optional<uint16_t> count = std::nullopt)
+        {
+            std::vector<uint8_t> msg;
+            for (unsigned shift = 0; shift < 32; shift += 8)
+            {
+                msg.push_back(static_cast<uint8_t>(size >> shift));
+            }
+            if (count.has_value())
+            {
+                msg.insert(msg.end(),
+                           {static_cast<uint8_t>(*count), static_cast<uint8_t>(*count >> 8), 0, 0});
+            }
+            return msg;
+        };
+        limits_t limits{2048, 0};
+        CHECK(limits.set(request(1024), 2048));
+        CHECK((limits == limits_t{1024, 0}));
+        CHECK(limits.set(request(2048, 300), 2048));
+        CHECK((limits == limits_t{2048, 300}));
+        // the short form keeps the datagram limit
+        CHECK(limits.set(request(512), 2048));
+        CHECK((limits == limits_t{512, 300}));
+        CHECK(limits.set(request(512, 0), 2048));
+        CHECK((limits == limits_t{512, 0}));
+        // refused: nothing changes
+        CHECK(not limits.set(request(2049), 2048));
+        CHECK(not limits.set(request(0x10200), 2048));
+        CHECK(not limits.set(request(0), 2048));
+        CHECK(not limits.set(request(24), 2048));
+        auto truncated = request(1024);
+        truncated.pop_back();
+        CHECK(not limits.set(truncated, 2048));
+        CHECK(not limits.set({}, 2048));
+        CHECK((limits == limits_t{512, 0}));
+    };
 
-        // nothing pending: the previous NTB is released and nothing is armed
-        CHECK(ctx.pop_ntb().empty());
-        CHECK(not ctx.armed());
+    TEST_CASE("ntb_layout: valid buffer sizes")
+    {
+        using layout16 = usb::cdc::ncm::ntb_layout<16>;
+        CHECK(layout16::buffer_size_valid(2048));
+        CHECK(layout16::buffer_size_valid(65532));
+        CHECK(not layout16::buffer_size_valid(65536));
+        CHECK(not layout16::buffer_size_valid(0));
+        CHECK(not layout16::buffer_size_valid(40));
+        CHECK(layout16::buffer_size_valid(44));
+        CHECK(usb::cdc::ncm::ntb_layout<32>::buffer_size_valid(65536));
+    };
+
+    // =======================================================================
+    // rx_ntb - consuming in place
+    // =======================================================================
+
+    TEMPLATE_TEST_CASE("rx_ntb: datagram() stays the same until advanced", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256);
+        CHECK(append_filled(tx, 0x11));
+        CHECK(append_filled(tx, 0x22));
+        const auto size = tx.seal().size();
+        const auto buffer = as_buffer(*storage).first(size);
+        auto* rx = usb::cdc::ncm::rx_ntb<BIT_SIZE>::open(buffer);
+        // in the place of the header
+        CHECK(static_cast<void*>(rx) == buffer.data());
+        const auto first = rx->datagram();
+        CHECK(first.data() == rx->datagram().data());
+        CHECK(first[0] == 0x11);
+        CHECK(rx->next() == rx);
+        CHECK(rx->datagram()[0] == 0x22);
+        CHECK(rx->next() == nullptr);
+        // the end changes nothing
+        CHECK(rx->next() == nullptr);
+        CHECK(rx->datagram()[0] == 0x22);
+    };
+
+    TEMPLATE_TEST_CASE("rx_ntb: invalid data isn't opened, nor changed", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto invalid = make_ntb_ndp_at_end<BIT_SIZE>();
+        invalid[0] ^= 0xFF;
+        const auto original = invalid;
+        CHECK(usb::cdc::ncm::rx_ntb<BIT_SIZE>::open(invalid) == nullptr);
+        CHECK(invalid == original);
+        CHECK(usb::cdc::ncm::rx_ntb<BIT_SIZE>::open({}) == nullptr);
+    };
+
+    TEMPLATE_TEST_CASE("rx_ntb: an NTB can be opened only once", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto ntb = make_ntb_ndp_at_end<BIT_SIZE>();
+        CHECK(usb::cdc::ncm::rx_ntb<BIT_SIZE>::open(ntb) != nullptr);
+        CHECK(usb::cdc::ncm::rx_ntb<BIT_SIZE>::open(ntb) == nullptr);
+    };
+
+    TEMPLATE_TEST_CASE("rx_ntb: an invalid concatenated NTB ends the walk", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        const auto ntb = make_ntb_ndp_at_end<BIT_SIZE>();
+        auto both = ntb;
+        both.insert(both.end(), ntb.begin(), ntb.end());
+        both[ntb.size()] ^= 0xFF;
+        auto [rx, storage] = make_rx_ntb<BIT_SIZE>(both);
+        CHECK(drain_rx(rx).size() == 1U);
+    };
+
+    // The block length needn't be aligned, so the next NTB may start at any address.
+    TEMPLATE_TEST_CASE("rx_ntb: concatenated NTBs at unaligned offsets", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        for (size_t padding = 0; padding < 4; ++padding)
+        {
+            std::vector<uint8_t> all;
+            for (uint8_t i = 0; i < 3; ++i)
+            {
+                auto [tx, storage] = make_tx_ntb<BIT_SIZE>(256);
+                CHECK(append_filled(tx, static_cast<uint8_t>(0x10 * (i + 1))));
+                CHECK(append_filled(tx, static_cast<uint8_t>((0x10 * (i + 1)) + 1)));
+                const auto sealed = tx.seal();
+                std::vector<uint8_t> ntb(sealed.begin(), sealed.end());
+                ntb.resize(ntb.size() + padding);
+                write_le(&ntb[8], static_cast<ntb_traits<BIT_SIZE>::index_t>(ntb.size()));
+                all.insert(all.end(), ntb.begin(), ntb.end());
+            }
+            const auto dgs = rx_roundtrip<BIT_SIZE>(all);
+            CHECK(dgs.size() == 6U);
+            for (size_t i = 0; i < dgs.size(); ++i)
+            {
+                CHECK(dgs[i] ==
+                      std::vector<uint8_t>(DG_SIZE,
+                                           static_cast<uint8_t>((0x10 * ((i / 2) + 1)) + (i % 2))));
+            }
+        }
     };
 };

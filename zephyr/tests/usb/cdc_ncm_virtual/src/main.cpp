@@ -69,14 +69,9 @@ K_THREAD_STACK_DEFINE(blocked_tx_stack, 3072);
 struct k_thread blocked_tx_thread;
 bool blocked_tx_started{};
 
-template <size_t SIZE>
-using ntb_array = std::array<uint32_t, SIZE>;
-
-C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, device_ntb_in){};
-C2USB_USB_TRANSFER_ALIGN(static ntb_array<1024>, device_ntb_out){};
+usb::df::cdc::ncm::ntb_buffer<2048> device_buffers;
 // half-sized buffers, to tell a reconstructed function from the original one
-C2USB_USB_TRANSFER_ALIGN(static ntb_array<512>, small_ntb_in){};
-C2USB_USB_TRANSFER_ALIGN(static ntb_array<512>, small_ntb_out){};
+usb::df::cdc::ncm::ntb_buffer<1024> small_buffers;
 
 // set by the tests that change the function or the device configuration,
 // test_after() then restores the original setup
@@ -216,6 +211,19 @@ bool wait_for_state(usb::df::cdc::ncm::state expected, std::chrono::milliseconds
     for (auto start = tick_timer::now(); tick_timer::now() - start < timeout;)
     {
         if (ncm_function->get_state() == expected)
+        {
+            return true;
+        }
+        this_thread::sleep_for(1ms);
+    }
+    return false;
+}
+
+bool wait_for_carrier(bool expected, std::chrono::milliseconds timeout = 500ms)
+{
+    for (auto start = tick_timer::now(); tick_timer::now() - start < timeout;)
+    {
+        if (net_if_is_carrier_ok(ncm_netif) == expected)
         {
             return true;
         }
@@ -401,8 +409,7 @@ const auto& ncm_config()
 }
 
 /// Detaches the device, replaces its configurations, and waits until the host enumerated it again.
-void reopen_device(usb::df::config::view full_speed_config,
-                   usb::df::config::view high_speed_config)
+void reopen_device(usb::df::config::view full_speed_config, usb::df::config::view high_speed_config)
 {
     device()->close();
     zassert_true(usb::test::host::wait_for_removal(), "The host still sees the closed device");
@@ -441,10 +448,12 @@ void release_rx_packets()
 }
 
 /// Passes a frame to the device's Ethernet driver, as the network stack's TX does.
-int driver_send_frame(std::span<const uint8_t> frame)
+/// @param wait_flush: whether to wait until the datagram isn't held anymore, so it's in flight if
+///        the endpoint was idle
+int driver_send_frame(std::span<const uint8_t> frame, bool wait_flush = true)
 {
-    auto* packet = net_pkt_alloc_with_buffer(ncm_netif, frame.size(), NET_AF_UNSPEC,
-                                             NET_IPPROTO_IP, K_SECONDS(1));
+    auto* packet = net_pkt_alloc_with_buffer(ncm_netif, frame.size(), NET_AF_UNSPEC, NET_IPPROTO_IP,
+                                             K_SECONDS(1));
     if (packet == nullptr)
     {
         return -ENOMEM;
@@ -456,6 +465,10 @@ int driver_send_frame(std::span<const uint8_t> frame)
             DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0)), packet);
     }
     net_pkt_unref(packet);
+    while (wait_flush and ncm_function->holding())
+    {
+        this_thread::sleep_for(1ms);
+    }
     return err;
 }
 
@@ -494,7 +507,7 @@ void initialize_function()
     if (ncm_function == nullptr)
     {
         ncm_function = usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(
-            DT_NODELABEL(cdc_ncm_eth0))>(HOST_MAC, {device_ntb_in, device_ntb_out}, ethernet_dev);
+            DT_NODELABEL(cdc_ncm_eth0))>(HOST_MAC, device_buffers, ethernet_dev);
         zassert_not_null(ncm_function, "Failed to construct CDC-NCM function");
     }
 
@@ -697,6 +710,7 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_control_requests)
     bool found_control_interface = false;
     bool found_data_alt0 = false;
     bool found_data_alt1 = false;
+    bool found_packet_filter = false;
     std::array<uint8_t, 3> endpoint_addresses{};
     size_t endpoint_count{};
     auto desc_set = usb::standard::descriptor_set(config_desc.as_span());
@@ -755,6 +769,12 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_control_requests)
                          "Unexpected NCM endpoint descriptor");
             endpoint_addresses[endpoint_count++] = endpoint->bEndpointAddress;
         }
+        else if (auto* ncm = it.as<usb::cdc::descriptor::network_control>();
+                 (ncm != nullptr) and (ncm->bDescriptorSubtype ==
+                                       usb::cdc::descriptor::network_control{}.bDescriptorSubtype))
+        {
+            found_packet_filter = ncm->bmNetworkCapabilities.eth_packet_filter;
+        }
     }
     constexpr std::array<uint8_t, 3> EXPECTED_ENDPOINTS{0x81, 0x02, 0x82};
     zassert_true(found_iad and found_control_interface and found_data_alt0 and found_data_alt1,
@@ -763,6 +783,13 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_control_requests)
                   "NCM configuration has an unexpected endpoint count");
     zassert_true(endpoint_addresses == EXPECTED_ENDPOINTS,
                  "NCM endpoint addresses or descriptor order are incorrect");
+
+    // macOS may leave the data interface disabled without this
+    zassert_true(found_packet_filter, "SetEthernetPacketFilter isn't advertised");
+    constexpr uint16_t PACKET_FILTER = 0x1e; // all, except promiscuous mode
+    zassert_true(host_device->control_out(usb::control::request{
+                     usb::cdc::control::SET_ENET_PACKET_FILTER, PACKET_FILTER, 0, 0}),
+                 "NCM rejected the packet filter");
 
     constexpr usb::control::request get_parameters{usb::cdc::control::GET_NTB_PARAMETERS, 0, 0,
                                                    sizeof(usb::cdc::ncm::ntb::parameters)};
@@ -971,54 +998,46 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_suspend_resume_and_host_reset)
                  "NCM function did not disconnect when the network interface went down");
 }
 
-#if 0 // disabled due to unlikely and low impact scenario
+/// A smaller size limit applies from the next NTB on, the pending ones are sent as they are.
 ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_size_limit_change_with_pending_in_ntb)
 {
     ncm_host_peer peer{host_device};
     activate_data_interface(512);
     connect_network(peer);
 
-    blocked_tx.driver = DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0));
-    blocked_tx.error.store(0);
-    blocked_tx.completed.store(0);
-    blocked_tx.target = 2;
-    k_sem_init(&blocked_tx.done, 0, 1);
-    k_thread_create(&blocked_tx_thread, blocked_tx_stack, K_THREAD_STACK_SIZEOF(blocked_tx_stack),
-                    blocked_tx_sender, &blocked_tx, nullptr, nullptr, K_PRIO_PREEMPT(5), 0,
-                    K_NO_WAIT);
-    blocked_tx_started = true;
+    // A is in flight, B waits in the NTB being assembled
+    auto frame_a = make_device_udp_frame<100>(0xa1);
+    auto frame_b = make_device_udp_frame<200>(0xb2);
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b), 0, "Failed to queue datagram B");
 
-    zassert_equal(k_sem_take(&blocked_tx.done, K_SECONDS(2)), 0,
-                  "Could not queue two device NCM IN datagrams");
-    zassert_equal(k_thread_join(&blocked_tx_thread, K_SECONDS(1)), 0,
-                  "Failed to join the device TX setup worker");
-    blocked_tx_started = false;
-    zassert_equal(blocked_tx.error.load(), 0, "Failed to queue IN datagrams: %d",
-                  blocked_tx.error.load());
-    zassert_equal(blocked_tx.completed.load(), blocked_tx.target,
-                  "Not all pending IN datagrams were queued");
-
-    uint32_t reduced_size = 128;
+    constexpr uint32_t REDUCED_SIZE = 200;
     constexpr usb::control::request set_input_size{usb::cdc::control::SET_NTB_INPUT_SIZE, 0, 0,
-                                                   sizeof(reduced_size)};
-    zassert_true(host_device->control_out(set_input_size, reduced_size),
+                                                   sizeof(REDUCED_SIZE)};
+    zassert_true(host_device->control_out(set_input_size, REDUCED_SIZE),
                  "Host could not lower the negotiated NCM IN NTB size");
 
     std::array<std::span<const uint8_t>, 4> datagrams{};
     size_t datagram_count{};
-    size_t first_ntb_size{};
-    zassert_equal(peer.receive(datagrams, datagram_count, 2s, &first_ntb_size), 0,
+    size_t ntb_size{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s, &ntb_size), 0,
                   "Failed to receive the already-submitted NCM IN NTB");
     zassert_equal(datagram_count, 1, "First NCM IN NTB contained an unexpected datagram count");
-
-    size_t queued_ntb_size{};
-    zassert_equal(peer.receive(datagrams, datagram_count, 2s, &queued_ntb_size), 0,
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "Datagram A was corrupted");
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s, &ntb_size), 0,
                   "Failed to receive the pending NCM IN NTB after size renegotiation");
-    zassert_true(queued_ntb_size <= reduced_size,
-                 "Queued NCM IN NTB exceeds the newly negotiated maximum: %u > %u", queued_ntb_size,
-                 reduced_size);
+    zassert_equal(datagram_count, 1, "Pending NCM IN NTB contained an unexpected datagram count");
+    zassert_true(std::ranges::equal(datagrams[0], frame_b), "Datagram B was corrupted");
+
+    zassert_not_equal(driver_send_frame(frame_b), 0,
+                      "A datagram larger than the host's NTB size was accepted");
+    // two of these don't fit in the reduced size
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue the third datagram");
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s, &ntb_size), 0,
+                  "Failed to receive an NCM IN NTB of the new size");
+    zassert_true(ntb_size <= REDUCED_SIZE, "NCM IN NTB exceeds the new size: %u", ntb_size);
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "The third datagram was corrupted");
 }
-#endif
 
 ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_alt_reset_wakes_blocked_tx)
 {
@@ -1122,48 +1141,165 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_netif_down_wakes_blocked_tx)
                   "Blocked network TX returned an unexpected disconnect error");
 }
 
-ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_abort_retries_pending_ntb)
+/// A transfer aborted by the port drops its NTB, as part of it may have been sent.
+/// The NTB assembled behind it is sent without another datagram triggering it.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_abort_continues_with_next_ntb)
 {
     ncm_host_peer peer{host_device};
     activate_data_interface(512);
     connect_network(peer);
 
-    blocked_tx.driver = DEVICE_DT_GET(DT_NODELABEL(cdc_ncm_eth0));
-    blocked_tx.error.store(0);
-    blocked_tx.completed.store(0);
-    blocked_tx.target = 1;
-    k_sem_init(&blocked_tx.done, 0, 1);
-    k_thread_create(&blocked_tx_thread, blocked_tx_stack, K_THREAD_STACK_SIZEOF(blocked_tx_stack),
-                    blocked_tx_sender, &blocked_tx, nullptr, nullptr, K_PRIO_PREEMPT(5), 0,
-                    K_NO_WAIT);
-    blocked_tx_started = true;
-    zassert_equal(k_sem_take(&blocked_tx.done, K_SECONDS(2)), 0,
-                  "Device did not queue the pending IN datagram");
-    zassert_equal(k_thread_join(&blocked_tx_thread, K_SECONDS(1)), 0,
-                  "Failed to join device TX worker");
-    blocked_tx_started = false;
-    zassert_equal(blocked_tx.error.load(), 0, "Device IN transfer setup failed");
+    // A is in flight, B waits in the NTB being assembled
+    auto frame_a = make_device_udp_frame<100>(0xa1);
+    auto frame_b = make_device_udp_frame<100>(0xb2);
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b), 0, "Failed to queue datagram B");
 
     auto* udc = DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0));
     zassert_equal(udc_ep_dequeue(udc, 0x82), 0, "Failed to abort the pending NCM bulk IN transfer");
-    bool in_transfer_rearmed = false;
-    for (auto start = tick_timer::now(); tick_timer::now() - start < 1s;)
-    {
-        if (not udc_ep_queue_is_empty(udc, 0x82))
-        {
-            in_transfer_rearmed = true;
-            break;
-        }
-        this_thread::sleep_for(1ms);
-    }
-    zassert_true(in_transfer_rearmed,
-                 "NCM dropped the pending IN NTB after an ECONNABORTED callback");
 
     std::array<std::span<const uint8_t>, 4> datagrams{};
     size_t datagram_count{};
     zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0,
-                  "NCM did not retransmit the aborted IN NTB");
+                  "NCM did not send the next NTB after an aborted transfer");
     zassert_equal(datagram_count, 1, "Unexpected datagram count after IN abort recovery");
+    zassert_true(std::ranges::equal(datagrams[0], frame_b), "Datagram B was corrupted");
+}
+
+/// Datagrams pending in either direction at a disconnection don't show up after the reconnection.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_disconnect_drops_pending_data)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    int socket_fd = bind_udp_socket(SECONDARY_LOCAL_IP);
+    auto* udc = DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0));
+
+    // IN: one in flight, one assembled; OUT: received, but not deliverable
+    auto stale_in = make_device_udp_frame<100>(0xa1);
+    zassert_equal(driver_send_frame(stale_in), 0, "Failed to queue the first IN datagram");
+    zassert_equal(driver_send_frame(stale_in), 0, "Failed to queue the second IN datagram");
+    hold_rx_packets();
+    zassert_true(held_rx_packet_count > 0, "Failed to take the RX packets");
+    std::array<uint8_t, 12> payload{};
+    payload[0] = 0x51;
+    zassert_true(peer.queue_datagram(
+                     make_udp_frame(payload, HOST_IP, SECONDARY_LOCAL_IP, 7400, TEST_UDP_PORT)),
+                 "Failed to queue the stale OUT datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the stale OUT datagram");
+    this_thread::sleep_for(50ms);
+
+    zassert_equal(net_if_down(ncm_netif), 0, "Failed to bring down NCM network interface");
+    std::array<uint8_t, sizeof(usb::cdc::notification::speed_change) +
+                            sizeof(usb::cdc::notification::header)>
+        notification{};
+    size_t transferred{};
+    zassert_equal(
+        peer.receive_notification(
+            std::span(notification).first(sizeof(usb::cdc::notification::header)), transferred),
+        0, "Failed to receive NCM disconnect notification");
+    zassert_true(wait_for_state(usb::df::cdc::ncm::state::ENABLED), "NCM did not disconnect");
+    zassert_true(udc_ep_queue_is_empty(udc, 0x82), "The IN transfer wasn't cancelled");
+    zassert_true(udc_ep_queue_is_empty(udc, 0x02), "The OUT transfer wasn't cancelled");
+    release_rx_packets();
+
+    zassert_equal(net_if_up(ncm_netif), 0, "Failed to bring up the NCM network interface");
+    zassert_equal(peer.receive_notification(notification, transferred), 0,
+                  "Failed to receive NCM reconnect notification");
+    zassert_true(wait_for_state(usb::df::cdc::ncm::state::CONNECTED), "NCM did not reconnect");
+
+    payload[0] = 0x52;
+    zassert_true(peer.queue_datagram(
+                     make_udp_frame(payload, HOST_IP, SECONDARY_LOCAL_IP, 7401, TEST_UDP_PORT)),
+                 "Failed to queue the fresh OUT datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the fresh OUT datagram");
+    std::array<uint8_t, 16> received_payload{};
+    auto received = receive_udp(socket_fd, received_payload, 2s);
+    zassert_equal(received, payload.size(), "The fresh OUT datagram was not received");
+    zassert_equal(received_payload[0], 0x52,
+                  "A datagram received before the disconnection was "
+                  "delivered");
+
+    auto fresh_in = make_device_udp_frame<100>(0xb2);
+    zassert_equal(driver_send_frame(fresh_in), 0, "Failed to queue the fresh IN datagram");
+    // the network stack may send its own datagrams (e.g. IGMP, ARP) after the interface is up
+    bool fresh_received = false;
+    for (size_t attempt = 0; attempt < 8 and not fresh_received; ++attempt)
+    {
+        std::array<std::span<const uint8_t>, 8> datagrams{};
+        size_t datagram_count{};
+        int err = peer.receive(datagrams, datagram_count, 2s);
+        zassert_equal(err, 0, "Failed to receive after the reconnection: %d", err);
+        for (size_t i = 0; i < datagram_count; ++i)
+        {
+            zassert_false(std::ranges::equal(datagrams[i], stale_in),
+                          "A datagram sent before the disconnection arrived");
+            fresh_received |= std::ranges::equal(datagrams[i], fresh_in);
+        }
+    }
+    zassert_true(fresh_received, "The fresh IN datagram did not arrive");
+}
+
+/// The carrier follows the link state, without any traffic from the host.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_carrier_follows_link_state)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface();
+    zassert_false(net_if_is_carrier_ok(ncm_netif), "The carrier is on before the connection");
+    connect_network(peer);
+    zassert_true(wait_for_carrier(true), "The connection didn't turn the carrier on");
+
+    zassert_equal(usb::test::host::bus_suspend(), 0, "Failed to suspend virtual USB bus");
+    zassert_true(wait_for_carrier(false), "The suspend didn't turn the carrier off");
+    zassert_equal(usb::test::host::bus_resume(), 0, "Failed to resume virtual USB bus");
+    zassert_true(wait_for_carrier(true), "The resume didn't turn the carrier on");
+
+    set_alt_setting(DATA_INTERFACE, 0);
+    zassert_true(wait_for_carrier(false), "Disabling the interface didn't turn the carrier off");
+}
+
+/// Datagrams pending in either direction are kept through a suspend.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_suspend_resume_keeps_pending_data)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    int socket_fd = bind_udp_socket(SECONDARY_LOCAL_IP);
+
+    auto frame_a = make_device_udp_frame<100>(0xa1);
+    auto frame_b = make_device_udp_frame<100>(0xb2);
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b), 0, "Failed to queue datagram B");
+    hold_rx_packets();
+    zassert_true(held_rx_packet_count > 0, "Failed to take the RX packets");
+    std::array<uint8_t, 12> payload{};
+    payload[0] = 0x61;
+    zassert_true(peer.queue_datagram(
+                     make_udp_frame(payload, HOST_IP, SECONDARY_LOCAL_IP, 7500, TEST_UDP_PORT)),
+                 "Failed to queue the OUT datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the OUT datagram");
+    this_thread::sleep_for(50ms);
+
+    zassert_equal(usb::test::host::bus_suspend(), 0, "Failed to suspend virtual USB bus");
+    zassert_true(wait_for_state(usb::df::cdc::ncm::state::SUSPENDED), "NCM did not suspend");
+    zassert_not_equal(driver_send_frame(frame_a), 0, "A datagram was accepted while suspended");
+    this_thread::sleep_for(50ms);
+    zassert_equal(usb::test::host::bus_resume(), 0, "Failed to resume virtual USB bus");
+    zassert_true(wait_for_state(usb::df::cdc::ncm::state::CONNECTED), "NCM did not resume");
+    release_rx_packets();
+
+    std::array<uint8_t, 16> received_payload{};
+    auto received = receive_udp(socket_fd, received_payload, 2s);
+    zassert_equal(received, payload.size(), "The pending OUT datagram was lost");
+    zassert_equal(received_payload[0], 0x61, "The pending OUT datagram was corrupted");
+
+    std::array<std::span<const uint8_t>, 4> datagrams{};
+    size_t datagram_count{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive datagram A");
+    zassert_equal(datagram_count, 1, "Unexpected datagram count in the NTB of A");
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "Datagram A was corrupted");
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive datagram B");
+    zassert_true(std::ranges::equal(datagrams[0], frame_b), "Datagram B was corrupted");
 }
 
 ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_bulk_endpoint_halt_recovery)
@@ -1506,8 +1642,8 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_completion_during_datagram_fill)
 
     // the application allocates C behind B, and fills it only after A's transfer completed
     std::span<uint8_t> datagram_c;
-    zassert_equal(ncm_function->allocate_datagram(frame_c.size(), datagram_c),
-                  c2usb::result::ok, "Failed to allocate datagram C");
+    zassert_equal(ncm_function->allocate_datagram(frame_c.size(), datagram_c), c2usb::result::ok,
+                  "Failed to allocate datagram C");
 
     std::array<std::span<const uint8_t>, 4> datagrams{};
     size_t datagram_count{};
@@ -1537,6 +1673,56 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_in_completion_during_datagram_fill)
         }
     }
 }
+
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+/// Datagrams that are sent without a pause share an NTB, which is sent once the CPU is idle.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_held_datagrams_share_ntb)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(1024);
+    connect_network(peer);
+
+    auto frame_a = make_device_udp_frame<100>(0xa1);
+    auto frame_b = make_device_udp_frame<100>(0xb2);
+    zassert_equal(driver_send_frame(frame_a, false), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b, false), 0, "Failed to queue datagram B");
+    zassert_true(ncm_function->holding(), "The datagrams aren't held");
+
+    std::array<std::span<const uint8_t>, 4> datagrams{};
+    size_t datagram_count{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive the NTB");
+    zassert_equal(datagram_count, 2, "Unexpected datagram count: %u", datagram_count);
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "Datagram A was corrupted");
+    zassert_true(std::ranges::equal(datagrams[1], frame_b), "Datagram B was corrupted");
+}
+
+/// A held datagram is sent after the time limit, even if the CPU is never idle.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_held_datagram_time_limit)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(1024);
+    connect_network(peer);
+
+    auto frame = make_device_udp_frame<100>(0xa1);
+    // above the thread that sends when the CPU is idle, below the work queue
+    const int priority = k_thread_priority_get(k_current_get());
+    k_thread_priority_set(k_current_get(), K_PRIO_PREEMPT(5));
+    const int err = driver_send_frame(frame, false);
+    const bool held = ncm_function->holding();
+    k_busy_wait((CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS + 20) * USEC_PER_MSEC);
+    const bool held_after = ncm_function->holding();
+    k_thread_priority_set(k_current_get(), priority);
+    zassert_equal(err, 0, "Failed to queue the datagram");
+    zassert_true(held, "The datagram isn't held");
+    zassert_false(held_after, "The datagram is held longer than the time limit");
+
+    std::array<std::span<const uint8_t>, 4> datagrams{};
+    size_t datagram_count{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive the NTB");
+    zassert_equal(datagram_count, 1, "Unexpected datagram count: %u", datagram_count);
+    zassert_true(std::ranges::equal(datagrams[0], frame), "The datagram was corrupted");
+}
+#endif
 
 /// The NCM specification requires 4 byte alignment for wNdpIndex, but not for wBlockLength:
 /// Linux sets it to the end of the last datagram, when it doesn't pad the NTB.
@@ -1596,8 +1782,9 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_ethernet_reconstruct)
     auto* old_function = ncm_function;
     function_replaced = true;
     usb::df::zephyr::cdc_ncm_ethernet::destruct(*ncm_function);
-    ncm_function = usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(
-        DT_NODELABEL(cdc_ncm_eth0))>(HOST_MAC, {small_ntb_in, small_ntb_out}, ethernet_dev);
+    ncm_function =
+        usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(DT_NODELABEL(cdc_ncm_eth0))>(
+            HOST_MAC, small_buffers, ethernet_dev);
     zassert_not_null(ncm_function, "Failed to construct the NCM function again");
     // the test configurations refer to the function by its address
     zassert_equal_ptr(ncm_function, old_function, "The function moved");
@@ -1608,9 +1795,9 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_ethernet_reconstruct)
                                                    sizeof(usb::cdc::ncm::ntb::parameters)};
     auto parameters = host_device->control_in<usb::cdc::ncm::ntb::parameters>(get_parameters);
     zassert_true(parameters.has_data(), "Failed to read NCM NTB parameters");
-    zassert_equal(uint32_t(parameters->dwNtbInMaxSize), sizeof(small_ntb_in) / 2,
+    zassert_equal(uint32_t(parameters->dwNtbInMaxSize), sizeof(*small_buffers.in) / 2,
                   "The reconstructed function doesn't use its new IN NTB buffer");
-    zassert_equal(uint32_t(parameters->dwNtbOutMaxSize), sizeof(small_ntb_out) / 2,
+    zassert_equal(uint32_t(parameters->dwNtbOutMaxSize), sizeof(*small_buffers.out) / 2,
                   "The reconstructed function doesn't use its new OUT NTB buffer");
 
     // and it works

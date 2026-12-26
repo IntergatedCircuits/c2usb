@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <algorithm>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
-#include "usb/df/class/cdc.hpp"
+#include <memory>
+#include <new>
+#include <span>
+#include "c2usb.hpp"
+#include "usb/class/cdc.hpp"
+#include <type_traits>
 
 namespace usb::cdc::ncm
 {
@@ -41,8 +50,7 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
 
     // verify all tables
     while ((ndp_idx >= sizeof(*hdr)) and (ndp_idx < ntb.size()) and
-           ((ntb.size() - ndp_idx) > sizeof(*dpt)) and
-           dpt->is_signature_valid() and
+           ((ntb.size() - ndp_idx) > sizeof(*dpt)) and dpt->is_signature_valid() and
            (dpt->Length >= (sizeof(*dpt) + sizeof(ntb::datagram_ptr<BIT_SIZE>))) and
            (dpt->Length <= (ntb.size() - ndp_idx)))
     {
@@ -54,8 +62,7 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
             auto& dg = dpt->Datagram[dg_idx];
             dg_count++;
             // datagram bounds check
-            if ((dg.DatagramIndex < sizeof(*hdr)) or
-                (dg.DatagramIndex > ntb.size()) or
+            if ((dg.DatagramIndex < sizeof(*hdr)) or (dg.DatagramIndex > ntb.size()) or
                 (dg.DatagramLength > (ntb.size() - dg.DatagramIndex)) or
                 (dg.DatagramLength < DATAGRAM_MIN_LENGTH))
             {
@@ -84,161 +91,174 @@ bool is_valid_ntb(std::span<const uint8_t> ntb)
     return false;
 }
 
-/// @brief  Base context for dual-buffered NTB management
+/// @brief  The layout constraints of an NTB in a buffer of a given size
 /// @tparam BIT_SIZE: the bit size of the NTB format (16 or 32)
 template <size_t BIT_SIZE>
-struct ntb_ctx
+struct ntb_layout
 {
     static_assert((BIT_SIZE == 16) or (BIT_SIZE == 32),
                   "Only 16 and 32 bit NTB formats are defined");
     using size_type = bitfilled::sized_unsigned_t<BIT_SIZE / 8>;
-    using page_type = uint8_t;
 
-    const std::span<uint32_t> buf;
-    page_type page{};
-
-    constexpr explicit ntb_ctx(std::span<uint32_t> buffer)
-        : buf(buffer)
-    {}
-
-    [[nodiscard]] uint32_t size() const { return buf.size_bytes() / 2; }
-
-    [[nodiscard]] constexpr int max_datagram_size() const
+    /// @return the size of the largest datagram that fits in an NTB of @p size bytes,
+    ///         negative if not even an empty NTB fits
+    [[nodiscard]] static constexpr int max_datagram_size(size_t size)
     {
-        return int(size()) -
+        return int(size) -
                int(sizeof(ntb::header<BIT_SIZE>) + sizeof(ntb::datagram_pointer_table<BIT_SIZE>) +
                    sizeof(ntb::datagram_ptr<BIT_SIZE>));
     }
-    [[nodiscard]] constexpr size_t max_datagram_count() const
+    [[nodiscard]] static constexpr size_t max_datagram_count(size_t size)
     {
-        return size() / usb::cdc::ncm::DATAGRAM_MIN_LENGTH;
+        return size / usb::cdc::ncm::DATAGRAM_MIN_LENGTH;
     }
-
-    [[nodiscard]] constexpr bool buffer_valid() const
+    /// @return true if NTBs can be laid out in buffers of @p size bytes: the size must fit the
+    ///         size fields of the NTB format (e.g. 65535 bytes for NTB16)
+    [[nodiscard]] static constexpr bool buffer_size_valid(size_t size)
     {
-        // each NTB must fit the size fields of the NTB format (e.g. 65535 bytes for NTB16)
-        return (uint64_t(size()) <= std::numeric_limits<size_type>::max()) and
-               (max_datagram_size() >= int(DATAGRAM_MIN_LENGTH));
-    }
-
-    [[nodiscard]] uint8_t* data(page_type side) const
-    {
-        return std_layout_cast<uint8_t*>(buf.data()) + (side * size());
-    }
-    [[nodiscard]] ntb::header<BIT_SIZE>* header(page_type side) const
-    {
-        return std_layout_cast<ntb::header<BIT_SIZE>*>(data(side));
-    }
-
-    void scrub()
-    {
-        // TODO: use memset_explicit when using C++26
-        std::memset(data(0), 0, buf.size_bytes());
+        return (uint64_t(size) <= std::numeric_limits<size_type>::max()) and
+               (max_datagram_size(size) >= int(DATAGRAM_MIN_LENGTH));
     }
 };
 
-/// @brief  Context for dual-buffered NTB assembly and transmission
+/// @brief  The limits of the IN NTBs, as the host sets them with SET_NTB_INPUT_SIZE
 /// @tparam BIT_SIZE: the bit size of the NTB format (16 or 32)
 template <size_t BIT_SIZE>
-struct ntb_tx_ctx : public ntb_ctx<BIT_SIZE>
+struct ntb_input_limits
 {
-    using base = ntb_ctx<BIT_SIZE>;
-    using base::base;
-    using base::data;
-    using base::size;
-    using size_type = base::size_type;
-    using page_type = base::page_type;
+    using size_type = ntb_layout<BIT_SIZE>::size_type;
 
-  private:
-    // reflect the layout of a datagram pointer
-    struct dg_size_store
-    {
-        size_type size{};
-        size_type reserved{};
-    };
-    static_assert(sizeof(dg_size_store) == sizeof(ntb::datagram_ptr<BIT_SIZE>));
+    size_type max_size{};      // dwNtbInMaxSize
+    size_type max_datagrams{}; // wNtbInMaxDatagrams, 0 for no limit
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-align"
-    [[nodiscard]] dg_size_store* dg_size_ptr() const
-    {
-        // datagram lengths are saved backwards starting from the end of the buffer
-        // and get ordered only at the time of NTB transmission
-        // NOLINTNEXTLINE(*-type-reinterpret-cast)
-        return reinterpret_cast<dg_size_store*>(std_layout_cast<uint8_t*>(this->data(this->page)) +
-                                                this->size() -
-                                                (sizeof(dg_size_store) * this->dg_count));
-    }
-    [[nodiscard]] dg_size_store* dg_size_end_ptr() const
-    {
-        // NOLINTNEXTLINE(*-type-reinterpret-cast)
-        return reinterpret_cast<dg_size_store*>(this->data(this->page) + this->size() -
-                                                sizeof(dg_size_store));
-    }
-#pragma GCC diagnostic pop
+    bool operator==(const ntb_input_limits&) const = default;
 
-  public:
-    uint32_t max_size{};
-    size_type rem_size{};
-    size_type index{};
-    bitfilled::sized_unsigned_t<BIT_SIZE / 16> dg_count{};
+    /// @brief  Performs the SET_NTB_INPUT_SIZE request, validating and applying it
+    /// @param  msg: the control message containing the new input size
+    /// @param  buffer_size: the size of the buffers that the NTBs are assembled in
+    /// @return True if the input size was successfully set, false otherwise
+    bool set(const std::span<const uint8_t>& msg, size_t buffer_size)
+    {
+        ntb::input_size request{};
+
+        // request size check
+        if ((msg.size() != sizeof(request.dwNtbInMaxSize))
 #if CONFIG_C2USB_NTB_IN_MAX_DG
-    bitfilled::sized_unsigned_t<BIT_SIZE / 16> dg_max_limit{};
+            and (msg.size() != sizeof(request))
 #endif
-
-    [[nodiscard]] uint8_t* tail() const { return this->data(this->page) + this->index; }
-
-    /// @brief  Initialize the context for populating a new NTB,
-    ///         called at start and after popping an NTB for transmission
-    void init()
-    {
-        dg_count = 0;
-        index = sizeof(ntb::header<BIT_SIZE>);
-        rem_size = std::min(this->size(), max_size) - sizeof(ntb::header<BIT_SIZE>) -
-                   sizeof(ntb::datagram_pointer_table<BIT_SIZE>);
-    }
-
-    /// @brief  Reset the context to its initial state: first page, sequence 0, nothing armed
-    void reset()
-    {
-        this->page = {};
-        this->header(this->page)->Sequence = 0;
-        disarm();
-        init();
-    }
-
-    /// @brief  Check whether an assembled NTB is waiting to be sent (or is being sent).
-    ///         The armed NTB is always on the other page from the one being populated,
-    ///         and its non-zero BlockLength marks it armed.
-    [[nodiscard]] bool armed() const
-    {
-        return this->header(page_type(!this->page))->BlockLength != 0;
-    }
-
-    /// @brief  Finalize the NTB being assembled and mark it for transmission.
-    ///         Does nothing if an NTB is already armed, or there are no datagrams to send.
-    /// @return true if an NTB is armed after the call
-    bool arm()
-    {
-        if (not armed() and (dg_count > 0))
+        )
         {
-            finalize();
+            return false;
         }
-        return armed();
-    }
+        std::memcpy(static_cast<void*>(&request), msg.data(), msg.size());
 
-    /// @return the armed NTB data, or an empty span if none is armed
-    [[nodiscard]] std::span<const uint8_t> armed_ntb() const
+        // dwNtbInMaxSize must be within bounds
+        const uint32_t size = request.dwNtbInMaxSize;
+        if ((size <= (sizeof(ntb::header<BIT_SIZE>) +
+                      sizeof(ntb::datagram_pointer_table<BIT_SIZE>) + DATAGRAM_MIN_LENGTH)) or
+            (size > buffer_size))
+        {
+            return false;
+        }
+        max_size = static_cast<size_type>(size);
+#if CONFIG_C2USB_NTB_IN_MAX_DG
+        // if the request includes the wNtbInMaxDatagrams field, apply it
+        if (msg.size() == sizeof(request))
+        {
+            max_datagrams = request.wNtbInMaxDatagrams;
+        }
+#endif
+        return true;
+    }
+};
+
+/// @brief  An NTB that is being assembled for transmission. The object lives in the buffer itself,
+///         in the place of the NTB header, so it takes no other memory:
+///         @ref create() it, then allocate and commit (or append) datagrams, then @ref seal() it
+///         once, which replaces it with the header.
+/// @tparam BIT_SIZE: the bit size of the NTB format (16 or 32)
+template <size_t BIT_SIZE>
+class tx_ntb
+{
+  public:
+    using layout = ntb_layout<BIT_SIZE>;
+    using size_type = layout::size_type;
+    using limits = ntb_input_limits<BIT_SIZE>;
+
+    /// @brief  Starts a new NTB in a buffer. Whatever the buffer holds is dropped.
+    /// @param  buffer: the memory of the NTB, 32-bit aligned, which must stay valid until the NTB
+    ///         is sent, and be of a valid size, see @ref ntb_layout::buffer_size_valid()
+    /// @param  input_limits: the limits of this NTB, a later change of them doesn't affect it.
+    ///         To apply new ones to an NTB that is still @ref empty(), create it again.
+    /// @param  sequence: the sequence number of the NTB
+    /// @return the NTB, at the start of the buffer
+    static tx_ntb& create(const std::span<uint8_t>& buffer, const limits& input_limits,
+                          uint16_t sequence)
     {
-        auto other = page_type(!this->page);
-        return std::span<const uint8_t>(std_layout_cast<const uint8_t*>(this->data(other)),
-                                        this->header(other)->BlockLength);
+        assert(layout::buffer_size_valid(buffer.size()));
+        // NOLINTNEXTLINE(*-type-reinterpret-cast)
+        assert((reinterpret_cast<std::uintptr_t>(buffer.data()) % alignof(uint32_t)) == 0);
+        return *::new (static_cast<void*>(buffer.data()))
+            tx_ntb(end_of(buffer, input_limits), count_limit(input_limits), sequence);
     }
 
-    /// @brief  Release the armed NTB, once it has been sent or its transfer was aborted
-    void disarm() { this->header(page_type(!this->page))->BlockLength = 0; }
+    /// @return the NTB that was created in the buffer, and isn't sealed yet
+    [[nodiscard]] static tx_ntb& in(const std::span<uint8_t>& buffer)
+    {
+        // NOLINTNEXTLINE(bugprone-casting-through-void): the buffer is aligned, see create()
+        return *std::launder(static_cast<tx_ntb*>(static_cast<void*>(buffer.data())));
+    }
 
-    /// @brief  Append a datagram to the current NTB being assembled
+    tx_ntb(const tx_ntb&) = delete;
+    tx_ntb& operator=(const tx_ntb&) = delete;
+    tx_ntb(tx_ntb&&) = delete;
+    tx_ntb& operator=(tx_ntb&&) = delete;
+    ~tx_ntb() = default;
+
+    [[nodiscard]] bool empty() const { return count() == 0; }
+    [[nodiscard]] uint16_t sequence() const { return sequence_; }
+    /// @return true if creating it again in @p buffer with these limits wouldn't change it
+    [[nodiscard]] bool has_limits(const std::span<uint8_t>& buffer, const limits& value) const
+    {
+        return (end_ == end_of(buffer, value)) and (max_count_ == count_limit(value));
+    }
+
+    /// @return true if two datagrams of @p sz bytes fit
+    [[nodiscard]] bool fits_two(size_t sz) const
+    {
+        return ((count() + 1U) < max_count_) and
+               fits((size_t{2} * c2usb::aligned_size<uint32_t>(sz)) + sizeof(datagram_ptr));
+    }
+
+    /// @brief  Allocate space for a datagram to be filled in-place, and to be committed with
+    ///         commit_datagram()
+    /// @param  sz: datagram payload size in bytes
+    /// @return writable span of the reserved area, or empty on failure
+    [[nodiscard]] std::span<uint8_t> allocate_datagram(size_t sz)
+    {
+        if ((sz < DATAGRAM_MIN_LENGTH) or not fits(sz))
+        {
+            return {};
+        }
+        return {data() + tail(), sz};
+    }
+
+    /// @brief  Finalize a datagram allocated with allocate_datagram(), making it part of the NTB
+    /// @param  dg: the datagram span returned by the last allocate_datagram() call
+    void commit_datagram(const std::span<uint8_t>& dg)
+    {
+        assert((dg.size() >= DATAGRAM_MIN_LENGTH) and (dg.data() == (data() + tail())) and
+               fits(dg.size()));
+
+        count_ = static_cast<uint16_t>(count() + 1U);
+        // the pointers are saved backwards from the end, as their final place isn't known yet
+        auto* ptr = std_layout_cast<datagram_ptr*>(data() + pointers_offset());
+        ptr->DatagramIndex = tail();
+        ptr->DatagramLength = static_cast<size_type>(dg.size());
+        tail_ = static_cast<size_type>(tail() + c2usb::aligned_size<uint32_t>(dg.size()));
+    }
+
+    /// @brief  Append a datagram to the NTB
     /// @tparam TIterator: an input iterator type with value type convertible to uint8_t
     /// @param  begin: the beginning of the datagram data
     /// @param  end: the end of the datagram data
@@ -248,263 +268,241 @@ struct ntb_tx_ctx : public ntb_ctx<BIT_SIZE>
         requires(std::is_convertible_v<
                  std::decay_t<typename std::iterator_traits<TIterator>::value_type>, uint8_t>)
     {
-        auto sz = std::distance(begin, end);
-        size_t word_size = c2usb::aligned_size<uint32_t>(static_cast<size_t>(sz));
-        size_t add_size = word_size + sizeof(ntb::datagram_ptr<BIT_SIZE>);
-
-        if ((sz < static_cast<decltype(sz)>(DATAGRAM_MIN_LENGTH)) or (add_size > this->rem_size)
-#if CONFIG_C2USB_NTB_IN_MAX_DG
-            or (this->dg_max_limit and (this->dg_count >= this->dg_max_limit))
-#endif
-        )
+        const auto dg = allocate_datagram(static_cast<size_t>(std::distance(begin, end)));
+        if (dg.empty())
         {
             return false;
         }
-        auto* buf_ptr = this->tail();
-        std::copy(begin, end, buf_ptr);
-
-        this->index += word_size;
-        this->rem_size -= add_size;
-        this->dg_count++;
-        dg_size_ptr()->size = static_cast<size_type>(sz);
+        std::copy(begin, end, dg.begin());
+        commit_datagram(dg);
         return true;
     }
 
-    /// @brief  Allocate space for a datagram to be filled in-place, and to be committed with
-    ///         commit_datagram()
-    /// @param  sz: datagram payload size in bytes
-    /// @return writable span of the reserved area, or empty on failure
-    [[nodiscard]] std::span<uint8_t> allocate_datagram(size_t sz) const
+    /// @brief  Completes the NTB, which must hold datagrams. **This ends the object's lifetime**,
+    ///         the NTB header takes its place: only @ref create() may use the buffer again.
+    /// @return the NTB ready for transmission, from the start of the buffer
+    std::span<const uint8_t> seal()
     {
-        size_t word_size = c2usb::aligned_size<uint32_t>(sz);
-        size_t add_size = word_size + sizeof(ntb::datagram_ptr<BIT_SIZE>);
-
-        if ((sz < DATAGRAM_MIN_LENGTH) or (add_size > size_t(this->rem_size))
-#if CONFIG_C2USB_NTB_IN_MAX_DG
-            or (this->dg_max_limit and (this->dg_count >= this->dg_max_limit))
-#endif
-        )
-        {
-            return {};
-        }
-
-        return std::span<uint8_t>(tail(), sz);
-    }
-
-    /// @brief  Finalize a datagram allocated with allocate_datagram(), making it part of the NTB
-    /// @param  dg: the datagram span returned by the last allocate_datagram() call
-    void commit_datagram(const std::span<uint8_t>& dg)
-    {
-        size_t word_size = c2usb::aligned_size<uint32_t>(dg.size());
-        size_t add_size = word_size + sizeof(ntb::datagram_ptr<BIT_SIZE>);
-
-        assert((dg.size() >= DATAGRAM_MIN_LENGTH) and (dg.data() == tail()) and
-               (add_size <= this->rem_size)
-#if CONFIG_C2USB_NTB_IN_MAX_DG
-               and (not this->dg_max_limit or (this->dg_count < this->dg_max_limit))
-#endif
-        );
-
-        this->index += static_cast<size_type>(word_size);
-        this->rem_size -= static_cast<size_type>(add_size);
-        this->dg_count++;
-        dg_size_ptr()->size = static_cast<size_type>(dg.size());
-    }
-
-    /// @brief  Release the previously armed NTB, then arm and return the next one
-    /// @return a span of the NTB ready for transmission, or empty if there were no datagrams
-    std::span<const uint8_t> pop_ntb()
-    {
-        disarm();
-        arm();
-        return armed_ntb();
-    }
-
-  private:
-    /// @brief  Finalize the NTB being assembled, and switch to the other page for population
-    void finalize()
-    {
+        assert(not empty());
         // layout while populating:
-        // +--------------------------------------------------------------------------------------+
-        // | header | datagram 0 | ... | datagram N | empty         | reverse datagram size store |
-        // +--------------------------------------------------------------------------------------+
+        // +------------------------------------------------------------------------------------+
+        // | tx_ntb | datagram 0 | ... | datagram N | empty         | reverse datagram pointers |
+        // +------------------------------------------------------------------------------------+
         //
         // the below transformation results in:
-        // +--------------------------------------------------------------------------------------+
-        // | header | datagram 0 | ... | datagram N | datagram pointer table | empty (not sent)   |
-        // +--------------------------------------------------------------------------------------+
-        // (note the overlap between reverse datagram size store and datagram pointer table)
+        // +------------------------------------------------------------------------------------+
+        // | header | datagram 0 | ... | datagram N | datagram pointer table | empty (not sent) |
+        // +------------------------------------------------------------------------------------+
+        // (note the overlap between reverse datagram pointers and datagram pointer table)
 
-        // place the datagram pointer table right after the last datagram
-        auto* dpt = std_layout_cast<ntb::datagram_pointer_table<BIT_SIZE>*>(tail());
-        dpt->Signature = dpt->valid_signature();
-        dpt->Length = sizeof(*dpt) + (sizeof(ntb::datagram_ptr<BIT_SIZE>) * dg_count);
-        dpt->NextNdpIndex = 0; // no further tables
+        // the fields are gone once the header is constructed
+        uint8_t* const buffer = data();
+        const size_t dg_count = count();
+        const size_type table_offset = tail();
+        const uint16_t sequence_number = sequence();
+        auto* const saved = std_layout_cast<datagram_ptr*>(buffer + pointers_offset());
 
-        // fill the header fields
-        auto* hdr = this->header(this->page);
-        hdr->Signature = hdr->valid_signature();
-        hdr->HeaderLength = sizeof(*hdr);
-        hdr->NdpIndex = index;
-        hdr->BlockLength = index + dpt->Length;
-
-        // round 1: copy datagram lengths from the so-far alternatively used Index fields
-        auto* dg = dpt->Datagram;
-        auto* rev_dg = dg_size_end_ptr();
-        for (int i = 0; i < dg_count; i++)
+        // Order the pointers, then move them to their place in the table, which is right after the
+        // last datagram. The two may overlap, at any offset. The rest of the table is written
+        // after the move, as it may overlap the saved pointers as well.
+        auto* dpt = std_layout_cast<pointer_table*>(buffer + table_offset);
+        if (dg_count == 1)
         {
-            dg[i].DatagramLength = rev_dg[-i].size;
+            // the common case, without the calls
+            const datagram_ptr only = saved[0];
+            dpt->Datagram[0] = only;
         }
-        // round 2: populate Index fields based on datagram lengths
-        dg[0].DatagramIndex = sizeof(*hdr);
-        for (int i = 0; i < (dg_count - 1); ++i)
+        else
         {
-            dg[i + 1].DatagramIndex =
-                c2usb::aligned_size<uint32_t>(dg[i].DatagramIndex + dg[i].DatagramLength);
+            std::reverse(saved, saved + dg_count);
+            std::memmove(static_cast<void*>(dpt->Datagram), saved, dg_count * sizeof(datagram_ptr));
         }
         // a null element ends the datagram pointer table
-        dg[dg_count] = {};
+        dpt->Datagram[dg_count] = {};
+        // no further tables, and the reserved fields are 0
+        std::memset(static_cast<void*>(dpt), 0, sizeof(pointer_table) - sizeof(datagram_ptr));
+        dpt->Signature = dpt->valid_signature();
+        dpt->Length =
+            static_cast<uint16_t>(sizeof(pointer_table) + (sizeof(datagram_ptr) * dg_count));
 
-        // switch to the other page for consecutive datagrams
-        this->page = !this->page;
-        this->header(this->page)->Sequence = hdr->Sequence + 1;
-        init();
+        const auto size = static_cast<size_type>(table_offset + dpt->Length);
+        auto* hdr = ::new (static_cast<void*>(buffer)) ntb::header<BIT_SIZE>{};
+        hdr->Sequence = sequence_number;
+        hdr->BlockLength = size;
+        hdr->NdpIndex = table_offset;
+        return {buffer, size};
     }
 
-  public:
-    /// @brief  Performs the SET_NTB_INPUT_SIZE request, validating and applying it
-    /// @param  msg: the control message containing the new input size
-    /// @return True if the input size was successfully set, false otherwise
-    bool set_input_size(const std::span<const uint8_t>& msg)
+  private:
+    using datagram_ptr = ntb::datagram_ptr<BIT_SIZE>;
+    using pointer_table = ntb::datagram_pointer_table<BIT_SIZE>;
+    // the size of the table must fit its 16-bit Length, in both formats
+    static constexpr size_t MAX_DATAGRAMS =
+        (std::numeric_limits<uint16_t>::max() - sizeof(pointer_table)) / sizeof(datagram_ptr);
+
+    [[nodiscard]] static size_type end_of(const std::span<uint8_t>& buffer, const limits& value)
     {
-        ntb::input_size ntb_size{};
-
-        // request size check
-        if ((msg.size() != sizeof(ntb_size.dwNtbInMaxSize))
-#if CONFIG_C2USB_NTB_IN_MAX_DG
-            and (msg.size() != sizeof(ntb_size))
-#endif
-        )
-        {
-            return false;
-        }
-        // the request may be the short form, copy only what was received
-        std::memcpy(&ntb_size, msg.data(), msg.size());
-        // dwNtbInMaxSize must be within bounds
-        if ((ntb_size.dwNtbInMaxSize <=
-             (sizeof(ntb::header<BIT_SIZE>) + sizeof(ntb::datagram_pointer_table<BIT_SIZE>) +
-              DATAGRAM_MIN_LENGTH)) or
-            (ntb_size.dwNtbInMaxSize > this->size()))
-        {
-            return false;
-        }
-
-        this->max_size = ntb_size.dwNtbInMaxSize;
-#if CONFIG_C2USB_NTB_IN_MAX_DG
-        // if the request includes the wNtbInMaxDatagrams field, apply it
-        if (msg.size() == sizeof(ntb_size))
-        {
-            if (ntb_size.wNtbInMaxDatagrams == 0)
-            {
-                this->dg_max_limit = 0;
-            }
-            else
-            {
-                this->dg_max_limit =
-                    std::min<uint16_t>(std::numeric_limits<decltype(this->dg_max_limit)>::max(),
-                                       ntb_size.wNtbInMaxDatagrams);
-            }
-        }
-#endif
-        return true;
+        const auto size = std::min<size_t>(buffer.size(), value.max_size);
+        return static_cast<size_type>(size - (size % 4U)); // keeps the saved pointers aligned
     }
+    [[nodiscard]] static uint16_t count_limit(const limits& value)
+    {
+        return static_cast<uint16_t>((value.max_datagrams == 0)
+                                         ? MAX_DATAGRAMS
+                                         : std::min<size_t>(value.max_datagrams, MAX_DATAGRAMS));
+    }
+
+    tx_ntb(size_type end, uint16_t max_count, uint16_t sequence)
+        : end_(end),
+          tail_(static_cast<size_type>(sizeof(ntb::header<BIT_SIZE>))),
+          sequence_(sequence),
+          max_count_(max_count)
+    {
+        static_assert((sizeof(tx_ntb) <= sizeof(ntb::header<BIT_SIZE>)) and
+                          (alignof(tx_ntb) <= alignof(uint32_t)),
+                      "it must fit in the place of the header");
+    }
+
+    [[nodiscard]] uint8_t* data()
+    {
+        // NOLINTNEXTLINE(*-type-reinterpret-cast)
+        return std::assume_aligned<alignof(uint32_t)>(reinterpret_cast<uint8_t*>(this));
+    }
+    [[nodiscard]] size_type tail() const { return tail_; }
+    [[nodiscard]] uint16_t count() const { return count_; }
+    /// @return the offset of the pointer that was saved last
+    [[nodiscard]] size_t pointers_offset() const
+    {
+        return end_ - (sizeof(datagram_ptr) * count());
+    }
+    [[nodiscard]] bool fits(size_t sz) const
+    {
+        // the table holds a null element besides the datagrams' pointers
+        const size_t used = tail() + sizeof(pointer_table) + sizeof(datagram_ptr);
+        const size_t end = pointers_offset();
+        // the free space is a multiple of 4, so the datagram's padding fits as well
+        return (count() < max_count_) and (used <= end) and (sz <= (end - used));
+    }
+
+    // the NTB is at the start of a 32-bit aligned buffer
+    size_type end_;  // the end of the usable space, with the size limit applied
+    size_type tail_; // the offset of the next datagram
+    uint16_t sequence_;
+    uint16_t count_{};
+    uint16_t max_count_;
 };
 
-/// @brief  Context for dual-buffered NTB reception and datagram extraction
+/// @brief  A received NTB that is being consumed, e.g. in a slot of a stream. The object lives in
+///         the buffer itself, in the place of the NTB header, so it takes no other memory:
+///         @ref open() validates the NTB, and replaces its header. It keeps no record of who owns
+///         the buffer, that's its user's job.
 /// @tparam BIT_SIZE: the bit size of the NTB format (16 or 32)
 template <size_t BIT_SIZE>
-struct ntb_rx_ctx : public ntb_ctx<BIT_SIZE>
+class rx_ntb
 {
-  private:
-    using base = ntb_ctx<BIT_SIZE>;
-
   public:
-    using base::base;
-    using base::data;
-    using base::size;
-    using size_type = base::size_type;
-    std::array<size_type, 2> length{};
-    const usb::cdc::ncm::ntb::header<BIT_SIZE>* hdr{};
-    const usb::cdc::ncm::ntb::datagram_pointer_table<BIT_SIZE>* dpt{};
-    size_type table_index{};
+    using size_type = ntb_layout<BIT_SIZE>::size_type;
 
-    [[nodiscard]] std::span<uint8_t> span(base::page_type side) const
+    /// @brief  Validates the received data, and starts consuming it, at its first datagram.
+    ///         **This overwrites the NTB header**, so the same data can't be opened again.
+    /// @param  received: the received data, which holds one NTB, or several concatenated ones. It
+    ///         must stay valid while it's consumed, and its size must fit the NTB format's sizes
+    /// @return the NTB at the start of the data, or nullptr if it's invalid (it's unchanged then)
+    [[nodiscard]] static rx_ntb* open(const std::span<uint8_t>& received)
     {
-        return std::span<uint8_t>(data(side), length[side]);
-    }
-
-    /// @brief  Initialize the context for processing a newly received NTB,
-    ///         called when a new NTB is received and validated
-    /// @param  ntb_data: pointer to the beginning of the NTB data
-    void set_header(const uint8_t* ntb_data)
-    {
-        using namespace usb::cdc::ncm;
-        hdr = std_layout_cast<const ntb::header<BIT_SIZE>*>(ntb_data);
-        dpt = std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(ntb_data + hdr->NdpIndex);
-        table_index = std::numeric_limits<decltype(table_index)>::max(); // overflow on increment
-    }
-
-    /// @brief  Extract the next datagram from the current NTB being processed,
-    ///         returning a span of the datagram data
-    /// @return the next datagram data, or empty
-    std::span<const uint8_t> pop_datagram()
-    {
-        if (not advance_datagram())
+        assert(received.size() <= std::numeric_limits<size_type>::max());
+        if (not is_valid_ntb<BIT_SIZE>(received))
         {
-            return {};
+            return nullptr;
         }
-        // datagram indexes are relative to the start of the NTB they belong to
-        return std::span<const uint8_t>(std_layout_cast<const uint8_t*>(hdr) +
-                                            dpt->Datagram[table_index].DatagramIndex,
-                                        dpt->Datagram[table_index].DatagramLength);
+        // the header is gone once the object is constructed
+        const auto* hdr = std_layout_cast<const ntb::header<BIT_SIZE>*>(received.data());
+        const size_type block_length = hdr->BlockLength;
+        const size_type table_offset = hdr->NdpIndex;
+        return ::new (static_cast<void*>(received.data()))
+            rx_ntb(static_cast<size_type>(received.size()), block_length, table_offset);
     }
 
-    /// @brief  Advance to the next datagram in the current buffer page, if any
-    /// @return true if successful, false if there are no more datagrams left
-    bool advance_datagram()
+    // bound to its place in the buffer
+    rx_ntb(const rx_ntb&) = delete;
+    rx_ntb& operator=(const rx_ntb&) = delete;
+    rx_ntb(rx_ntb&&) = delete;
+    rx_ntb& operator=(rx_ntb&&) = delete;
+    ~rx_ntb() = default;
+
+    /// @return the current datagram
+    [[nodiscard]] std::span<const uint8_t> datagram() const
     {
-        // advance to the next datagram in the pointer table
-        // table_index starts at max() so that the first increment wraps to 0
-        if (size_type next_index = table_index + size_type(1);
-            dpt->Datagram[next_index].DatagramIndex != 0)
+        // datagram indexes are relative to the start of the NTB they belong to
+        const auto& dg = table().Datagram[static_cast<uint16_t>(index_)];
+        return {
+            data() + static_cast<size_type>(dg.DatagramIndex),
+            static_cast<size_type>(dg.DatagramLength),
+        };
+    }
+
+    /// @brief  Advances to the next datagram in the received data, if any.
+    /// @return the NTB that holds the next datagram: this one, or the one concatenated to it (then
+    ///         this one is done); nullptr if there are no more datagrams left
+    [[nodiscard]] rx_ntb* next()
+    {
+        // advance to the next datagram in the pointer table, a null element ends it
+        if (const auto next_index = static_cast<uint16_t>(static_cast<uint16_t>(index_) + 1U);
+            table().Datagram[next_index].DatagramIndex != 0)
         {
-            table_index = next_index;
-            return true;
+            index_ = next_index;
+            return this;
         }
         // advance to the next datagram pointer table
-        if (dpt->NextNdpIndex != 0)
+        // the validated NTB has at least one datagram in each table
+        if (const size_type next_table = table().NextNdpIndex; next_table != 0)
         {
-            dpt = std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(
-                std_layout_cast<const uint8_t*>(hdr) + dpt->NextNdpIndex);
-            table_index = 0;
-            return true;
+            table_offset_ = next_table;
+            index_ = uint16_t{0};
+            return this;
         }
         // advance to the next NTB if: block length is valid,
         // enough length left in the buffer, and the next NTB checks out as valid
-        const uint8_t* next_hdr = std_layout_cast<const uint8_t*>(hdr) + hdr->BlockLength;
-        auto rem_len =
-            length[this->page] - std::distance<const uint8_t*>(this->data(this->page), next_hdr);
-        if ((hdr->BlockLength >= ntb::min_size<BIT_SIZE>()) &&
-            (rem_len >= int(ntb::min_size<BIT_SIZE>())) &&
-            is_valid_ntb<BIT_SIZE>(std::span<const uint8_t>(next_hdr, size_t(rem_len))))
+        const size_type block_length = block_length_;
+        const size_type received = received_;
+        if ((block_length < ntb::min_size<BIT_SIZE>()) or (block_length >= received))
         {
-            set_header(next_hdr);
-            // the validated NTB has at least one datagram in its first table
-            table_index = 0;
-            return true;
+            return nullptr;
         }
-        return false;
+        // NOLINTNEXTLINE(*-type-reinterpret-cast)
+        return open({
+            reinterpret_cast<uint8_t*>(this) + block_length,
+            static_cast<size_t>(received - block_length),
+        });
     }
+
+  private:
+    rx_ntb(size_type received, size_type block_length, size_type table_offset)
+        : received_(received),
+          block_length_(block_length),
+          table_offset_(table_offset),
+          index_(uint16_t{0})
+    {
+        static_assert((sizeof(rx_ntb) <= sizeof(ntb::header<BIT_SIZE>)) and (alignof(rx_ntb) == 1),
+                      "it must fit in the place of the header");
+    }
+
+    [[nodiscard]] const uint8_t* data() const
+    {
+        // NOLINTNEXTLINE(*-type-reinterpret-cast)
+        return reinterpret_cast<const uint8_t*>(this);
+    }
+    [[nodiscard]] const ntb::datagram_pointer_table<BIT_SIZE>& table() const
+    {
+        return *std_layout_cast<const ntb::datagram_pointer_table<BIT_SIZE>*>(
+            data() + static_cast<size_type>(table_offset_));
+    }
+
+    // byte aligned integers, that may alias the header: a concatenated NTB may start anywhere
+    le_uint_t<BIT_SIZE> received_; // the size of the received data, from the start of this NTB
+    le_uint_t<BIT_SIZE> block_length_;
+    le_uint_t<BIT_SIZE> table_offset_; // the current table
+    le_uint16_t index_;                // the current datagram in the table
 };
 
 } // namespace usb::cdc::ncm

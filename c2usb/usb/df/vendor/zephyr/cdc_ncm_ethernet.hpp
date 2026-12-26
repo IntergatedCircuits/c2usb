@@ -34,15 +34,16 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
     /// @tparam FULL_NAME: The full name of the device tree node, acquired with
     ///         DT_NODE_FULL_NAME(node_id)
     /// @param  if_address: the MAC address assigned to the host interface
-    /// @param  ntb_buffer: the NTB buffer pair for the NCM function
+    /// @param  buffers: the memory of the NCM function, it must outlive it
     /// @param  dev: the Zephyr device instance, acquired with DEVICE_DT_GET(node_id)
     /// @param  work_queue: the work queue that processes the network interface's deferred work
     ///         (link state synchronization and RX datagram delivery), defaults to the system
     ///         work queue
     /// @return Pointer to the constructed NCM function, or nullptr on failure
-    template <ct_string FULL_NAME>
+    template <ct_string FULL_NAME, size_t IN_NTB_SIZE, size_t OUT_NTB_SIZE, size_t NTB_COUNT>
     static cdc::ncm::function*
-    construct(const usb::cdc::mac_address& if_address, const cdc::ncm::ntb_buffer& ntb_buffer,
+    construct(const usb::cdc::mac_address& if_address,
+              cdc::ncm::ntb_buffer<IN_NTB_SIZE, OUT_NTB_SIZE, NTB_COUNT>& buffers,
               const ::device* dev = device_get_binding(FULL_NAME.value.data()),
               ::k_work_q& work_queue = ::k_sys_work_q)
     {
@@ -56,12 +57,8 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
             // TODO: assert instead, and return the existing function
             return nullptr;
         }
-        // static storage for each template instantiation, so the function is built anew
-        // (at the same address) when constructed again after destruct()
-        alignas(cdc::ncm::function) static std::array<std::byte, sizeof(cdc::ncm::function)>
-            storage;
-        auto* function = new (storage.data())
-            cdc::ncm::function{if_address, *self, ntb_buffer, self->config().function_name};
+        auto* function = new (function_storage<FULL_NAME>())
+            cdc::ncm::function{if_address, *self, buffers, self->config().function_name};
         self->work_queue_ = &work_queue;
         self->function_ = function;
         return function;
@@ -85,6 +82,15 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
     static int driver_send(const ::device* dev, ::net_pkt* packet);
 
   private:
+    // per device, not per buffer type: a reconstructed function gets the same address
+    template <ct_string FULL_NAME>
+    static void* function_storage()
+    {
+        alignas(cdc::ncm::function) static std::array<std::byte, sizeof(cdc::ncm::function)>
+            storage;
+        return storage.data();
+    }
+
     static constexpr uint32_t NEW_STATE_FLAG = 1;
     static constexpr uint32_t TX_DONE_FLAG = 2;
 
@@ -105,18 +111,15 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
         self.perform_work();
     }
     void perform_work();
-
-    std::span<const uint8_t>& rx_datagram()
-    {
-        static_assert(sizeof(rx_dg_) == sizeof(std::span<const uint8_t>) and
-                      alignof(decltype(rx_dg_)) == alignof(std::span<const uint8_t>));
-        return *reinterpret_cast<std::span<const uint8_t>*>(&rx_dg_);
-    }
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+    static void flush(c2usb_cdc_ncm_ethernet_driver_data* data);
+#endif
 
     void state_change(cdc::ncm::function& function, cdc::ncm::state old_state,
                       cdc::ncm::state new_state) override;
     void data_received(cdc::ncm::function& function) override;
     void tx_buffer_available(cdc::ncm::function& function) override;
+    void transfer_retry_needed(cdc::ncm::function& function) override;
 };
 
 // cdc_ncm_ethernet must be exactly its vtable pointer plus c2usb_cdc_ncm_ethernet's

@@ -24,11 +24,13 @@ class ncm_host_peer
 
   private:
     int transmit_ntb(std::span<const uint8_t> ntb);
+    /// @brief Completes the NTB of the queued datagrams, valid until the next one is queued.
+    std::span<uint8_t> take_ntb();
 
-    static constexpr size_t NTB_WORD_COUNT = 1024;
+    static constexpr size_t NTB_WORD_COUNT = 512;
     usb::test::device* dev_;
     std::array<uint32_t, NTB_WORD_COUNT> tx_buffer_{};
     std::array<uint32_t, NTB_WORD_COUNT> rx_buffer_{};
-    usb::cdc::ncm::ntb_tx_ctx<16> tx_;
-    usb::cdc::ncm::ntb_rx_ctx<16> rx_;
+    usb::cdc::ncm::tx_ntb<16>* tx_{}; // in the tx_buffer_, nullptr if there's none to queue into
+    uint16_t tx_sequence_{};
 };

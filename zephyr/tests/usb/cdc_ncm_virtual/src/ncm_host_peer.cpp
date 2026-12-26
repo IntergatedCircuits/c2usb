@@ -1,20 +1,36 @@
 #include "ncm_host_peer.hpp"
+#include <utility>
 
 ncm_host_peer::ncm_host_peer(usb::test::device* dev)
-    : dev_(dev), tx_(tx_buffer_), rx_(rx_buffer_)
-{
-    tx_.max_size = tx_.size();
-    tx_.init();
-}
+    : dev_(dev)
+{}
 
 bool ncm_host_peer::queue_datagram(std::span<const uint8_t> datagram)
 {
-    return tx_.append_datagram(datagram.begin(), datagram.end());
+    if (tx_ == nullptr)
+    {
+        const std::span<uint8_t> buffer{c2usb::std_layout_cast<uint8_t*>(tx_buffer_.data()),
+                                        sizeof(tx_buffer_)};
+        tx_ = &usb::cdc::ncm::tx_ntb<16>::create(buffer, {uint16_t(buffer.size()), 0},
+                                                 tx_sequence_++);
+    }
+    return tx_->append_datagram(datagram.begin(), datagram.end());
+}
+
+std::span<uint8_t> ncm_host_peer::take_ntb()
+{
+    if ((tx_ == nullptr) or tx_->empty())
+    {
+        return {};
+    }
+    // sealing ends the object
+    const auto size = std::exchange(tx_, nullptr)->seal().size();
+    return {c2usb::std_layout_cast<uint8_t*>(tx_buffer_.data()), size};
 }
 
 int ncm_host_peer::transmit()
 {
-    auto ntb = tx_.pop_ntb();
+    auto ntb = take_ntb();
     if (ntb.empty())
     {
         return -EINVAL;
@@ -28,12 +44,12 @@ int ncm_host_peer::transmit_malformed(std::span<const uint8_t> datagram)
     {
         return -ENOSPC;
     }
-    auto ntb = tx_.pop_ntb();
+    auto ntb = take_ntb();
     if (ntb.empty())
     {
         return -EINVAL;
     }
-    const_cast<uint8_t*>(ntb.data())[0] ^= 0xff;
+    ntb[0] ^= 0xff;
     return transmit_ntb(ntb);
 }
 
@@ -69,8 +85,8 @@ int ncm_host_peer::transmit_ntb(std::span<const uint8_t> ntb)
 int ncm_host_peer::receive(std::span<std::span<const uint8_t>> datagrams, size_t& datagram_count,
                            std::chrono::milliseconds timeout, size_t* ntb_size)
 {
-    rx_.page = 0;
-    auto buffer = std::span<uint8_t>{rx_.data(0), rx_.size()};
+    const std::span<uint8_t> buffer{c2usb::std_layout_cast<uint8_t*>(rx_buffer_.data()),
+                                    sizeof(rx_buffer_)};
     size_t transferred{};
     int err = usb::test::bulk_transfer(dev_, 0x82, buffer, transferred, timeout);
     if (err != 0)
@@ -86,27 +102,20 @@ int ncm_host_peer::receive(std::span<std::span<const uint8_t>> datagrams, size_t
         *ntb_size = transferred;
     }
 
-    rx_.length[0] = transferred;
-    auto ntb = std::span<const uint8_t>{buffer.data(), transferred};
-    if (not usb::cdc::ncm::is_valid_ntb<16>(ntb))
+    auto* ntb = usb::cdc::ncm::rx_ntb<16>::open(buffer.first(transferred));
+    if (ntb == nullptr)
     {
         return -EBADMSG;
     }
-    rx_.set_header(buffer.data());
 
     datagram_count = 0;
-    while (true)
+    for (; ntb != nullptr; ntb = ntb->next())
     {
-        auto datagram = rx_.pop_datagram();
-        if (datagram.empty())
-        {
-            break;
-        }
         if (datagram_count == datagrams.size())
         {
             return -ENOSPC;
         }
-        datagrams[datagram_count++] = datagram;
+        datagrams[datagram_count++] = ntb->datagram();
     }
     return datagram_count == 0 ? -EBADMSG : 0;
 }

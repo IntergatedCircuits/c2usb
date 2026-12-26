@@ -142,6 +142,10 @@ constexpr usb::control::request_id GET_NTB_PARAMETERS{
     direction::IN, usb::control::request::type::CLASS, usb::control::request::recipient::INTERFACE,
     request::GET_NTB_PARAMETERS};
 
+constexpr usb::control::request_id SET_ENET_PACKET_FILTER{
+    direction::OUT, usb::control::request::type::CLASS, usb::control::request::recipient::INTERFACE,
+    request::SET_ENET_PACKET_FILTER};
+
 constexpr usb::control::request_id SET_NTB_INPUT_SIZE{
     direction::OUT, usb::control::request::type::CLASS, usb::control::request::recipient::INTERFACE,
     request::SET_NTB_INPUT_SIZE};

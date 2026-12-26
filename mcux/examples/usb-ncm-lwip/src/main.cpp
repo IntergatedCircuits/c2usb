@@ -83,10 +83,8 @@ void app_thread(void*)
 
     static lwip::ncm_netif ncm_netif{netif_mac, freertos::thread::get_current()};
 
-    using ntb_array = std::array<uint32_t, 1024>;
-    C2USB_USB_TRANSFER_ALIGN(static ntb_array, ntb_in){};
-    C2USB_USB_TRANSFER_ALIGN(static ntb_array, ntb_out){};
-    static cdc::ncm::function ncm_function{ncm_mac, ncm_netif, {ntb_in, ntb_out}};
+    static cdc::ncm::ntb_buffer<2048> ncm_buffers;
+    static cdc::ncm::function ncm_function{ncm_mac, ncm_netif, ncm_buffers};
 
     ip4_addr_t address;
     ip4_addr_t netmask;

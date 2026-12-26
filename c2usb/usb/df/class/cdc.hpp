@@ -57,15 +57,7 @@ class function : public df::named_function
         }
     }
 
-    void open_data_eps(const config::interface& iface)
-    {
-        assert(!iface.primary());
-        assert(iface.endpoints().size() == 2);
-        in_ep_mps_ = iface.endpoints()[1].max_packet_size();
-        open_eps(iface.endpoints(), data_ephs_);
-    }
-
-    /// @brief  As @ref open_data_eps(), for data endpoints that streams serve.
+    /// @brief  Opens the data endpoints, which streams serve.
     void open_data_streams(const config::interface& iface)
     {
         assert(!iface.primary());
@@ -75,8 +67,6 @@ class function : public df::named_function
     }
 
     void close_notify_ep() { close_ep(notify_eph_); }
-    void close_data_eps() { close_eps(data_ephs_); }
-    /// @brief  As @ref close_data_eps(), for data endpoints that streams serve.
     void close_data_streams() { close_streams(data_ephs_); }
 
     result notify(const std::span<const uint8_t>& data)
@@ -89,25 +79,10 @@ class function : public df::named_function
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&data),
                                      sizeof(usb::cdc::notification::header) + data.wLength));
     }
-    result send_data(const std::span<const uint8_t>& data) { return send_ep(ep_in_handle(), data); }
-    result receive_data(const std::span<uint8_t>& data)
-    {
-        return receive_ep(ep_out_handle(), data);
-    }
-
     [[nodiscard]] ep_handle ep_out_handle() const { return data_ephs_[0]; }
-    [[nodiscard]] ep_handle ep_in_handle() const { return data_ephs_[1]; }
     [[nodiscard]] ep_handle ep_notify_handle() const { return notify_eph_; }
 
     [[nodiscard]] auto in_ep_mps() const { return in_ep_mps_; }
-    result send_trailing_zlp_if_needed(const transfer& xfer)
-    {
-        if (not xfer.empty() and ((xfer.size() % in_ep_mps_) == 0))
-        {
-            return send_data({});
-        }
-        return std::errc::message_size;
-    }
 
   private:
     uint16_t in_ep_mps_{};

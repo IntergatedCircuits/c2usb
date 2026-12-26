@@ -5,6 +5,7 @@
 #include <chrono> // NOLINT(misc-include-cleaner): std::chrono_literals
 #include <cstdint>
 #include <span>
+#include <utility>
 #include "c2usb.hpp"
 #include "usb/df/class/cdc_ncm.hpp"
 #include <magic_enum/magic_enum.hpp>
@@ -30,6 +31,15 @@ namespace usb::df::zephyr
 {
 using namespace std::chrono_literals;
 
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+// Shared by all devices. It only runs when the application and the network stack have nothing to
+// do, so no datagram is about to follow the held ones. Above the lowest priority, which may be used
+// by threads that never sleep.
+static constexpr int FLUSH_PRIORITY = K_LOWEST_APPLICATION_THREAD_PRIO - 1;
+static K_KERNEL_STACK_DEFINE(flush_stack, CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_STACK_SIZE);
+static ::k_work_q flush_queue;
+#endif
+
 cdc_ncm_ethernet::cdc_ncm_ethernet(const ::device* dev)
     : ::c2usb_cdc_ncm_ethernet{}
 {
@@ -37,7 +47,37 @@ cdc_ncm_ethernet::cdc_ncm_ethernet(const ::device* dev)
     ::k_work_init_delayable(&works_, &perform_work_handler);
     work_queue_ = &::k_sys_work_q;
     ::k_event_init(&events_);
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+    ::k_work_init(
+        &idle_flush_,
+        [](::k_work* work)
+        {
+            flush(CONTAINER_OF(work, c2usb_cdc_ncm_ethernet_driver_data, driver_data.idle_flush_));
+        });
+    ::k_work_init_delayable(&timed_flush_,
+                            [](::k_work* work)
+                            {
+                                flush(CONTAINER_OF(work, c2usb_cdc_ncm_ethernet_driver_data,
+                                                   driver_data.timed_flush_.work));
+                            });
+    if (static bool started; not std::exchange(started, true))
+    {
+        static constexpr ::k_work_queue_config config{.name = "ncm_flush"};
+        ::k_work_queue_start(&flush_queue, flush_stack, K_KERNEL_STACK_SIZEOF(flush_stack),
+                             FLUSH_PRIORITY, &config);
+    }
+#endif
 }
+
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+void cdc_ncm_ethernet::flush(c2usb_cdc_ncm_ethernet_driver_data* data)
+{
+    if (auto* function = std::atomic_ref(data->driver_data.function_).load())
+    {
+        function->flush();
+    }
+}
+#endif
 
 cdc_ncm_ethernet* cdc_ncm_ethernet::from_device(const ::device* dev)
 {
@@ -57,7 +97,10 @@ void cdc_ncm_ethernet::destruct(cdc::ncm::function& function)
     std::atomic_ref(self.function_).store(nullptr);
     ::k_work_sync sync{};
     ::k_work_cancel_delayable_sync(&self.works_, &sync);
-    self.rx_datagram() = {};
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+    ::k_work_cancel_delayable_sync(&self.timed_flush_, &sync);
+    ::k_work_cancel_sync(&self.idle_flush_, &sync);
+#endif
     ::net_if_carrier_off(self.netif_);
     // wake up a sender waiting for TX buffer space
     self.events_handle().set(NEW_STATE_FLAG);
@@ -104,9 +147,13 @@ void cdc_ncm_ethernet::state_change([[maybe_unused]] cdc::ncm::function& functio
         ::net_if_carrier_off(netif_);
         work_handle().cancel();
     }
-    else if (::net_if_is_admin_up(netif_) != (new_state == cdc::ncm::state::CONNECTED))
+    else
     {
-        work_handle().reschedule(*work_queue_, 10ms);
+        // the work updates the carrier, even if there's no notification to send;
+        // the delay is for repeating a failed one
+        const bool in_sync =
+            ::net_if_is_admin_up(netif_) == (new_state == cdc::ncm::state::CONNECTED);
+        work_handle().reschedule(*work_queue_, in_sync ? 0ms : 10ms);
     }
 }
 
@@ -140,15 +187,12 @@ void cdc_ncm_ethernet::perform_work()
         return;
     }
 
+    // see transfer_retry_needed()
+    function->retry_transfers();
+
     // indicate connection state to network stack
     auto state = function->get_state();
     bool connected = state == cdc::ncm::state::CONNECTED;
-    if ((state == cdc::ncm::state::DISABLED) or (state == cdc::ncm::state::ENABLED))
-    {
-        // the host disabled the data interface or disconnected since the last run,
-        // a datagram that couldn't be delivered then points to reused NTB memory
-        rx_datagram() = {};
-    }
     if (connected)
     {
         ::net_if_carrier_on(netif_);
@@ -180,30 +224,31 @@ void cdc_ncm_ethernet::perform_work()
         }
     }
 
-    // consume received datagrams:
-    // the last attempted datagram is stored and reused
-    auto& rx_dg = rx_datagram();
-    if (rx_dg.empty())
-    {
-        rx_dg = function->pop_datagram();
-    }
-    for (; not rx_dg.empty(); rx_dg = function->pop_datagram())
+    // deliver received datagrams: each is only consumed once the network stack accepted it,
+    // the retry peeks the same one again (unless the link was reset meanwhile)
+    for (auto rx_dg = function->peek_datagram(); not rx_dg.empty();
+         rx_dg = function->peek_datagram())
     {
         // allocate packet, insert data and pass it to the network interface
         auto* packet = ::net_pkt_rx_alloc_with_buffer(netif_, rx_dg.size(), NET_AF_UNSPEC,
-                                                      NET_IPPROTO_IP, K_MSEC(10));
-        if ((packet == nullptr) or (::net_pkt_write(packet, rx_dg.data(), rx_dg.size()) != 0) or
+                                                      NET_IPPROTO_IP, K_NO_WAIT);
+        if (packet == nullptr)
+        {
+            // The network stack is behind, the host has to wait. By the retry it has freed several
+            // packets, waiting here would wake up for each one, and block the work queue.
+            work_handle().reschedule(*work_queue_, 1ms);
+            break;
+        }
+        if ((::net_pkt_write(packet, rx_dg.data(), rx_dg.size()) != 0) or
             (::net_recv_data(netif_, packet) < 0))
         {
             LOG_ERR("Failed to pass rx datagram");
-            if (packet)
-            {
-                ::net_pkt_unref(packet);
-            }
+            ::net_pkt_unref(packet);
             // retry after a short delay
             work_handle().reschedule(*work_queue_, 10ms);
             break;
         }
+        function->consume_datagram();
     }
 }
 
@@ -222,17 +267,26 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
     }
     auto& function = *self.function_;
 
-    self.events_handle().clear(TX_DONE_FLAG | NEW_STATE_FLAG);
-
     const auto length = ::net_pkt_get_len(packet);
     std::span<uint8_t> datagram;
 
-    auto result = function.allocate_datagram(length, datagram);
-    if (result == std::errc::resource_unavailable_try_again)
+    c2usb::result result = function.allocate_datagram(length, datagram);
+    while (result == std::errc::resource_unavailable_try_again)
     {
+        // announced and cleared before trying again, so what happens after that isn't missed
+        ::atomic_set(&self.sender_waiting_, 1);
+        self.events_handle().clear(TX_DONE_FLAG | NEW_STATE_FLAG);
+        result = function.allocate_datagram(length, datagram);
+        if (result != std::errc::resource_unavailable_try_again)
+        {
+            break;
+        }
         // block until TX completes, or host disables the function
         self.events_handle().wait_any(TX_DONE_FLAG | NEW_STATE_FLAG);
-        result = function.allocate_datagram(length, datagram);
+    }
+    if (::atomic_get(&self.sender_waiting_) != 0)
+    {
+        ::atomic_set(&self.sender_waiting_, 0);
     }
     if (result != c2usb::result::ok)
     {
@@ -247,7 +301,18 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
         return ret;
     }
 
-    result = function.commit_datagram(datagram);
+    // not at full speed: the bus is the limit there, sending at once uses it better
+    const bool hold = (CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0) and function.high_speed();
+    result = function.commit_datagram(datagram, hold);
+#if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
+    if (function.holding())
+    {
+        // sent when nothing else runs, or after the time limit: neither restarts if it's pending
+        ::k_work_submit_to_queue(&flush_queue, &self.idle_flush_);
+        ::k_work_schedule_for_queue(self.work_queue_, &self.timed_flush_,
+                                    K_MSEC(CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS));
+    }
+#endif
     if (result != c2usb::result::ok)
     {
         LOG_ERR("Failed to commit TX datagram");
@@ -257,7 +322,16 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
 
 void cdc_ncm_ethernet::tx_buffer_available([[maybe_unused]] cdc::ncm::function& function)
 {
-    events_handle().set(TX_DONE_FLAG);
+    if (::atomic_get(&sender_waiting_) != 0)
+    {
+        events_handle().set(TX_DONE_FLAG);
+    }
+}
+
+void cdc_ncm_ethernet::transfer_retry_needed([[maybe_unused]] cdc::ncm::function& function)
+{
+    // the work retries, whenever it runs: one that is scheduled already isn't postponed
+    work_handle().schedule(*work_queue_, 10ms);
 }
 
 ::ethernet_hw_caps cdc_ncm_ethernet::driver_capabilities([[maybe_unused]] const ::device* dev)

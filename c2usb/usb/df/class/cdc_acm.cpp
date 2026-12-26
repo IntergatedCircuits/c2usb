@@ -76,7 +76,8 @@ void function::control_request(message& msg, const config::interface& iface)
         return msg.reject();
 
     case GET_LINE_CODING:
-        return msg.send(line_coding());
+        msg.buffer().append(line_coding());
+        return msg.send_buffer();
 
     case SET_CONTROL_LINE_STATE:
         if (line_config_.bControlLineState != msg.request().wValue.low_byte())

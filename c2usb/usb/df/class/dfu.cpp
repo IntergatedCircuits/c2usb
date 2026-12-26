@@ -54,8 +54,9 @@ void runtime_function::control_request(message& msg,
         return msg.confirm();
 
     case GETSTATUS:
-        return msg.send(
+        msg.buffer().append(
             status{.bStatus = error::NONE, .bwPollTimeout = 0, .bState = state_, .iString = 0});
+        return msg.send_buffer();
 
     case GETSTATE:
         return msg.send_value(state_);

@@ -197,13 +197,21 @@ class message : protected string_message
         send_value(static_cast<std::underlying_type_t<T>>(value));
     }
 
+    /// @brief  Replies with data that isn't in the control buffer. It's sent from where it is,
+    ///         after the request handler returns: it must stay valid, and be in memory that the USB
+    ///         driver can send from. Prefer to `append()` small data to the @ref buffer(), and
+    ///         @ref send_buffer().
     void send_data(const std::span<const uint8_t>& data);
 
+    /// @brief  The same as @ref send_data(), with an object.
     template <typename T>
     void send(const T& data)
     {
         send_data(std::span<const uint8_t>(std_layout_cast<const uint8_t*>(&data), sizeof(data)));
     }
+    // a temporary is gone by the time it's sent
+    template <typename T>
+    void send(const T&& data) = delete;
 
     using string_message::send_buffer;
 

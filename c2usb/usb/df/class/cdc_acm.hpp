@@ -94,7 +94,7 @@ class function : public cdc::function
         return static_cast<usb::cdc::serial::line_coding&>(line_config_);
     }
 
-    C2USB_USB_TRANSFER_ALIGN(line_config, line_config_) {};
+    line_config line_config_{};
 };
 
 } // namespace usb::df::cdc::acm

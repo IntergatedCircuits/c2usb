@@ -9,7 +9,7 @@ manifest:
   projects:
     - name: hid-rp
       url: https://github.com/IntergatedCircuits/hid-rp
-      revision: 11e90a76baf07359c4cc7f875feada3d3fc96e0c
+      revision: 8f44acbbf0ec62ee66394e65d6c869a07907dbb1
       import:
         path-prefix: modules/lib
 

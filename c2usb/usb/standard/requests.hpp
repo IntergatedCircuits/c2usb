@@ -65,6 +65,7 @@ enum class status_type : uint8_t
 
 struct status : le_uint16_t
 {
+    BF_OWNER(status)
     BF_BITS(bool, 0) self_powered;
     BF_BITS(bool, 1) remote_wakeup;
     BF_BITS(bool, 2) u1_enable;
@@ -74,6 +75,7 @@ struct status : le_uint16_t
 
 struct ptm_status : le_uint32_t
 {
+    BF_OWNER(ptm_status)
     BF_BITS(bool, 0) ldm_enable;
     BF_BITS(bool, 1) ldm_valid;
     BF_BITS(uint16_t, 16, 31) ldm_link_delay;
@@ -135,12 +137,14 @@ enum class feature : uint8_t
 
 struct suspend_options : bitfilled::host_integer<uint8_t>
 {
+    BF_OWNER(suspend_options)
     BF_BITS(bool, 0) suspend;
     BF_BITS(bool, 1) remote_wake_enable;
 };
 
 struct status : le_uint16_t
 {
+    BF_OWNER(status)
     BF_BITS(bool, 0) remote_wake_capable;
     BF_BITS(bool, 1) remote_wakeup;
 };
@@ -179,6 +183,7 @@ enum class feature : uint8_t
 
 struct status : le_uint16_t
 {
+    BF_OWNER(status)
     BF_BITS(bool, 0) halt;
 };
 

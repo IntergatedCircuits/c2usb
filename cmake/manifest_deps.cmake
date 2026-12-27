@@ -17,13 +17,16 @@
 # The manifest must follow a strict convention, so that plain CMake can parse it:
 # under "projects:", each entry is "    - name: <name>" followed by one "      key: value"
 # line per key (url, revision, path, clone-depth, groups: [a, b]). No remotes/defaults,
-# no flow-style maps, no trailing comments on value lines. Nested blocks (e.g. import:) are
-# ignored. Any other line is a configure error.
+# no flow-style maps, no trailing comments on value lines. Any other line is a configure error.
+#
+# Of a project's "import:" block only "path-prefix:" is read, as west applies it to the path of
+# the importing project too. The imported manifest isn't read here: the project is expected to
+# add its own dependencies, with manifest_deps and its manifest.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
 include(get_cpm)
 
 function(_manifest_deps_add_one workspace_dir skip_groups provided name)
-    cmake_parse_arguments(PARSE_ARGV 4 dep "" "url;revision;path;clone-depth" "groups")
+    cmake_parse_arguments(PARSE_ARGV 4 dep "" "url;revision;path;path-prefix;clone-depth" "groups")
     foreach(group IN LISTS dep_groups)
         if(group IN_LIST skip_groups)
             return()
@@ -37,6 +40,9 @@ function(_manifest_deps_add_one workspace_dir skip_groups provided name)
     endif()
     if(NOT dep_path)
         set(dep_path "${name}")
+    endif()
+    if(dep_path-prefix)
+        set(dep_path "${dep_path-prefix}/${dep_path}")
     endif()
 
     set(args NAME ${name} GIT_REPOSITORY ${dep_url} GIT_TAG ${dep_revision})
@@ -63,7 +69,7 @@ function(manifest_deps_add)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
     file(STRINGS "${manifest}" lines)
 
-    set(keys url revision path clone-depth groups)
+    set(keys url revision path path-prefix clone-depth groups)
     set(in_projects FALSE)
     set(name "")
     foreach(line IN LISTS lines ITEMS "<end>")
@@ -74,6 +80,10 @@ function(manifest_deps_add)
             if(line MATCHES "^  projects: *$")
                 set(in_projects TRUE)
             endif()
+            continue()
+        endif()
+        if(line MATCHES "^        path-prefix: ([^ #]+) *$")
+            set(val_path-prefix "${CMAKE_MATCH_1}") # in the import: block
             continue()
         endif()
         if(line MATCHES "^        " OR line MATCHES "^      import: *$")

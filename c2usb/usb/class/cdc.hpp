@@ -200,6 +200,7 @@ struct line_coding
 
 struct state : le_uint16_t
 {
+    BF_OWNER(state)
     BF_BITS(bool, 0)
     bRxCarrier; /// State of receiver carrier detection mechanism (RS-232 signal DCD)
     BF_BITS(bool, 1) bTxCarrier;  /// State of transmission carrier (RS-232 signal DSR.)
@@ -544,6 +545,7 @@ struct abstract_control_management : public descriptor<abstract_control_manageme
 
     struct capabilities : bitfilled::host_integer<uint8_t>
     {
+        BF_OWNER(capabilities)
         BF_BITS(bool, 0)
         comm_feature; /// Device supports the request combination of
                       /// Set_Comm_Feature, Clear_Comm_Feature, and Get_Comm_Feature
@@ -581,6 +583,7 @@ struct network_control : public descriptor<network_control>
 
     struct capabilities : bitfilled::host_integer<uint8_t>
     {
+        BF_OWNER(capabilities)
         BF_BITS(bool, 0) eth_packet_filter; /// SetEthernetPacketFilter requests.
         BF_BITS(bool, 1) net_address;       /// GetNetAddress and SetNetAddress requests.
         BF_BITS(bool, 2)

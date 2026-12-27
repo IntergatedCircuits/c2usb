@@ -96,7 +96,7 @@ class device : public polymorphic
     void close() { mac_.stop(); }
     [[nodiscard]] bool is_open() const { return mac_.active(); }
 
-    ~device() override { mac_.deinit(*this); }
+    ~device() { mac_.deinit(*this); }
     device(const device&) = delete;
     device& operator=(const device&) = delete;
     device(device&&) = delete;

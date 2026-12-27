@@ -63,7 +63,8 @@ void cdc_ncm_ethernet::destruct(cdc::ncm::function& function)
     self.events_handle().set(NEW_STATE_FLAG);
 
     function.cleanup();
-    function.~function();
+    // qualified: it was constructed here, as this type
+    function.function::~function();
 }
 
 void cdc_ncm_ethernet::driver_iface_init(::net_if* netif)

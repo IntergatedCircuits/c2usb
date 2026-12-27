@@ -23,7 +23,7 @@ class shell : public usb::df::cdc::acm::function
 
   private:
     shell(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer);
-    ~shell() override;
+    ~shell();
 
     void set_line(const line_config& old_cfg, const line_config& new_cfg) override;
     void reset_line() override;

@@ -89,7 +89,7 @@ class device : public i2c::slave::module, public ::hid::transport
     device(::hid::application& app, const hid::product_info& pinfo,
            const std::span<uint8_t>& buffer, i2c::slave& slave, i2c::address address,
            uint16_t hid_descriptor_reg_address);
-    ~device() override;
+    ~device();
 
     device(const device&) = delete;
     device& operator=(const device&) = delete;

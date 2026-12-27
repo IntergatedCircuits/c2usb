@@ -115,11 +115,21 @@ class result
 /// @brief  The interface base class is used by interface subclasses,
 ///         that contain only abstract virtual functions, and no member data.
 ///         This library limits multiple inheritance to interface subclasses.
+///
+///         Objects are never deleted, so that no vtable carries a deleting destructor, which
+///         links `operator delete` and `free` into the image. The deleted `operator delete` is
+///         inherited by every subclass: `delete`, and declaring a virtual destructor anywhere
+///         below, are compile errors. A subclass that needs either declares its own
+///         `operator delete`, which only covers itself and its subclasses. Without a virtual
+///         destructor, make concrete classes `final`, so that they can be destroyed where they
+///         are stored (e.g. in a `std::optional`). The same applies to @ref polymorphic.
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class interface
 {
   public:
     constexpr interface() = default;
-    virtual ~interface() = default;
+    static void operator delete(void*) = delete;
+    static void operator delete[](void*) = delete;
 
     interface(const interface&) = delete;
     interface& operator=(const interface&) = delete;
@@ -129,11 +139,13 @@ class interface
 
 /// @brief  The polymorphic base class is used by any subclass that implements polymorphism,
 ///         but isn't a pure interface class.
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class polymorphic
 {
   public:
     constexpr polymorphic() = default;
-    virtual ~polymorphic() = default;
+    static void operator delete(void*) = delete;
+    static void operator delete[](void*) = delete;
 
     polymorphic(const polymorphic&) = delete;
     polymorphic& operator=(const polymorphic&) = delete;

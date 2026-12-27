@@ -51,7 +51,7 @@ class udc_mac : public df::mac
     ///         capabilities of the driver
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size);
     udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state power_state);
-    ~udc_mac() override;
+    ~udc_mac();
 
     [[nodiscard]] const ::device* driver_device() const { return dev_; }
 

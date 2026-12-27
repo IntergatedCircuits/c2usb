@@ -45,7 +45,7 @@ class simple_keyboard : public hid::application
     };
     attributes_report attributes{};
 
-    class session : public hid::session
+    class session final : public hid::session
     {
       public:
         session(const hid::session::params& par)
@@ -53,7 +53,7 @@ class simple_keyboard : public hid::application
         {
             receive_report(&leds_buffer_);
         }
-        ~session() override
+        ~session()
         {
             if (auto& cb = simple_keyboard::instance().leds_cbk_; cb != nullptr)
             {

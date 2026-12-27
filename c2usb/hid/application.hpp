@@ -128,7 +128,7 @@ class session : public c2usb::polymorphic
     virtual std::span<const uint8_t> get_report(report::selector select,
                                                 const std::span<uint8_t>& buffer) = 0;
 
-    ~session() override
+    ~session()
     {
         tp_.store(nullptr);
         channel_ = channel::NONE;
@@ -206,7 +206,8 @@ class application : public c2usb::polymorphic
     [[nodiscard]] virtual session& start(const session::params& params) = 0;
 
     /// @brief  Stop the given session. The application is expected to clean up any resources
-    ///         associated with the session and delete it if necessary.
+    ///         associated with the session and destroy it if necessary (it cannot be deleted,
+    ///         see @ref c2usb::interface).
     virtual void stop(session& sess) = 0;
 
     [[nodiscard]] constexpr const report_protocol& report_info() const { return report_info_; }

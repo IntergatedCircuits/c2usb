@@ -67,7 +67,7 @@ class hal_i2c_slave : public i2c::slave
     hal_i2c_slave& operator=(const hal_i2c_slave&) = delete;
     hal_i2c_slave(hal_i2c_slave&&) = delete;
     hal_i2c_slave& operator=(hal_i2c_slave&&) = delete;
-    ~hal_i2c_slave() override;
+    ~hal_i2c_slave();
 
   protected:
     /// @brief  Constructs the driver operating the given HAL I2C handle.

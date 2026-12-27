@@ -37,7 +37,7 @@ class high_resolution_mouse : public hid::application
     using resolution_multiplier_report =
         hid::app::mouse::resolution_multiplier_report<MAX_SCROLL_RESOLUTION, MOUSE_REPORT_ID>;
 
-    class session : public hid::session
+    class session final : public hid::session
     {
       public:
         session(const hid::session::params& params)

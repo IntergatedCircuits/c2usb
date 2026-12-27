@@ -30,6 +30,7 @@ Checks:
   - -cppcoreguidelines-pro-type-reinterpret-cast
   - -cppcoreguidelines-pro-type-cstyle-cast # Zephyr LOG_* macros
   - -cppcoreguidelines-pro-type-vararg
+  - -cppcoreguidelines-virtual-class-destructor # objects are never deleted, see c2usb::interface
   - clang-analyzer-*
   - -clang-analyzer-optin.core.EnumCastOutOfRange
   - -clang-diagnostic-vla-cxx-extension

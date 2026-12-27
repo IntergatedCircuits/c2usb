@@ -24,7 +24,7 @@ class smp_console : public usb::df::cdc::acm::function
 
   private:
     smp_console(const std::span<uint8_t>& tx_buffer, const std::span<uint8_t>& rx_buffer);
-    ~smp_console() override;
+    ~smp_console();
 
     void set_line(const line_config& old_cfg, const line_config& new_cfg) override;
     void reset_line() override;

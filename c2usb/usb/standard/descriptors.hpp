@@ -235,33 +235,22 @@ struct endpoint : public usb::descriptor<endpoint>
                                                         usb::endpoint::isochronous::sync sync,
                                                         usb::endpoint::isochronous::usage usage)
     {
-        return {addr, mps, sync, usage};
+        return {addr, mps, usb::endpoint::type::ISOCHRONOUS, 1, sync, usage};
     }
 
-  private:
-    constexpr endpoint(usb::endpoint::address addr, std::uint16_t mps, usb::endpoint::type t,
-                       uint8_t interval = 0)
+    /// @brief  Any type of data endpoint, from the raw values of the fields.
+    constexpr endpoint(
+        usb::endpoint::address addr, std::uint16_t mps, usb::endpoint::type t, uint8_t interval,
+        usb::endpoint::isochronous::sync sync = usb::endpoint::isochronous::sync::NONE,
+        usb::endpoint::isochronous::usage usage = usb::endpoint::isochronous::usage::DATA)
         : bEndpointAddress(addr),
           bmAttributes{
               .type = t,
-              .iso_sync = usb::endpoint::isochronous::sync::NONE,
-              .iso_usage = usb::endpoint::isochronous::usage::DATA,
-          },
-          wMaxPacketSize(mps),
-          bInterval(interval)
-    {}
-
-    constexpr endpoint(usb::endpoint::address addr, std::uint16_t mps,
-                       usb::endpoint::isochronous::sync sync,
-                       usb::endpoint::isochronous::usage usage)
-        : bEndpointAddress(addr),
-          bmAttributes{
-              .type = usb::endpoint::type::ISOCHRONOUS,
               .iso_sync = sync,
               .iso_usage = usage,
           },
           wMaxPacketSize(mps),
-          bInterval(1)
+          bInterval(interval)
     {}
 };
 

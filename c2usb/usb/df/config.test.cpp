@@ -29,7 +29,7 @@ namespace usb::df::config
 {
 static_assert(std::input_iterator<interface_view::iterator>);
 static_assert(std::default_initializable<interface_view::iterator>);
-static_assert(std::same_as<interface_view::sentinel, interface_view::iterator>);
+static_assert(std::sentinel_for<interface_view::sentinel, interface_view::iterator>);
 static_assert(std::input_iterator<interface_view::reverse_view::iterator>);
 static_assert(std::input_iterator<endpoint_view::iterator>);
 static_assert(std::input_iterator<active_endpoint_view::iterator>);
@@ -126,9 +126,8 @@ SUITE(usb_df_config)
         CHECK(rev_copy_advanced);
 
         const bool find_sof_ok =
-            (std::find_if(cfg_view.interfaces().begin(), cfg_view.interfaces().end(),
-                          [](const interface& iface)
-                          { return iface.sof_notify(); }) != cfg_view.interfaces().end());
+            (std::ranges::find_if(cfg_view.interfaces(), [](const interface& iface)
+                                  { return iface.sof_notify(); }) != cfg_view.interfaces().end());
         CHECK(find_sof_ok);
     };
 

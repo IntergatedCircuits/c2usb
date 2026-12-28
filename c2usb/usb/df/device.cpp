@@ -13,7 +13,6 @@
 #include "usb/standard/requests.hpp"
 #include <string_view>
 
-
 namespace usb::df
 {
 const config::power* device::power_config() const
@@ -72,7 +71,7 @@ void device::on_control_request(message& msg)
         return device_setup_request(msg);
 
     case request::recipient::INTERFACE:
-        return interface_control(msg, &function::handle_control_request);
+        return interface_control(msg);
 
     case request::recipient::ENDPOINT:
         return endpoint_setup_request(msg);
@@ -82,15 +81,14 @@ void device::on_control_request(message& msg)
     }
 }
 
-inline void device::interface_control(message& msg,
-                                      void (function::*handler)(message&, const config::interface&))
+inline void device::interface_control(message& msg)
 {
     const auto config = mac_.active_config();
     const auto& ifaces = config.interfaces();
     const auto& iface = ifaces[msg.request().wIndex.low_byte()];
     if (iface.valid())
     {
-        return (iface.function().*handler)(msg, iface);
+        return iface.function().handle_control_request(msg, iface);
     }
 
     return msg.reject();

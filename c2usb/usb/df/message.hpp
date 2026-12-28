@@ -59,7 +59,7 @@ class buffer
     [[nodiscard]] uint8_t* end() const { return data_ + used_length(); }
 
     void clear() { used_length_ = 0; }
-    [[nodiscard]] uint8_t* allocate(size_type size);
+    [[nodiscard, gnu::returns_nonnull]] uint8_t* allocate(size_type size);
     void free(size_type size);
 
     template <typename T, typename... Args>

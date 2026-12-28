@@ -566,8 +566,8 @@ void udc_mac::process_events(uint32_t events)
         apply_bus_levels();
     }
     // The SOF has no order with the levels, it might predate a suspend that is applied already.
-    if (((events & evt::SOF) != 0) and (power_state() == power::state::L0_ON) and
-        udc_is_enabled(dev_))
+    if (IS_ENABLED(CONFIG_UDC_ENABLE_SOF) and ((events & evt::SOF) != 0) and
+        (power_state() == power::state::L0_ON) and udc_is_enabled(dev_))
     {
         sof_trigger();
     }

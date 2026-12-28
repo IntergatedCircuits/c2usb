@@ -148,8 +148,7 @@ class device : public polymorphic
     [[nodiscard]] istring get_config_istring(uint8_t config_index, usb::speed speed) const;
     [[nodiscard]] istring istr_config_base() const { return istr_config_base_; }
 
-    void interface_control(message& msg,
-                           void (function::*handler)(message&, const config::interface&));
+    void interface_control(message& msg);
 
     void get_string_descriptor(message& msg) const;
     void get_device_descriptor(message& msg) const;

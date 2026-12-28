@@ -227,7 +227,11 @@ class alignas(std::uintptr_t) element
     {
         return c.valid() and not c.unused();
     }
-    [[nodiscard]] constexpr bool is_footer() const { return *this == element(); }
+    [[nodiscard]] constexpr bool is_footer() const
+    {
+        // unlike operator==, this doesn't compile to a memcmp() call in each loop over a view
+        return (raw_[0] | raw_[1]) == 0;
+    }
 
   private:
     std::array<std::uintptr_t, sizeof(header) / sizeof(std::uintptr_t)> raw_;
@@ -402,6 +406,8 @@ class view_base
         {
             return (ptr_ == rhs.ptr_) or (is_footer() and rhs.is_footer());
         }
+        /// The iterator only stops at valid elements, and at the end.
+        bool operator==(std::default_sentinel_t /*end*/) const { return not valid(); }
         bool operator!=(const iterator& rhs) const { return not(*this == rhs); }
 
       private:
@@ -414,13 +420,10 @@ class view_base
 
         pointer ptr_;
     };
-    using sentinel = iterator;
+    using sentinel = std::default_sentinel_t;
 
     [[nodiscard]] auto begin() const { return iterator(safe_ptr(1)); }
-    [[nodiscard]] auto end() const
-    {
-        return sentinel(reinterpret_cast<decltype(safe_ptr())>(&footer()));
-    }
+    [[nodiscard]] sentinel end() const { return {}; }
 
     [[nodiscard]] const reverse_view& reverse() const
         requires CONTINUE_ON_INVALID

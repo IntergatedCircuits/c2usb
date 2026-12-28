@@ -352,7 +352,10 @@ auto make_rx_ctx(const std::vector<uint8_t>& ntb)
     ctx_t ctx(std::span<uint32_t>(storage->data(), storage->size()));
     std::memcpy(ctx.data(false), ntb.data(), ntb.size());
     ctx.length[0] = static_cast<ctx_t::size_type>(ntb.size());
-    ctx.set_header(ctx.data(false));
+    // the storage is never empty, but GCC's -Wnull-dereference can't tell
+    const auto* page = ctx.data(false);
+    [[assume(page != nullptr)]];
+    ctx.set_header(page);
     return std::pair{ctx, storage};
 }
 
@@ -973,6 +976,25 @@ SUITE(cdc_ncm_ntb)
         ctx.commit_datagram(sp1);
         auto ntb = ctx.pop_ntb();
         CHECK(usb::cdc::ncm::is_valid_ntb<BIT_SIZE>(ntb));
+    };
+
+    TEMPLATE_TEST_CASE("ntb_tx_ctx: set_input_size accepts both request forms", ntb16, ntb32)
+    {
+        constexpr size_t BIT_SIZE = TestType::value;
+        auto [ctx, storage] = make_tx_ctx<BIT_SIZE>(512);
+
+        // only dwNtbInMaxSize, in a buffer of exactly that size
+        const std::vector<uint8_t> short_form{0x00, 0x01, 0x00, 0x00};
+        CHECK(ctx.set_input_size(short_form));
+        CHECK(ctx.max_size == 256u);
+
+        // with wNtbInMaxDatagrams and the reserved bytes
+        const std::vector<uint8_t> long_form{0x80, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00};
+        CHECK(ctx.set_input_size(long_form));
+        CHECK(ctx.max_size == 384u);
+
+        CHECK(not ctx.set_input_size({}));
+        CHECK(ctx.max_size == 384u);
     };
 
     // =======================================================================

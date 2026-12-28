@@ -52,7 +52,8 @@ target_compile_options(${PROJECT_NAME}
         -Wsign-conversion
         -Wuninitialized
         -Wcast-qual
-        #-Wshadow
+        -Wshadow
+        -Wnull-dereference
         -Wimplicit-fallthrough
         -Wfloat-equal
         -Wstack-protector
@@ -67,6 +68,7 @@ target_compile_options(${PROJECT_NAME}
             -Wformat-truncation=2
             -Wformat-signedness
             -Wlogical-op
+            -Wrestrict
             -Wduplicated-cond
             -Wduplicated-branches
             #-Wswitch-default

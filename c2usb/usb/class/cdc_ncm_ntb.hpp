@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <cassert>
+#include <cstring>
 #include <limits>
 #include "usb/df/class/cdc.hpp"
 
@@ -376,7 +377,7 @@ struct ntb_tx_ctx : public ntb_ctx<BIT_SIZE>
     /// @return True if the input size was successfully set, false otherwise
     bool set_input_size(const std::span<const uint8_t>& msg)
     {
-        auto ntb_size = *std_layout_cast<const ntb::input_size*>(msg.data());
+        ntb::input_size ntb_size{};
 
         // request size check
         if ((msg.size() != sizeof(ntb_size.dwNtbInMaxSize))
@@ -387,6 +388,8 @@ struct ntb_tx_ctx : public ntb_ctx<BIT_SIZE>
         {
             return false;
         }
+        // the request may be the short form, copy only what was received
+        std::memcpy(&ntb_size, msg.data(), msg.size());
         // dwNtbInMaxSize must be within bounds
         if ((ntb_size.dwNtbInMaxSize <=
              (sizeof(ntb::header<BIT_SIZE>) + sizeof(ntb::datagram_pointer_table<BIT_SIZE>) +

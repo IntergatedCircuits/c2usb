@@ -40,8 +40,8 @@ class high_resolution_mouse : public hid::application
     class session final : public hid::session
     {
       public:
-        session(const hid::session::params& params)
-            : hid::session(params)
+        session(const hid::session::params& session_params)
+            : hid::session(session_params)
         {
             if (auto cb = high_resolution_mouse::instance().resolution_cbk_; cb != nullptr)
             {

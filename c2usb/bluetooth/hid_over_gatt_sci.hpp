@@ -78,10 +78,10 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
     /// @param m: the sci_mode to which these parameters apply
     /// @param interval_min Minimum connection interval, between 375 us and 4000 ms
     /// @param interval_max Maximum connection interval, between 375 us and 4000 ms
-    /// @param subrate_min Minimum subrate factor, between 1 and 500
-    /// @param subrate_max Maximum subrate factor, between 1 and 500
-    /// @param max_latency Maximum peripheral latency, between 0 and 499
-    /// @param continuation_number Minimum number of connection events to remain active, between 0
+    /// @param min_subrate Minimum subrate factor, between 1 and 500
+    /// @param max_subrate Maximum subrate factor, between 1 and 500
+    /// @param latency Maximum peripheral latency, between 0 and 499
+    /// @param continuation_num Minimum number of connection events to remain active, between 0
     /// and 499
     /// @param supervision_timeout Connection supervision timeout, between 100 ms and 32 s
     /// @param min_ce_len Minimum connection event length, between 125 us and 1'999'875 us
@@ -91,18 +91,18 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
     constexpr sci_mode_params(sci_mode m,
                               std::chrono::duration<TInterval, MinInterval> interval_min,
                               std::chrono::duration<TInterval, MaxInterval> interval_max,
-                              uint16_t subrate_min, uint16_t subrate_max, uint16_t max_latency,
-                              uint16_t continuation_number,
+                              uint16_t min_subrate, uint16_t max_subrate, uint16_t latency,
+                              uint16_t continuation_num,
                               std::chrono::duration<TST, STRatio> supervision_timeout,
                               std::chrono::duration<TCe, MinCeLen> min_ce_len,
                               std::chrono::duration<TCe, MaxCeLen> max_ce_len)
         : bt_conn_le_conn_rate_param{
               std::chrono::round<conn_event_unit<uint16_t>>(interval_min).count(),
               std::chrono::round<conn_event_unit<uint16_t>>(interval_max).count(),
-              subrate_min,
-              subrate_max,
-              max_latency,
-              continuation_number,
+              min_subrate,
+              max_subrate,
+              latency,
+              continuation_num,
               std::chrono::round<supervision_timeout_unit<uint16_t>>(supervision_timeout).count(),
               std::chrono::round<conn_event_unit<uint16_t>>(min_ce_len).count(),
               std::chrono::round<conn_event_unit<uint16_t>>(max_ce_len).count(),
@@ -112,8 +112,8 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
         assert((interval_min <= interval_max) and
                (interval_min >= std::chrono::microseconds{375}) and
                (interval_max <= std::chrono::milliseconds{4000}));
-        assert((subrate_min <= subrate_max) and (subrate_min >= 1) and (subrate_max <= 500));
-        assert(continuation_number < subrate_max);
+        assert((min_subrate <= max_subrate) and (min_subrate >= 1) and (max_subrate <= 500));
+        assert(continuation_num < max_subrate);
         assert(latency_valid());
         // assert(supervision_timeout_valid());
         assert((min_ce_len <= max_ce_len) and (min_ce_len >= std::chrono::microseconds{125}) and
@@ -125,11 +125,11 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
               typename STRatio>
     constexpr sci_mode_params(sci_mode m, std::chrono::duration<T, MinInterval> interval_min,
                               std::chrono::duration<T, MaxInterval> interval_max,
-                              uint16_t subrate_min, uint16_t subrate_max, uint16_t max_latency,
-                              uint16_t continuation_number,
+                              uint16_t min_subrate, uint16_t max_subrate, uint16_t latency,
+                              uint16_t continuation_num,
                               std::chrono::duration<TST, STRatio> supervision_timeout)
-        : sci_mode_params(m, interval_min, interval_max, subrate_min, subrate_max, max_latency,
-                          continuation_number, supervision_timeout, std::chrono::microseconds{125},
+        : sci_mode_params(m, interval_min, interval_max, min_subrate, max_subrate, latency,
+                          continuation_num, supervision_timeout, std::chrono::microseconds{125},
                           std::chrono::microseconds{1'999'875})
     {}
 
@@ -138,11 +138,11 @@ struct sci_mode_params : public ::bt_conn_le_conn_rate_param
     template <typename T, typename MinInterval, typename MaxInterval>
     constexpr sci_mode_params(sci_mode m, std::chrono::duration<T, MinInterval> interval_min,
                               std::chrono::duration<T, MaxInterval> interval_max,
-                              uint16_t subrate_min, uint16_t subrate_max, uint16_t max_latency,
-                              uint16_t continuation_number)
-        : sci_mode_params(m, interval_min, interval_max, subrate_min, subrate_max, max_latency,
-                          continuation_number,
-                          shortest_supervision_timeout(interval_max, subrate_max, max_latency))
+                              uint16_t min_subrate, uint16_t max_subrate, uint16_t latency,
+                              uint16_t continuation_num)
+        : sci_mode_params(m, interval_min, interval_max, min_subrate, max_subrate, latency,
+                          continuation_num,
+                          shortest_supervision_timeout(interval_max, max_subrate, latency))
     {}
 
     [[nodiscard]] constexpr bool latency_valid() const

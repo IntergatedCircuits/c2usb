@@ -122,9 +122,9 @@ class mcux_mac : public df::mac
 
     [[nodiscard]] usb::speed speed() const override;
 
-    [[nodiscard]] bool ep_enable(const usb::df::config::endpoint& ep) override;
+    [[nodiscard]] bool ep_enable(const usb::standard::descriptor::endpoint& desc) override;
     usb::result ep_disable(usb::endpoint::address addr) override;
-    usb::result ep_enqueue(const usb::df::transfer& xfer, usb::direction dir) override;
+    usb::result ep_enqueue(const usb::df::transfer& xfer) override;
     usb::result ep_dequeue(usb::endpoint::address addr) override;
     usb::result ep_halt(usb::endpoint::address addr, bool stall) override;
 

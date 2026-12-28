@@ -392,19 +392,19 @@ bool mcux_mac::ep_init(usb::endpoint::address addr, usb::endpoint::type type, ui
            kStatus_USB_Success;
 }
 
-bool mcux_mac::ep_enable(const config::endpoint& ep)
+bool mcux_mac::ep_enable(const standard::descriptor::endpoint& desc)
 {
-    return ep_init(ep.address(), ep.type(), ep.max_packet_size(), ep.interval());
+    return ep_init(desc.address(), desc.type(), desc.max_packet_size(), desc.interval());
 }
 
-usb::result mcux_mac::ep_enqueue(const transfer& xfer, usb::direction dir)
+usb::result mcux_mac::ep_enqueue(const transfer& xfer)
 {
     // Called with the USB IRQ masked, so the endpoint can't be closed, nor the configuration
     // changed, between the mac's checks and the submission: the KHCI and IP3511 drivers don't
     // reject a transfer on a closed endpoint, it would be primed, and sent once the endpoint is
     // reopened.
     auto addr = ep_handle_to_address(xfer.endpoint());
-    return to_result((dir == direction::IN)
+    return to_result((addr.direction() == direction::IN)
                          ? driver_.deviceSend(handle(), addr, xfer.data(), xfer.size())
                          : driver_.deviceRecv(handle(), addr, xfer.data(), xfer.size()));
 }

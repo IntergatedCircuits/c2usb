@@ -1150,17 +1150,16 @@ void udc_mac::allocate_endpoints([[maybe_unused]] config::active_endpoint_view c
     assert(CONFIG_UDC_BUF_COUNT >= (ctrl_ep_bufs + config.count()));
 }
 
-bool udc_mac::ep_enable(const usb::df::config::endpoint& ep)
+bool udc_mac::ep_enable(const usb::standard::descriptor::endpoint& desc)
 {
     // the UDC API takes the raw descriptor values (wMaxPacketSize with the mult bits)
-    const auto desc = ep.descriptor();
     auto ret = udc_ep_enable(dev_, desc.address(), std::bit_cast<uint8_t>(desc.bmAttributes),
                              desc.wMaxPacketSize, desc.bInterval);
     if (ret != 0)
     {
         return false;
     }
-    stall_flags_.clear(ep.address());
+    stall_flags_.clear(desc.address());
     return true;
 }
 
@@ -1180,7 +1179,7 @@ usb::result udc_mac::ep_disable(endpoint::address addr)
     return result;
 }
 
-usb::result udc_mac::ep_enqueue(const transfer& xfer, usb::direction dir)
+usb::result udc_mac::ep_enqueue(const transfer& xfer)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
     // Each transfer has its own buffer, so nothing that a sender uses can be freed under it by
@@ -1194,7 +1193,7 @@ usb::result udc_mac::ep_enqueue(const transfer& xfer, usb::direction dir)
     buf->data = xfer.data();
     buf->__buf = buf->data;
     buf->size = xfer.size();
-    buf->len = dir == direction::OUT ? 0 : xfer.size();
+    buf->len = addr.direction() == direction::OUT ? 0 : xfer.size();
     // the handle comes back with the completion, to tell a stale transfer apart
     udc_get_buf_info(buf)->owner =
         // NOLINTNEXTLINE(performance-no-int-to-ptr): the buffer only carries it, as a void*

@@ -1,5 +1,7 @@
 // Tests that every transfer of an endpoint completes exactly once: a cancelled or closed transfer
 // reports its cancellation, and never completes a later transfer.
+// A second function in the configuration has streamed endpoints (served by a test-only
+// stream::base), next to a plain one, to test how the MAC routes the streams' calls.
 // The test function performs the endpoint operations in the c2usb thread, when the host sends
 // it a vendor request. As the SETUP packets are processed in order with the endpoint transfers,
 // the reply to the request also tells that the transfers before it are processed.
@@ -11,15 +13,16 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <initializer_list>
-#include <optional>
 #include <string_view>
 
 #include <usb/df/config_factory.hpp>
 #include <usb/df/device.hpp>
 #include <usb/df/function.hpp>
 #include <usb/df/message.hpp>
+#include <usb/df/stream/base.hpp>
 #include <usb/df/vendor/zephyr/udc_mac.hpp>
 #include <usb/product_info.hpp>
 #include <usb/standard/descriptors.hpp>
@@ -43,8 +46,8 @@ constexpr usb::endpoint::address BULK_IN{0x81};
 enum class op : uint8_t
 {
     NONE,
-    SEND,      // send the current text on the IN endpoint
-    RECEIVE,   // receive on the OUT endpoint
+    SEND,        // send the current text on the IN endpoint
+    RECEIVE,     // receive on the OUT endpoint
     CANCEL_IN,   // cancel the IN transfer
     CANCEL_OUT,  // cancel the OUT transfer
     STALL_IN,    // halt the IN endpoint
@@ -412,12 +415,279 @@ endpoint_test_function& test_function()
     return fn;
 }
 
+constexpr usb::endpoint::address STREAM_OUT{0x02};
+constexpr usb::endpoint::address STREAM_IN{0x82};
+constexpr usb::endpoint::address PLAIN_IN{0x83};
+
+/// @brief What a test stream was told by the MAC.
+struct stream_event
+{
+    enum class kind : uint8_t
+    {
+        ATTACH,
+        DETACH,
+        COMPLETE,
+    };
+    kind what{};
+    bool in{};
+    bool current_handle{}; // the transfer's handle is the one of the attachment
+    uint8_t alt_setting{};
+    int16_t result{};
+    int16_t resubmit{NOT_ATTEMPTED};
+    uint16_t size{};
+    std::array<uint8_t, 16> data{};
+
+    [[nodiscard]] std::string_view text() const
+    {
+        return {reinterpret_cast<const char*>(data.data()), std::min<size_t>(size, data.size())};
+    }
+};
+
+K_MSGQ_DEFINE(stream_events, sizeof(stream_event), 16, alignof(stream_event));
+
+/// @brief A minimal stream for testing the MAC's stream plumbing: one transfer at a time, its
+///        in-flight flag is its claim. The OUT stream arms a receive when it's attached, and
+///        can re-arm and echo what it received on another stream, from its completion.
+class test_stream : public usb::df::stream::base
+{
+  public:
+    explicit test_stream(bool in)
+        : in_(in)
+    {}
+
+    // the following settings are made by the test thread, while the c2usb thread is idle
+
+    /// @brief An OUT stream receives again after each successful completion.
+    void set_rearm(bool rearm) { rearm_ = rearm; }
+    /// @brief An OUT stream sends what it received on the target stream.
+    void set_echo(test_stream* target) { echo_ = target; }
+    /// @brief The cancellations submit a new transfer.
+    void set_resubmit_on_cancel(bool resubmit) { resubmit_on_cancel_ = resubmit; }
+    void reset()
+    {
+        rearm_ = false;
+        echo_ = nullptr;
+        resubmit_on_cancel_ = false;
+    }
+
+    /// @brief Sends the text, from any thread.
+    int16_t send(std::string_view text)
+    {
+        const auto size = std::min(text.size(), tx_.size());
+        if (in_flight_.exchange(true))
+        {
+            return int16_t(usb::result(usb::result::device_or_resource_busy).to_int());
+        }
+        std::memcpy(tx_.data(), text.data(), size);
+        return submit_claimed(handle(), {tx_.data(), size});
+    }
+    /// @brief Starts receiving, from any thread.
+    int16_t receive()
+    {
+        if (in_flight_.exchange(true))
+        {
+            return int16_t(usb::result(usb::result::device_or_resource_busy).to_int());
+        }
+        return submit_claimed(handle(), rx_);
+    }
+    /// @brief Submits with the given handle, e.g. one of a previous attachment.
+    int16_t submit_with(usb::df::ep_handle eph)
+    {
+        if (in_flight_.exchange(true))
+        {
+            return int16_t(usb::result(usb::result::device_or_resource_busy).to_int());
+        }
+        return submit_claimed(eph, in_ ? std::span<uint8_t>(tx_) : std::span<uint8_t>(rx_));
+    }
+
+    [[nodiscard]] usb::df::ep_handle handle() const { return eph_.load(); }
+    [[nodiscard]] bool in_flight() const override { return in_flight_.load(); }
+
+    void attach(usb::df::mac& m, usb::df::ep_handle eph, uint8_t alt_setting) override
+    {
+        mac_.store(&m);
+        eph_.store(eph);
+        record({.what = stream_event::kind::ATTACH, .alt_setting = alt_setting});
+        if (not in_)
+        {
+            // submitting from attach() works: the endpoint is open by then
+            [[maybe_unused]] auto ret = receive();
+            __ASSERT(ret == 0, "Receive from attach() failed: %d", ret);
+        }
+    }
+    void detach() override
+    {
+        record({.what = stream_event::kind::DETACH});
+        eph_.store({});
+    }
+    void complete(const usb::df::transfer& t) override
+    {
+        // the stream's claim ends with its transfer, the MAC doesn't hold one
+        in_flight_.store(false);
+        stream_event e{.what = stream_event::kind::COMPLETE,
+                       .current_handle = t.endpoint() == eph_.load(),
+                       .result = int16_t(t.get_result().to_int()),
+                       .size = t.size()};
+        std::memcpy(e.data.data(), t.data(), std::min<size_t>(t.size(), e.data.size()));
+        if (t.cancelled() and resubmit_on_cancel_)
+        {
+            e.resubmit = in_ ? send(e.text()) : receive();
+        }
+        else if (t.success() and not in_)
+        {
+            if (echo_ != nullptr)
+            {
+                e.resubmit = echo_->send(e.text());
+            }
+            if (rearm_)
+            {
+                [[maybe_unused]] auto ret = receive();
+            }
+        }
+        record(e);
+    }
+
+  private:
+    int16_t submit_claimed(usb::df::ep_handle eph, std::span<uint8_t> data)
+    {
+        auto* m = mac_.load();
+        auto res = (m == nullptr)
+                       ? usb::result(usb::result::connection_reset)
+                       : submit(*m, usb::df::transfer{eph, data.data(), uint16_t(data.size())});
+        if (res != usb::result::ok)
+        {
+            in_flight_.store(false);
+        }
+        return int16_t(res.to_int());
+    }
+    void record(stream_event e)
+    {
+        e.in = in_;
+        if (k_msgq_put(&stream_events, &e, K_NO_WAIT) != 0)
+        {
+            LOG_ERR("stream event queue is full");
+        }
+    }
+
+    const bool in_;
+    std::atomic<usb::df::mac*> mac_{};
+    std::atomic<usb::df::ep_handle> eph_{};
+    std::atomic<bool> in_flight_{};
+    bool rearm_{};
+    bool resubmit_on_cancel_{};
+    test_stream* echo_{};
+    std::array<uint8_t, 512> rx_{};
+    std::array<uint8_t, 64> tx_{};
+};
+
+test_stream& out_stream()
+{
+    static test_stream s{false};
+    return s;
+}
+test_stream& in_stream()
+{
+    static test_stream s{true};
+    return s;
+}
+
+K_MSGQ_DEFINE(plain_completions, sizeof(completion), 4, alignof(completion));
+
+/// @brief Vendor function with a streamed bulk OUT and IN endpoint, and a plain bulk IN.
+class stream_test_function : public usb::df::named_function
+{
+  public:
+    stream_test_function()
+        : named_function("stream-test")
+    {}
+
+    [[nodiscard]] usb::df::config::elements<4> config_entry(usb::speed speed)
+    {
+        return usb::df::config::to_elements(
+            {usb::df::config::interface{*this},
+             usb::df::config::endpoint(usb::df::config::endpoint::bulk(STREAM_OUT, speed),
+                                       out_stream()),
+             usb::df::config::endpoint(usb::df::config::endpoint::bulk(STREAM_IN, speed),
+                                       in_stream()),
+             usb::df::config::endpoint(usb::df::config::endpoint::bulk(PLAIN_IN, speed))});
+    }
+
+    // the endpoint calls of the function, from the calling thread
+    [[nodiscard]] usb::df::ep_handle handle(size_t index) const { return ephs_[index]; }
+    int16_t send(size_t index, std::string_view text)
+    {
+        return int16_t(
+            send_ep(ephs_[index], std::span<const uint8_t>(
+                                      reinterpret_cast<const uint8_t*>(text.data()), text.size()))
+                .to_int());
+    }
+    int16_t receive(size_t index) { return int16_t(receive_ep(ephs_[index], rx_).to_int()); }
+    int16_t cancel(size_t index) { return int16_t(cancel_ep(ephs_[index]).to_int()); }
+    int16_t stall(size_t index, bool stall)
+    {
+        return int16_t(stall_ep(ephs_[index], stall).to_int());
+    }
+    /// @brief The callbacks of the streamed endpoints, which mustn't happen.
+    [[nodiscard]] unsigned stream_callbacks() const { return stream_callbacks_.load(); }
+
+  private:
+    void describe_config(const usb::df::config::interface& iface, uint8_t if_index,
+                         usb::df::buffer& buffer) const override
+    {
+        auto* iface_desc = buffer.allocate<usb::standard::descriptor::interface>();
+        iface_desc->bInterfaceNumber = if_index;
+        iface_desc->bInterfaceClass = 0xff;
+        iface_desc->iInterface = name_istring();
+        iface_desc->bNumEndpoints = describe_endpoints(iface, buffer);
+    }
+
+    void enable(const usb::df::config::interface& iface, uint8_t alt_sel) override
+    {
+        const auto eps = iface.endpoints();
+        ephs_[0] = open_stream(eps[0], alt_sel);
+        ephs_[1] = open_stream(eps[1], alt_sel);
+        ephs_[2] = open_ep(eps[2]);
+    }
+
+    void disable([[maybe_unused]] const usb::df::config::interface& iface) override
+    {
+        close_stream(ephs_[0]);
+        close_stream(ephs_[1]);
+        close_ep(ephs_[2]);
+    }
+
+    void ep_callback(const usb::df::transfer& xfer) override
+    {
+        if (xfer.endpoint() != ephs_[2])
+        {
+            stream_callbacks_++;
+            return;
+        }
+        completion c{.in = true,
+                     .valid_handle = true,
+                     .result = int16_t(xfer.get_result().to_int()),
+                     .size = xfer.size()};
+        std::memcpy(c.data.data(), xfer.data(), std::min<size_t>(xfer.size(), c.data.size()));
+        k_msgq_put(&plain_completions, &c, K_NO_WAIT);
+    }
+
+    std::array<usb::df::ep_handle, 3> ephs_{};
+    std::array<uint8_t, 512> rx_{};
+    std::atomic<unsigned> stream_callbacks_{};
+};
+
+stream_test_function& stream_function()
+{
+    static stream_test_function fn;
+    return fn;
+}
+
 template <usb::speed SPEED>
 const auto& test_config()
 {
     static const auto config = usb::df::config::make_config(
         usb::df::config::header(usb::df::config::power::bus(100), "ep-test"),
-        test_function().config_entry(SPEED));
+        test_function().config_entry(SPEED), stream_function().config_entry(SPEED));
     return config;
 }
 
@@ -509,22 +779,22 @@ completion expect_cancelled(bool in)
     return c;
 }
 
-void host_write(std::string_view text)
+void host_write(std::string_view text, usb::endpoint::address addr = BULK_OUT)
 {
     size_t transferred = 0;
     int err = usb::test::bulk_transfer(
-        host_device, uint8_t(BULK_OUT),
+        host_device, uint8_t(addr),
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()),
         transferred, 1000ms);
     zassert_equal(err, 0, "Bulk OUT transfer failed: %d", err);
     zassert_equal(transferred, text.size(), "Bulk OUT transfer is incomplete");
 }
 
-void host_read_expect(std::string_view text)
+void host_read_expect(std::string_view text, usb::endpoint::address addr = BULK_IN)
 {
     std::array<uint8_t, 64> data{};
     size_t transferred = 0;
-    int err = usb::test::bulk_transfer(host_device, uint8_t(BULK_IN), std::span<uint8_t>(data),
+    int err = usb::test::bulk_transfer(host_device, uint8_t(addr), std::span<uint8_t>(data),
                                        transferred, 1000ms);
     zassert_equal(err, 0, "Bulk IN transfer failed: %d", err);
     zassert_true(std::string_view(reinterpret_cast<const char*>(data.data()), transferred) == text,
@@ -582,7 +852,235 @@ int host_read_error()
                                     transferred, 300ms);
 }
 
+stream_event next_stream_event(stream_event::kind what, bool in)
+{
+    stream_event e;
+    zassert_equal(k_msgq_get(&stream_events, &e, K_MSEC(1000)), 0, "No %s stream event",
+                  in ? "IN" : "OUT");
+    zassert_equal(e.what, what, "Unexpected %s stream event %u", in ? "IN" : "OUT",
+                  unsigned(e.what));
+    zassert_equal(e.in, in, "Stream event of the other stream");
+    return e;
+}
+
+stream_event expect_stream_completion(bool in, std::string_view text)
+{
+    auto e = next_stream_event(stream_event::kind::COMPLETE, in);
+    zassert_true(e.current_handle, "Stream completion with another handle");
+    zassert_equal(e.result, 0, "Stream transfer failed: %d", e.result);
+    zassert_true(e.text() == text, "Unexpected stream transfer data");
+    return e;
+}
+
+stream_event expect_stream_cancelled(bool in)
+{
+    auto e = next_stream_event(stream_event::kind::COMPLETE, in);
+    zassert_true(e.current_handle, "Stream cancellation with another handle");
+    zassert_equal(e.result, CANCELLED, "Stream transfer isn't cancelled: %d", e.result);
+    return e;
+}
+
+void expect_no_stream_event(const char* when)
+{
+    sync_usb_thread();
+    stream_event e;
+    if (k_msgq_get(&stream_events, &e, K_NO_WAIT) == 0)
+    {
+        zassert_true(false, "Unexpected %s stream event %u (%d) %s", e.in ? "IN" : "OUT",
+                     unsigned(e.what), e.result, when);
+    }
+    zassert_equal(stream_function().stream_callbacks(), 0,
+                  "A streamed endpoint's transfer reached ep_callback()");
+    completion c;
+    zassert_not_equal(k_msgq_get(&completions, &c, K_NO_WAIT), 0,
+                      "Unexpected completion of the plain function %s", when);
+}
+
+/// @brief Reconfigures, so the streams start fresh: OUT armed (from its attach), IN idle.
+void stream_before()
+{
+    out_stream().reset();
+    in_stream().reset();
+    reconfigure();
+    sync_usb_thread();
+    k_msgq_purge(&stream_events);
+    k_msgq_purge(&completions);
+    k_msgq_purge(&plain_completions);
+}
+
 } // namespace
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_open_attaches_close_detaches)
+{
+    stream_before();
+    reconfigure();
+    // the close cancels the OUT stream's armed receive while it's attached, then detaches;
+    // the open attaches once the endpoint is open: the OUT stream arms from attach()
+    expect_stream_cancelled(false);
+    next_stream_event(stream_event::kind::DETACH, false);
+    next_stream_event(stream_event::kind::DETACH, true);
+    auto out = next_stream_event(stream_event::kind::ATTACH, false);
+    zassert_equal(out.alt_setting, 0);
+    next_stream_event(stream_event::kind::ATTACH, true);
+    k_msgq_purge(&completions);
+    expect_no_stream_event("after the reconfiguration");
+    zassert_equal(out_stream().handle(), stream_function().handle(0), "OUT stream handle");
+    zassert_equal(in_stream().handle(), stream_function().handle(1), "IN stream handle");
+
+    // deconfiguring detaches, without attaching again
+    deconfigure();
+    expect_stream_cancelled(false);
+    next_stream_event(stream_event::kind::DETACH, false);
+    next_stream_event(stream_event::kind::DETACH, true);
+    zassert_false(out_stream().handle().valid(), "OUT stream still has a handle");
+    k_msgq_purge(&completions);
+    zassert_equal(host_configuration(), 0, "The device is configured");
+    stream_event e;
+    zassert_not_equal(k_msgq_get(&stream_events, &e, K_NO_WAIT), 0, "Unexpected stream event");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_completions_reach_stream)
+{
+    stream_before();
+    out_stream().set_echo(&in_stream());
+    out_stream().set_rearm(true);
+    host_write("echo", STREAM_OUT);
+    auto e = expect_stream_completion(false, "echo");
+    zassert_equal(e.resubmit, 0, "Echo from the completion failed: %d", e.resubmit);
+    host_read_expect("echo", STREAM_IN);
+    expect_stream_completion(true, "echo");
+
+    // the OUT stream re-armed from its completion
+    host_write("again", STREAM_OUT);
+    expect_stream_completion(false, "again");
+    host_read_expect("again", STREAM_IN);
+    expect_stream_completion(true, "again");
+    expect_no_stream_event("after the echoes");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_rejects_direct_transfers)
+{
+    stream_before();
+    const int16_t not_permitted =
+        int16_t(usb::result(usb::result::operation_not_permitted).to_int());
+    // the OUT stream's receive is pending, the IN stream is idle: refused either way
+    zassert_equal(stream_function().receive(0), not_permitted, "Direct receive on a stream");
+    zassert_equal(stream_function().send(1, "direct"), not_permitted, "Direct send on a stream");
+    expect_no_stream_event("after the refused transfers");
+
+    // the refusals left no claim behind: the stream sends, and so does the plain endpoint
+    zassert_equal(in_stream().send("streamed"), 0, "Stream send failed");
+    zassert_equal(stream_function().send(2, "plain"), 0, "Plain send failed");
+    host_read_expect("plain", PLAIN_IN);
+    host_read_expect("streamed", STREAM_IN);
+    expect_stream_completion(true, "streamed");
+    completion c;
+    zassert_equal(k_msgq_get(&plain_completions, &c, K_MSEC(1000)), 0, "No plain completion");
+    zassert_equal(c.result, 0, "Plain transfer failed: %d", c.result);
+    zassert_true(c.text() == "plain", "Unexpected plain transfer data");
+
+    // the streamed endpoint's completion didn't touch the busy flag: the plain one sends again
+    zassert_equal(stream_function().send(2, "plain2"), 0, "Plain send failed");
+    host_read_expect("plain2", PLAIN_IN);
+    zassert_equal(k_msgq_get(&plain_completions, &c, K_MSEC(1000)), 0, "No plain completion");
+    // and the received data is still the stream's
+    host_write("still-stream", STREAM_OUT);
+    expect_stream_completion(false, "still-stream");
+    expect_no_stream_event("after the transfers");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_cancel_reaches_stream)
+{
+    stream_before();
+    // cancelled from the test thread: reported in the c2usb thread, to the attached stream,
+    // which may submit again from it
+    out_stream().set_resubmit_on_cancel(true);
+    zassert_equal(stream_function().cancel(0), 0, "Cancel failed");
+    auto e = expect_stream_cancelled(false);
+    zassert_equal(e.resubmit, 0, "Receive in the cancellation failed: %d", e.resubmit);
+    out_stream().set_resubmit_on_cancel(false);
+    expect_no_stream_event("after the cancellation");
+
+    host_write("resubmitted", STREAM_OUT);
+    expect_stream_completion(false, "resubmitted");
+
+    zassert_equal(in_stream().send("cancelled"), 0, "Stream send failed");
+    zassert_equal(stream_function().cancel(1), 0, "Cancel failed");
+    expect_stream_cancelled(true);
+    expect_no_stream_event("after the IN cancellation");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_close_refuses_resubmit)
+{
+    stream_before();
+    zassert_equal(in_stream().send("closing"), 0, "Stream send failed");
+    out_stream().set_resubmit_on_cancel(true);
+    in_stream().set_resubmit_on_cancel(true);
+    reconfigure();
+    out_stream().set_resubmit_on_cancel(false);
+    in_stream().set_resubmit_on_cancel(false);
+    // the closing endpoint's cancellations reach the stream before it's detached, and the
+    // stream can't submit on it any more
+    auto out = expect_stream_cancelled(false);
+    zassert_equal(out.resubmit, CONNECTION_RESET, "Receive in the close: %d", out.resubmit);
+    next_stream_event(stream_event::kind::DETACH, false);
+    auto in = expect_stream_cancelled(true);
+    zassert_equal(in.resubmit, CONNECTION_RESET, "Send in the close: %d", in.resubmit);
+    next_stream_event(stream_event::kind::DETACH, true);
+    next_stream_event(stream_event::kind::ATTACH, false);
+    next_stream_event(stream_event::kind::ATTACH, true);
+    k_msgq_purge(&completions);
+    expect_no_stream_event("after the reconfiguration");
+
+    host_write("reattached", STREAM_OUT);
+    expect_stream_completion(false, "reattached");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_stall_aborts_transfer_in_flight)
+{
+    stream_before();
+    // the host halts the OUT endpoint while the stream's receive is pending: the port asks the
+    // stream whether it has a transfer in flight, and aborts it
+    zassert_true(host_halt(STREAM_OUT, true), "SET_FEATURE(ENDPOINT_HALT) failed");
+    expect_stream_cancelled(false);
+    expect_no_stream_event("after the halt");
+    zassert_equal(host_halted(STREAM_OUT), 1, "Endpoint isn't reported halted");
+    zassert_true(host_halt(STREAM_OUT, false), "CLEAR_FEATURE(ENDPOINT_HALT) failed");
+    zassert_equal(out_stream().receive(), 0, "Receive after the halt failed");
+    host_write("after-halt", STREAM_OUT);
+    expect_stream_completion(false, "after-halt");
+
+    // the function halts the IN endpoint while the stream's send is pending
+    zassert_equal(in_stream().send("halted"), 0, "Stream send failed");
+    zassert_equal(stream_function().stall(1, true), 0, "Stall failed");
+    expect_stream_cancelled(true);
+    zassert_equal(host_halted(STREAM_IN), 1, "Endpoint isn't reported halted");
+    zassert_equal(stream_function().stall(1, false), 0, "Unstall failed");
+    zassert_equal(in_stream().send("unhalted"), 0, "Stream send failed");
+    host_read_expect("unhalted", STREAM_IN);
+    expect_stream_completion(true, "unhalted");
+    expect_no_stream_event("after the halts");
+}
+
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_stale_handle_after_reconfigure)
+{
+    stream_before();
+    // a stream that kept the handle of its previous attachment (e.g. a late submitter)
+    const auto old_handle = in_stream().handle();
+    reconfigure();
+    k_msgq_purge(&stream_events);
+    k_msgq_purge(&completions);
+    zassert_not_equal(in_stream().handle(), old_handle, "The handle didn't change");
+    zassert_equal(in_stream().submit_with(old_handle), CONNECTION_RESET,
+                  "Stream submit with a stale handle");
+    expect_no_stream_event("after the stale submit");
+
+    // the refusal left the stream free, and its current handle works
+    zassert_equal(in_stream().send("fresh"), 0, "Stream send failed");
+    host_read_expect("fresh", STREAM_IN);
+    expect_stream_completion(true, "fresh");
+    expect_no_stream_event("after the send");
+}
 
 ZTEST(c2usb_usb_endpoint_virtual, test_reconfigure_cancels_pending_receive)
 {
@@ -696,8 +1194,8 @@ ZTEST(c2usb_usb_endpoint_virtual, test_endpoint_calls_after_deconfigure)
     zassert_equal(sent, usb::result::connection_reset, "Send after deconfiguring: %d",
                   sent.to_int());
     auto rx = test_function().rx_data();
-    auto received = mac.ep_receive(usb::df::transfer{test_function().kept_handle(false),
-                                                     rx.data(), static_cast<uint16_t>(rx.size())});
+    auto received = mac.ep_receive(usb::df::transfer{test_function().kept_handle(false), rx.data(),
+                                                     static_cast<uint16_t>(rx.size())});
     zassert_equal(received, usb::result::connection_reset, "Receive after deconfiguring: %d",
                   received.to_int());
     // nothing to cancel, but the call must not touch released resources either
@@ -997,11 +1495,10 @@ ZTEST(c2usb_usb_endpoint_virtual, test_rejected_request_recovers)
                                         4};
     zassert_false(host_device->control_in<uint32_t>(unknown).has_data(),
                   "Unknown request accepted");
-    zassert_false(host_device->control_out({usb::direction::OUT,
-                                            usb::control::request::type::VENDOR,
-                                            usb::control::request::recipient::INTERFACE, 0x7f, 0,
-                                            0, 0}),
-                  "Unknown request accepted");
+    zassert_false(
+        host_device->control_out({usb::direction::OUT, usb::control::request::type::VENDOR,
+                                  usb::control::request::recipient::INTERFACE, 0x7f, 0, 0, 0}),
+        "Unknown request accepted");
     test_function().set_text("still-ok");
     expect_ok(run_ops({op::SEND}));
     host_read_expect("still-ok");
@@ -1013,22 +1510,21 @@ ZTEST(c2usb_usb_endpoint_virtual, test_control_out_partial_packet)
     // the data stage is shorter than a packet, and the target is that short as well:
     // nothing may be written past it
     const std::array<uint8_t, TARGET_SIZE> data{1, 2, 3, 4, 5};
-    zassert_true(host_device->control_out({usb::direction::OUT,
-                                           usb::control::request::type::VENDOR,
+    zassert_true(host_device->control_out({usb::direction::OUT, usb::control::request::type::VENDOR,
                                            usb::control::request::recipient::INTERFACE,
                                            VENDOR_WRITE_TARGET, 0, 0, TARGET_SIZE},
                                           data),
                  "Control OUT failed");
-    auto area = host_device->control_in<target_area>({usb::direction::IN,
-                                                      usb::control::request::type::VENDOR,
-                                                      usb::control::request::recipient::INTERFACE,
-                                                      VENDOR_READ_TARGET, 0, 0,
-                                                      sizeof(target_area)});
+    auto area = host_device->control_in<target_area>(
+        {usb::direction::IN, usb::control::request::type::VENDOR,
+         usb::control::request::recipient::INTERFACE, VENDOR_READ_TARGET, 0, 0,
+         sizeof(target_area)});
     zassert_true(area.exact_size(), "Control IN failed");
     zassert_mem_equal(area->data(), data.data(), data.size(), "Received data differs");
     for (size_t i = TARGET_SIZE; i < area->size(); ++i)
     {
-        zassert_equal((**area)[i], TARGET_GUARD, "Byte %u past the target overwritten", unsigned(i));
+        zassert_equal((**area)[i], TARGET_GUARD, "Byte %u past the target overwritten",
+                      unsigned(i));
     }
 }
 
@@ -1060,17 +1556,21 @@ static std::optional<large_result> write_large(uint16_t size)
         data[i] = uint8_t(i * 7 + 1);
         sum += data[i];
     }
-    const usb::control::request req{usb::direction::OUT, usb::control::request::type::VENDOR,
+    const usb::control::request req{usb::direction::OUT,
+                                    usb::control::request::type::VENDOR,
                                     usb::control::request::recipient::INTERFACE,
-                                    VENDOR_WRITE_LARGE, size, 0, size};
+                                    VENDOR_WRITE_LARGE,
+                                    size,
+                                    0,
+                                    size};
     // the helper sends sizeof(T), so the data goes through a span-sized buffer
     auto* buf = usbh_xfer_buf_alloc(host_device, size);
     zassert_not_null(buf);
     std::memcpy(buf->data, data.data(), size);
     buf->len = size;
     host_device->lock();
-    int err = usbh_req_setup(host_device, req.bmRequestType, req.bRequest, req.wValue,
-                             req.wIndex, req.wLength, buf);
+    int err = usbh_req_setup(host_device, req.bmRequestType, req.bRequest, req.wValue, req.wIndex,
+                             req.wLength, buf);
     host_device->unlock();
     usbh_xfer_buf_free(host_device, buf);
     if (err != 0)
@@ -1205,6 +1705,8 @@ static void test_before(void*)
     expect_ok(run_ops({op::UNSTALL_IN, op::UNSTALL_OUT}));
     expect_ok(run_ops({op::CANCEL_IN, op::CANCEL_OUT, op::RECEIVE}));
     k_msgq_purge(&completions);
+    // the streams were told of every reconfiguration of the previous test
+    k_msgq_purge(&stream_events);
 }
 
 static void test_teardown(void*)

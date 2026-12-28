@@ -11,9 +11,11 @@
 #include "usb/df/config.hpp"
 #include "usb/df/device.hpp"
 #include "usb/df/function.hpp"
+#include "usb/df/stream/base.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/speeds.hpp"
+#include "usb/standard/descriptors.hpp"
 #include "usb/standard/requests.hpp"
 
 namespace usb::df
@@ -208,15 +210,16 @@ bool mac::control_ep_data(direction ep_dir, const transfer& t)
                    .stalled();
 }
 
-ep_handle mac::ep_open(const config::endpoint& ep)
+ep_handle mac::ep_open(const standard::descriptor::endpoint& desc)
 {
-    if (not ep_enable(ep))
+    if (not ep_enable(desc))
     {
         return {};
     }
     // Opened last, so that a sender sees the endpoint open only when it is
-    open_flags_.test_and_set(ep.address());
-    return ep_config_to_handle(ep);
+    const auto addr = desc.address();
+    open_flags_.test_and_set(addr);
+    return ep_address_to_handle(addr);
 }
 
 result mac::ep_close(ep_handle& eph)
@@ -229,21 +232,23 @@ result mac::ep_close(ep_handle& eph)
     }
     // No new transfer can be started from here on, not even in the cancellation callbacks
     open_flags_.clear(addr);
-    // The cancellations are delivered while the handle is still valid
+    // The cancellations are delivered while the handle is still valid.
+    // A streamed endpoint's go to its stream, still attached.
     auto res = ep_disable(addr);
     eph = {};
     return res;
 }
 
-result mac::ep_transfer(const transfer& xfer, direction dir)
+result mac::ep_transfer(const transfer& xfer, [[maybe_unused]] direction dir)
 {
     auto addr = ep_handle_to_address(xfer.endpoint());
+    assert(addr.direction() == dir);
     // Claim first, then check that the endpoint is open (see ep_submit()).
     if (busy_flags_.test_and_set(addr))
     {
         return result::device_or_resource_busy;
     }
-    auto res = ep_submit(xfer, dir);
+    auto res = ep_submit(xfer, false);
     if (res != result::ok)
     {
         busy_flags_.clear(addr);
@@ -251,12 +256,11 @@ result mac::ep_transfer(const transfer& xfer, direction dir)
     return res;
 }
 
-result mac::ep_submit(const transfer& xfer, direction dir)
+result mac::ep_submit(const transfer& xfer, bool streamed)
 {
     // The checks and the enqueue must not interleave with an endpoint close or a configuration
     // change, where those run in an ISR.
     auto addr = ep_handle_to_address(xfer.endpoint());
-    assert(addr.direction() == dir);
     return in_atomic_section(
         [&]() -> result
         {
@@ -266,7 +270,13 @@ result mac::ep_submit(const transfer& xfer, direction dir)
                 // or the handle belongs to a previous configuration
                 return result::connection_reset;
             }
-            return ep_enqueue(xfer, dir);
+            if (ep_address_to_config(addr).is_stream() != streamed) [[unlikely]]
+            {
+                // a direct transfer on a streamed endpoint (its stream is its only user),
+                // or a stream's on an endpoint that isn't streamed
+                return result::operation_not_permitted;
+            }
+            return ep_enqueue(xfer);
         });
 }
 
@@ -303,18 +313,45 @@ result mac::ep_change_stall(ep_handle eph, bool stall)
 
 void mac::ep_transfer_complete(endpoint::address addr, const transfer& t)
 {
-    // End the claim before the callback, which may submit the next transfer.
-    busy_flags_.clear(addr);
     if (not ep_handle_current(t.endpoint())) [[unlikely]]
     {
         // submitted with the handle of a previous configuration, after the endpoint was closed
-        return;
+        return ep_transfer_dropped(addr);
     }
     assert(configured());
-    if (const auto& ep = ep_address_to_config(addr); ep.valid())
+    const auto& ep = ep_address_to_config(addr);
+    if (auto* const stream = ep.stream()) [[unlikely]]
+    {
+        // a stream's transfer holds no busy claim, and the stream matches it to its submission
+        return stream->complete(t);
+    }
+    // End the claim before the callback, which may submit the next transfer.
+    busy_flags_.clear(addr);
+    if (ep.valid())
     {
         ep.interface().function().ep_callback(t);
     }
+}
+
+void mac::ep_transfer_dropped(endpoint::address addr)
+{
+    // The element of the active configuration tells whether the transfer held the busy claim.
+    // For the transfer of a previous configuration that's a guess: it's wrong if the endpoint
+    // changed between streamed and direct across the configurations (a direct transfer's
+    // claim is then kept, or a stream's transfer releases a direct sender's claim).
+    if (not ep_address_to_config(addr).is_stream())
+    {
+        busy_flags_.clear(addr);
+    }
+}
+
+bool mac::ep_is_claimed(endpoint::address addr) const
+{
+    if (auto* const stream = ep_address_to_config(addr).stream()) [[unlikely]]
+    {
+        return stream->in_flight();
+    }
+    return busy_flags_.test(addr);
 }
 
 void mac::sof_trigger() const

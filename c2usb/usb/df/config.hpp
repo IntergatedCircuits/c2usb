@@ -2,7 +2,6 @@
 #pragma once
 #include <bit>
 #include <cassert>
-#include <cstring>
 #include "reference_array_view.hpp"
 #include "usb/standard/descriptors.hpp"
 #include <type_traits>
@@ -10,7 +9,11 @@
 namespace usb::df
 {
 class function;
+namespace stream
+{
+class base;
 }
+} // namespace usb::df
 
 namespace usb::df::config
 {
@@ -155,6 +158,11 @@ class alignas(std::uintptr_t) interface
 static_assert(sizeof(header) == sizeof(interface));
 
 /// @brief Stores information of an endpoint in a configuration.
+///
+///        It has two variants:
+///        - plain: The endpoint is served by the function, with direct transfers.
+///        - stream: the core and an @ref stream::base pointer.
+///          Its endpoint is served by the stream for as long as it's open, see @ref stream::base.
 class alignas(std::uintptr_t) endpoint
 {
   public:
@@ -171,8 +179,20 @@ class alignas(std::uintptr_t) endpoint
     {
         encode_core(desc);
         core_.unused = unused;
+        // NOLINTNEXTLINE(*-union-access)
         extension_.interval = desc.bInterval;
     }
+
+    /// @brief  Construct a stream endpoint config element: @p stream serves the endpoint for as
+    ///         long as it's open, see @ref stream::base.
+    /// @param  desc: the endpoint descriptor at this speed, of a bulk or an isochronous endpoint.
+    ///         Interrupt endpoints can't be streamed (there's no room for their interval).
+    ///         For an isochronous endpoint, `wMaxPacketSize` is the largest of all alternate
+    ///         settings (the stream tells each setting's own), `bInterval` must be 1 to 16,
+    ///         and the synchronization and usage types are ignored: the stream supplies them.
+    ///         For a bulk endpoint, `bInterval` is the HS bulk OUT NAK rate, which must be 0 or 1.
+    /// @param  stream: the stream that serves the endpoint, it must outlive the configuration
+    endpoint(const descriptor_type& desc, stream::base& stream);
 
     // the factories of the endpoint descriptor, so that config::endpoint::bulk() etc. keep working
     [[nodiscard]] constexpr static descriptor_type bulk(usb::endpoint::address addr, uint16_t mps,
@@ -202,8 +222,24 @@ class alignas(std::uintptr_t) endpoint
         return descriptor_type::isochronous(addr, mps, sync, usage);
     }
 
+    /// @brief  The per-alternate-setting attributes of an isochronous endpoint
+    ///         (`bmAttributes` 5:2), which a stream supplies, see @ref stream::base.
+    struct iso_attributes
+    {
+        usb::endpoint::isochronous::sync sync{usb::endpoint::isochronous::sync::NONE};
+        usb::endpoint::isochronous::usage usage{usb::endpoint::isochronous::usage::DATA};
+    };
+
     [[nodiscard]] bool valid() const { return number() != 0; }
-    [[nodiscard]] bool unused() const { return core_.unused; }
+    [[nodiscard]] bool unused() const { return not is_stream() and core_.unused; }
+    /// @return true for the stream variant, whose endpoint is served by @ref stream()
+    [[nodiscard]] bool is_stream() const { return core_.variant; }
+    /// @return the stream that serves the endpoint, nullptr for the plain variant
+    [[nodiscard]] stream::base* stream() const
+    {
+        // NOLINTNEXTLINE(*-union-access)
+        return is_stream() ? stream_ : nullptr;
+    }
     /// @return the endpoint address, as `bEndpointAddress`
     [[nodiscard]] usb::endpoint::address address() const
     {
@@ -220,14 +256,31 @@ class alignas(std::uintptr_t) endpoint
     /// @return the `bInterval` value of the descriptor
     [[nodiscard]] uint8_t interval() const
     {
-        if (type() == usb::endpoint::type::ISOCHRONOUS)
+        if (is_stream())
         {
-            return static_cast<uint8_t>(core_.iso_interval + 1);
+            // a bulk endpoint only owns the lowest bit of the field
+            const bool iso = type() == usb::endpoint::type::ISOCHRONOUS;
+            return static_cast<uint8_t>((core_.stream_interval & (iso ? 0xFU : 1U)) +
+                                        static_cast<unsigned>(iso));
         }
+        // NOLINTNEXTLINE(*-union-access)
         return extension_.interval;
     }
-    /// @return the endpoint descriptor of this endpoint
-    [[nodiscard]] descriptor_type descriptor() const;
+    /// @return the endpoint descriptor of this endpoint, with the element's own values. For a
+    ///         streamed endpoint these are the largest packet size of the alternate settings, and
+    ///         no isochronous synchronization or usage type. The descriptor of an alternate
+    ///         setting comes from @ref descriptor(uint8_t) const instead.
+    [[nodiscard]] descriptor_type descriptor() const { return descriptor(max_packet_size(), {}); }
+    /// @return the endpoint descriptor of this endpoint in @p alt_setting: a streamed endpoint
+    ///         takes the setting's values from its stream, a plain one is the same in all of them
+    [[nodiscard]] descriptor_type descriptor(uint8_t alt_setting) const;
+    /// @return the endpoint descriptor of this endpoint, with the values of an alternate setting
+    /// @param  setting_max_packet_size: the `wMaxPacketSize` of the setting (with the mult bits),
+    ///         which mustn't exceed the element's (neither in the size, nor in the mult bits)
+    /// @param  iso: the synchronization and usage types of the setting, only used for
+    ///         isochronous endpoints
+    [[nodiscard]] descriptor_type descriptor(uint16_t setting_max_packet_size,
+                                             iso_attributes iso) const;
     // only works if the interface is used through the make_config() created object
     [[nodiscard]] const config::interface& interface() const;
 
@@ -256,12 +309,13 @@ class alignas(std::uintptr_t) endpoint
         BF_BITS(uint16_t, 8, 20) max_packet_size; // packet_size and mult, as wMaxPacketSize
         BF_BITS(uint16_t, 8, 18) packet_size;
         BF_BITS(uint8_t, 19, 20) mult; // isochronous and interrupt, 0 for bulk
-        // bits 21-24: reserved, SuperSpeed bMaxBurst
-        // bits 25-29 of bulk: reserved, SuperSpeed MaxStreams
+        // stream only. isochronous: bInterval - 1, bulk: bInterval (bit 21 only, 0 or 1)
+        BF_BITS(uint8_t, 21, 24) stream_interval;
+        // bits 22-26 of bulk: reserved, SuperSpeed MaxStreams
         // bits 25-26 of isochronous: reserved, SuperSpeed Mult
-        // bit 27 of interrupt: reserved, SuperSpeed interrupt usage
-        BF_BITS(uint8_t, 27, 30) iso_interval; // isochronous: bInterval - 1
-        BF_BITS(bool, 31) variant;             // 0: plain, 1: stream
+        // bit 25 of interrupt: reserved, SuperSpeed interrupt usage
+        // bits 27-30: reserved, SuperSpeed bMaxBurst
+        BF_BITS(bool, 31) variant; // 0: plain, 1: stream
     };
     /// @brief  The 32-bit extension of the plain endpoint element.
     struct extension_word : word_type
@@ -269,15 +323,13 @@ class alignas(std::uintptr_t) endpoint
         BF_COPY_SUPERCLASS(extension_word)
         BF_BITS(uint8_t, 0, 7) interval;
         // bits 8-31: reserved, room for a SuperSpeed wBytesPerInterval override
-        // fills up to the second pointer-sized word on 64-bit targets
-        [[no_unique_address]] reserved_t<sizeof(std::uintptr_t) - 4> reserved;
     };
     static_assert(sizeof(core_word) == 4, "the endpoint core must fit in 32 bits");
-    static_assert(sizeof(extension_word) == sizeof(std::uintptr_t));
+    static_assert(sizeof(extension_word) == 4);
 
     [[nodiscard]] uint8_t number() const { return core_.number; }
 
-    /// @brief  Sets the core fields that every variant takes from the descriptor.
+    /// @brief  Sets the core fields that both variants take from the descriptor.
     void encode_core(const descriptor_type& desc)
     {
         const auto addr = desc.address();
@@ -293,16 +345,16 @@ class alignas(std::uintptr_t) endpoint
         core_.address_byte = addr;
         core_.type = ep_type;
         core_.max_packet_size = mps;
-        if (ep_type == usb::endpoint::type::ISOCHRONOUS)
-        {
-            assert((desc.bInterval >= 1) and (desc.bInterval <= 16));
-            core_.iso_interval = static_cast<uint8_t>(desc.bInterval - 1U);
-        }
     }
 
     core_word core_{};
     [[no_unique_address]] reserved_t<sizeof(std::uintptr_t) - 4> reserved_;
-    extension_word extension_{};
+    // the variant bit of the core tells which member is active
+    union
+    {
+        extension_word extension_{}; // plain
+        stream::base* stream_;       // stream
+    };
 };
 static_assert(sizeof(header) == sizeof(endpoint));
 

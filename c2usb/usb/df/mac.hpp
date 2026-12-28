@@ -12,6 +12,10 @@
 namespace usb::df
 {
 class device;
+namespace stream
+{
+class base;
+}
 class transfer;
 
 /// @brief  The mac class serves as the USB device's Media Access Controller,
@@ -32,15 +36,31 @@ class transfer;
 ///           the port disables it.
 ///         - ep_send() and ep_receive() may be called from any thread. They claim the endpoint's
 ///           busy flag first: one transfer per endpoint. Then, in the atomic section, they check
-///           that the endpoint is open and that the handle is current, and enqueue. A failure
-///           after the claim releases it. As the claim comes before the open check, and the close
-///           clears the open flag before it disables the endpoint, a sender that passed the check
-///           has its enqueue fail on the disabled endpoint, or its transfer is cancelled by the
-///           close.
+///           that the endpoint is open, that the handle is current, and that the endpoint isn't
+///           streamed, and enqueue. A failure after the claim releases it. As the claim comes
+///           before the open check, and the close clears the open flag before it disables the
+///           endpoint, a sender that passed the check has its enqueue fail on the disabled
+///           endpoint, or its transfer is cancelled by the close.
 ///         - ep_cancel() and ep_change_stall() may be called from any thread. They check the
 ///           handle's generation and call the port in the atomic section.
 ///         - The port reports a completion with ep_transfer_complete(), which releases the claim
 ///           before the function's callback, so the callback may submit the next transfer.
+///
+///         An endpoint whose config element is the stream variant is served by its @ref
+///         stream::base instead of the function, for as long as it's open:
+///         - It's opened with ep_open(), as any other, with the stream's descriptor; then the
+///           caller attaches the stream (@ref function::open_stream()). The stream may submit
+///           from attach() on, as the endpoint is open by then; nothing else can submit on it in
+///           between, as direct transfers are rejected on it, and the stream has no handle yet.
+///         - It's closed with ep_close(), as any other, which marks it closed and disables it (its
+///           cancellations reach the stream, which is still attached); then the caller detaches
+///           the stream (@ref function::close_stream()).
+///         - The stream submits through stream::base::submit(), the same checks and enqueue as the
+///           direct transfers, without the busy flag: the stream claims with its own in-flight
+///           count. The direct transfers are rejected on the endpoint.
+///         - ep_transfer_complete() hands its transfers to stream::base::complete() instead of the
+///           function's callback, and doesn't touch its busy flag. ep_cancel() and
+///           ep_change_stall() work as for any endpoint, their cancellations reach the stream.
 class mac : public message_target
 {
   public:
@@ -83,12 +103,14 @@ class mac : public message_target
     }
 
     /// @brief  Opens a data endpoint, in the USB dispatch context.
+    /// @param  desc: the endpoint's descriptor in the alternate setting that it's opened in
     /// @return The endpoint's handle, invalid if the port couldn't enable it.
-    [[nodiscard]] ep_handle ep_open(const config::endpoint& ep);
+    [[nodiscard]] ep_handle ep_open(const standard::descriptor::endpoint& desc);
 
     /// @brief  Starts sending a transfer on an IN endpoint, from any thread.
     /// @return ok if the transfer is started, device_or_resource_busy if the endpoint has one
     ///         in flight, connection_reset if the endpoint is closed or the handle stale,
+    ///         operation_not_permitted if the endpoint is streamed (its stream is its only user),
     ///         or the port's error.
     result ep_send(const transfer& xfer) { return ep_transfer(xfer, direction::IN); }
 
@@ -102,7 +124,8 @@ class mac : public message_target
 
     /// @brief  Closes a data endpoint, in the USB dispatch context. Its transfer's cancellation is
     ///         reported while the handle is still valid, then the handle is cleared. Closing it
-    ///         again (e.g. from the cancellation callback) does nothing.
+    ///         again (e.g. from the cancellation callback) does nothing. A streamed endpoint's
+    ///         cancellations are reported to its stream.
     result ep_close(ep_handle& eph);
 
     [[nodiscard]] virtual bool ep_is_stalled([[maybe_unused]] ep_handle eph) const { return false; }
@@ -219,31 +242,24 @@ class mac : public message_target
     void control_ep_status() { control_ep_end(true); }
 
     /// @brief  The port calls this in the USB dispatch context when a data endpoint's transfer
-    ///         completed or was cancelled. Releases the endpoint's claim, then calls the function's
-    ///         callback, unless the transfer was submitted with the handle of a previous
-    ///         configuration.
+    ///         completed or was cancelled. A transfer that was submitted with the handle of a
+    ///         previous configuration is dropped (see @ref ep_transfer_dropped()). Otherwise a
+    ///         streamed endpoint's transfer goes to its stream; a direct transfer releases the
+    ///         endpoint's claim, then goes to the function's callback.
     void ep_transfer_complete(endpoint::address addr, const transfer& t);
 
     /// @brief  The port calls this instead of @ref ep_transfer_complete() for a transfer whose
-    ///         completion isn't delivered: only releases the endpoint's claim.
-    void ep_transfer_dropped(endpoint::address addr) { busy_flags_.clear(addr); }
+    ///         completion isn't delivered: only releases the endpoint's claim, unless the endpoint
+    ///         is streamed in the active configuration (a stream's transfer holds no claim).
+    void ep_transfer_dropped(endpoint::address addr);
 
     /// @brief  Tells whether the endpoint is open, see @ref ep_open() and @ref ep_close().
     [[nodiscard]] bool ep_is_open(endpoint::address addr) const { return open_flags_.test(addr); }
 
     /// @brief  Tells whether the endpoint is claimed: a transfer is in flight, or a sender is
-    ///         about to enqueue one (and may still fail to).
-    [[nodiscard]] bool ep_is_claimed(endpoint::address addr) const
-    {
-        return busy_flags_.test(addr);
-    }
-    /// @brief  Checks that the endpoint is open and the handle current, and enqueues the transfer
-    ///         with the port, in the atomic section. The caller has claimed the endpoint already,
-    ///         and releases its claim if this fails.
-    /// @return connection_reset if the endpoint is closed or closing (e.g. called from its
-    ///         cancellation callback), or the handle belongs to a previous configuration;
-    ///         otherwise the port's result.
-    result ep_submit(const transfer& xfer, direction dir);
+    ///         about to enqueue one (and may still fail to). For a streamed endpoint the stream
+    ///         tells it (@ref stream::base::in_flight()), as it doesn't use the busy flag.
+    [[nodiscard]] bool ep_is_claimed(endpoint::address addr) const;
 
     /// @brief  The state that @ref begin_atomic() saves for @ref end_atomic().
     using atomic_state = uint32_t;
@@ -256,8 +272,10 @@ class mac : public message_target
     virtual void end_atomic([[maybe_unused]] atomic_state state) const {}
 
     /// @brief  Enables the data endpoint in the controller.
+    /// @param  desc: the endpoint's descriptor in the alternate setting that it's opened in
+    ///         (for a streamed endpoint, with the packet size its stream tells for the setting)
     /// @return true if the endpoint is enabled
-    [[nodiscard]] virtual bool ep_enable(const config::endpoint& ep) = 0;
+    [[nodiscard]] virtual bool ep_enable(const standard::descriptor::endpoint& desc) = 0;
 
     /// @brief  Disables the data endpoint in the controller. Its transfer's cancellation
     ///         must be reported before returning.
@@ -265,7 +283,7 @@ class mac : public message_target
 
     /// @brief  Hands the transfer to the controller, in the atomic section. The endpoint is
     ///         claimed and was found open, but the port must still fail if it's disabled since.
-    virtual result ep_enqueue(const transfer& xfer, direction dir) = 0;
+    virtual result ep_enqueue(const transfer& xfer) = 0;
 
     /// @brief  Aborts the endpoint's transfer, in the atomic section.
     virtual result ep_dequeue(endpoint::address addr) = 0;
@@ -388,6 +406,20 @@ class mac : public message_target
 
     /// @brief  Claims the endpoint for a direct transfer and submits it.
     result ep_transfer(const transfer& xfer, direction dir);
+
+    // the streams submit through stream::base::submit(), which calls ep_submit()
+    friend class stream::base;
+    /// @brief  Checks that the endpoint is open, the handle current, and the endpoint streamed
+    ///         or not as @p streamed tells, and enqueues the transfer with the port, in the atomic
+    ///         section. The caller has claimed the endpoint already (with the busy flag for a
+    ///         direct transfer, with its own in-flight count for a stream), and releases its claim
+    ///         if this fails.
+    ///         Whether the endpoint is streamed is told by its element in the active configuration.
+    /// @return connection_reset if the endpoint is closed or closing (e.g. called from its
+    ///         cancellation callback), or the handle belongs to a previous configuration;
+    ///         operation_not_permitted if the endpoint is streamed and the transfer is direct,
+    ///         or the other way round; otherwise the port's result.
+    result ep_submit(const transfer& xfer, bool streamed);
 };
 
 } // namespace usb::df

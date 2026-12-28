@@ -53,6 +53,10 @@ class function : public message_target
     {}
 
   protected:
+    /// @brief  Opens a plain endpoint, in the device's context. A streamed one (the stream
+    ///         variant of @ref config::endpoint) is opened with @ref open_stream() instead.
+    /// @param  ep: the endpoint's element in the active configuration
+    /// @return the endpoint's handle, invalid if it couldn't be opened
     ep_handle open_ep(const config::endpoint& ep);
     template <size_t T>
     void open_eps(const config::interface_endpoint_view& eps, std::array<ep_handle, T>& handles)
@@ -65,6 +69,29 @@ class function : public message_target
             eph++;
         }
     }
+    /// @brief  Opens a streamed endpoint, in the device's context, and attaches its stream, which
+    ///         serves it until it's closed with @ref close_stream(): its transfers aren't
+    ///         reported to @ref ep_callback(), and @ref send_ep() and @ref receive_ep() are
+    ///         refused on it.
+    /// @param  ep: the endpoint's stream element in the active configuration
+    /// @param  alt_setting: the alternate setting of the endpoint's interface, which the stream
+    ///         is told
+    /// @return the endpoint's handle, invalid if it couldn't be opened
+    ep_handle open_stream(const config::endpoint& ep, uint8_t alt_setting = 0);
+    /// @brief  Opens each endpoint of @p eps with @ref open_stream(), all of them streamed.
+    template <size_t T>
+    void open_streams(const config::interface_endpoint_view& eps, std::array<ep_handle, T>& handles,
+                      uint8_t alt_setting = 0)
+    {
+        assert(eps.size() <= handles.size());
+        auto eph = handles.begin();
+        for (const auto& ep : eps)
+        {
+            *eph = open_stream(ep, alt_setting);
+            eph++;
+        }
+    }
+    /// @brief  Closes a plain endpoint, see @ref mac::ep_close().
     void close_ep(ep_handle& eph);
     template <size_t T>
     void close_eps(std::array<ep_handle, T>& handles)
@@ -72,6 +99,19 @@ class function : public message_target
         for (auto& eph : handles)
         {
             close_ep(eph);
+        }
+    }
+    /// @brief  Closes a streamed endpoint, then detaches its stream, in the device's context.
+    ///         The handle is cleared first, so closing it again from the stream's cancellation
+    ///         callback does nothing, instead of detaching the stream too early.
+    void close_stream(ep_handle& eph);
+    /// @brief  Closes each handle with @ref close_stream(), all of them streamed.
+    template <size_t T>
+    void close_streams(std::array<ep_handle, T>& handles)
+    {
+        for (auto& eph : handles)
+        {
+            close_stream(eph);
         }
     }
     result send_ep(ep_handle eph, const std::span<const uint8_t>& data);
@@ -134,8 +174,12 @@ class function : public message_target
         return (istr_count_ == 0) ? 0 : istr_base_ + relative_index;
     }
 
+    /// @brief  Appends the descriptors of the interface's endpoints, as they are in an alternate
+    ///         setting. A streamed endpoint's descriptor tells its stream's values for the
+    ///         setting (see @ref stream::base), a plain one's is the same in every setting.
+    /// @return the number of endpoint descriptors appended
     [[nodiscard]] static uint8_t describe_endpoints(const config::interface& iface,
-                                                    df::buffer& buffer);
+                                                    df::buffer& buffer, uint8_t alt_setting = 0);
 
     [[nodiscard]] bool configured() const { return mac_.load() != nullptr; }
 

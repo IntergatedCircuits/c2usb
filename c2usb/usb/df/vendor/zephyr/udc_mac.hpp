@@ -185,9 +185,9 @@ class udc_mac : public df::mac
     // data endpoints
     void allocate_endpoints(config::active_endpoint_view config = {},
                             bool notify_sof = false) override;
-    [[nodiscard]] bool ep_enable(const usb::df::config::endpoint& ep) override;
+    [[nodiscard]] bool ep_enable(const usb::standard::descriptor::endpoint& desc) override;
     usb::result ep_disable(endpoint::address addr) override;
-    usb::result ep_enqueue(const usb::df::transfer& xfer, usb::direction dir) override;
+    usb::result ep_enqueue(const usb::df::transfer& xfer) override;
     usb::result ep_dequeue(endpoint::address addr) override;
     usb::result ep_halt(endpoint::address addr, bool stall) override;
     void complete_ep_transfer(::net_buf* buf, usb::df::transfer::outcome result);

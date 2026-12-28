@@ -2,6 +2,8 @@
 #include "usb/df/config.hpp"
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include "usb/df/stream/base.hpp"
 #include "usb/endpoint.hpp"
 
 using namespace usb::df;
@@ -15,23 +17,40 @@ interface_endpoint_view::reference interface_endpoint_view::operator[](size_t n)
     return *safe_ptr(n + 1);
 }
 
-endpoint::descriptor_type endpoint::descriptor() const
+endpoint::endpoint(const descriptor_type& desc, stream::base& stream)
+    : stream_(&stream)
 {
-    switch (type())
+    // the stream variant has no room for the interval of interrupt endpoints
+    assert(desc.bmAttributes.type != usb::endpoint::type::INTERRUPT);
+    encode_core(desc);
+    core_.variant = true;
+    // isochronous: 1 to 16 (0 wraps around, and fails too), bulk: 0 or 1
+    const bool iso = desc.bmAttributes.type == usb::endpoint::type::ISOCHRONOUS;
+    const unsigned interval = desc.bInterval - unsigned(iso);
+    assert(interval <= (iso ? 15U : 1U));
+    core_.stream_interval = static_cast<uint8_t>(interval);
+}
+
+endpoint::descriptor_type endpoint::descriptor(uint16_t setting_max_packet_size,
+                                               iso_attributes iso) const
+{
+    assert((static_cast<unsigned>(setting_max_packet_size) & 0x7FFU) <= packet_size());
+    assert((static_cast<unsigned>(setting_max_packet_size) >> 11U) <= additional_transactions());
+    if (type() != usb::endpoint::type::ISOCHRONOUS)
     {
-    case usb::endpoint::type::ISOCHRONOUS:
+        iso = {};
+    }
+    return {address(), setting_max_packet_size, type(), interval(), iso.sync, iso.usage};
+}
+
+endpoint::descriptor_type endpoint::descriptor(uint8_t alt_setting) const
+{
+    if (auto* const as_stream = stream()) [[unlikely]]
     {
-        auto desc = descriptor_type::isochronous(address(), max_packet_size(),
-                                                 usb::endpoint::isochronous::sync::NONE,
-                                                 usb::endpoint::isochronous::usage::DATA);
-        desc.bInterval = interval();
-        return desc;
+        return descriptor(as_stream->max_packet_size(*this, alt_setting),
+                          as_stream->iso_attributes_of(alt_setting));
     }
-    case usb::endpoint::type::INTERRUPT:
-        return descriptor_type::interrupt(address(), max_packet_size(), interval());
-    default:
-        return descriptor_type::bulk(address(), max_packet_size(), interval());
-    }
+    return descriptor();
 }
 
 const config::interface& endpoint::interface() const

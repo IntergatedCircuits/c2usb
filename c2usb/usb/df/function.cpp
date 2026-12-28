@@ -3,10 +3,12 @@
 #include <cassert>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include "usb/base.hpp"
 #include "usb/df/config.hpp"
 #include "usb/df/mac.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/stream/base.hpp"
 #include "usb/df/transfer.hpp"
 #include "usb/standard/requests.hpp"
 
@@ -138,9 +140,27 @@ void function::deinit(const config::interface& iface)
 ep_handle function::open_ep(const config::endpoint& ep)
 {
     assert(&ep.interface().function() == this);
+    assert(not ep.is_stream());
     if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and not ep.unused())
     {
-        return mac_ptr->ep_open(ep);
+        return mac_ptr->ep_open(ep.descriptor());
+    }
+    return {};
+}
+
+ep_handle function::open_stream(const config::endpoint& ep, uint8_t alt_setting)
+{
+    assert(&ep.interface().function() == this);
+    auto* const stream = ep.stream();
+    assert(stream != nullptr);
+    if (auto* mac_ptr = mac_.load(); mac_ptr != nullptr)
+    {
+        const auto eph = mac_ptr->ep_open(ep.descriptor(alt_setting));
+        if (eph.valid())
+        {
+            stream->attach(*mac_ptr, eph, alt_setting);
+        }
+        return eph;
     }
     return {};
 }
@@ -149,7 +169,24 @@ void function::close_ep(ep_handle& eph)
 {
     if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
     {
+        assert(not mac_ptr->ep_address_to_config(mac::ep_handle_to_address(eph)).is_stream());
         mac_ptr->ep_close(eph);
+    }
+}
+
+void function::close_stream(ep_handle& eph)
+{
+    if (auto* mac_ptr = mac_.load(); (mac_ptr != nullptr) and eph.valid())
+    {
+        auto closing = std::exchange(eph, {});
+        // the endpoints are closed before the configuration changes, so this is its element
+        auto* const stream =
+            mac_ptr->ep_address_to_config(mac::ep_handle_to_address(closing)).stream();
+        assert(stream != nullptr);
+        [[assume(stream != nullptr)]];
+        mac_ptr->ep_close(closing);
+        // detached once disabled, the stream gets no more completions from this opening
+        stream->detach();
     }
 }
 
@@ -200,12 +237,13 @@ bool function::suspended() const
     return true;
 }
 
-uint8_t function::describe_endpoints(const config::interface& iface, df::buffer& buffer)
+uint8_t function::describe_endpoints(const config::interface& iface, df::buffer& buffer,
+                                     uint8_t alt_setting)
 {
     uint8_t count = 0;
     for (const auto& ep : iface.endpoints())
     {
-        buffer.append(ep.descriptor());
+        buffer.append(ep.descriptor(alt_setting));
         count++;
     }
     return count;

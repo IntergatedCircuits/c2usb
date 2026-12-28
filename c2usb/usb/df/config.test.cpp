@@ -5,6 +5,7 @@
 #include <bit>
 #include <chrono>
 #include <concepts>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,9 +23,12 @@
 #include "usb/df/class/hid.hpp"
 #include "usb/df/config_factory.hpp"
 #include "usb/df/message.hpp"
+#include "usb/df/stream/base.hpp"
 #include "usb/df/vendor/microsoft/xinput.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/standard/descriptors.hpp"
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace usb::df::config
 {
@@ -92,6 +96,75 @@ bool round_trips(const ep_desc& desc, bool unused = false)
     return (desc_bytes(out) == desc_bytes(desc)) and ep.valid() and (ep.unused() == unused) and
            (ep.address() == desc.address()) and (ep.type() == desc.bmAttributes.type) and
            (ep.max_packet_size() == desc.wMaxPacketSize) and (ep.interval() == desc.bInterval);
+}
+
+/// @brief  A stream that only records its packet sizes per alternate setting, for describing.
+class dummy_stream : public usb::df::stream::base
+{
+  public:
+    constexpr dummy_stream() = default;
+
+    void attach(usb::df::mac&, usb::df::ep_handle, uint8_t) override {}
+    void detach() override {}
+    void complete(const usb::df::transfer&) override {}
+    [[nodiscard]] bool in_flight() const override { return false; }
+    // setting 0: zero bandwidth, setting n: n / 4 of the largest packet size, at most mult 1
+    [[nodiscard]] uint16_t max_packet_size(const usb::df::config::endpoint& ep,
+                                           uint8_t alt_setting) const override
+    {
+        const auto size = static_cast<unsigned>(ep.packet_size()) * alt_setting / 4U;
+        const auto mult = std::min<unsigned>(ep.additional_transactions(), alt_setting / 4U);
+        return static_cast<uint16_t>(size | (mult << 11U));
+    }
+    [[nodiscard]] iso_attributes iso_attributes_of(uint8_t alt_setting) const override
+    {
+        if (alt_setting == 0)
+        {
+            return {};
+        }
+        return {.sync = usb::endpoint::isochronous::sync::ASYNCHRONOUS,
+                .usage = usb::endpoint::isochronous::usage::DATA};
+    }
+};
+
+/// @brief  A stream with the default per-setting values.
+class plain_values_stream : public usb::df::stream::base
+{
+  public:
+    constexpr plain_values_stream() = default;
+
+    void attach(usb::df::mac&, usb::df::ep_handle, uint8_t) override {}
+    void detach() override {}
+    void complete(const usb::df::transfer&) override {}
+    [[nodiscard]] bool in_flight() const override { return false; }
+};
+
+/// @brief  Like @ref round_trips, for an isochronous endpoint, which is always streamed.
+bool iso_round_trips(const ep_desc& desc)
+{
+    static plain_values_stream stream{};
+    const usb::df::config::endpoint ep{desc, stream};
+    const auto out = ep.descriptor();
+    return (desc_bytes(out) == desc_bytes(desc)) and ep.valid() and ep.is_stream() and
+           (ep.address() == desc.address()) and (ep.type() == desc.bmAttributes.type) and
+           (ep.max_packet_size() == desc.wMaxPacketSize) and (ep.interval() == desc.bInterval);
+}
+
+/// @brief  Tells whether the callable aborts (fails an assertion), in a child process.
+template <typename F>
+bool aborts(F&& f)
+{
+    const pid_t pid = fork();
+    if (pid == 0)
+    {
+        // the child's assertion message isn't part of the test output
+        close(STDERR_FILENO);
+        std::forward<F>(f)();
+        _exit(0);
+    }
+    int status{};
+    waitpid(pid, &status, 0);
+    return WIFSIGNALED(status) and (WTERMSIG(status) == SIGABRT);
 }
 
 } // namespace
@@ -554,15 +627,14 @@ SUITE(usb_df_config)
         // isochronous: full speed, high speed with mult, every bInterval
         for (uint8_t interval = 1; interval <= 16; interval++)
         {
-            CHECK(round_trips(iso_ep(0x01, 1023, interval)));
-            CHECK(round_trips(iso_ep(0x81, 1024 | (2U << 11U), interval)));
-            CHECK(round_trips(iso_ep(0x8f, 0, interval)));
+            CHECK(iso_round_trips(iso_ep(0x01, 1023, interval)));
+            CHECK(iso_round_trips(iso_ep(0x81, 1024 | (2U << 11U), interval)));
+            CHECK(iso_round_trips(iso_ep(0x8f, 0, interval)));
         }
-        CHECK(round_trips(iso_ep(0x85, 1024 | (1U << 11U), 4)));
+        CHECK(iso_round_trips(iso_ep(0x85, 1024 | (1U << 11U), 4)));
         // the unused flag
         CHECK(round_trips(ep_desc::interrupt(address(0x8f), 10, 128), true));
         CHECK(round_trips(ep_desc::bulk(address(0x01), 64), true));
-        CHECK(round_trips(iso_ep(0x01, 1023, 1), true));
 
         {
             const config::endpoint ep{ep_desc::bulk(address(0x02), 512, 1)};
@@ -572,11 +644,183 @@ SUITE(usb_df_config)
             CHECK(ep.address().number() == 2);
         }
         {
-            const config::endpoint ep{iso_ep(0x83, 1024 | (2U << 11U), 4)};
+            static plain_values_stream stream{};
+            const config::endpoint ep{iso_ep(0x83, 1024 | (2U << 11U), 4), stream};
             CHECK(ep.packet_size() == 1024);
             CHECK(ep.additional_transactions() == 2);
             CHECK(ep.interval() == 4);
             CHECK(ep.address().direction() == usb::direction::IN);
         }
+    };
+
+    TEST_CASE("stream endpoint element packing")
+    {
+        using usb::endpoint::address;
+        static dummy_stream stream{};
+
+        // bulk OUT with a NAK rate
+        {
+            const auto desc = ep_desc::bulk(address(0x02), 512, 1);
+            const config::endpoint ep{desc, stream};
+            CHECK(ep.valid());
+            CHECK(ep.is_stream());
+            CHECK(!ep.unused());
+            CHECK(ep.stream() == &stream);
+            CHECK(ep.address() == address(0x02));
+            CHECK((ep.type() == usb::endpoint::type::BULK));
+            CHECK(ep.packet_size() == 512);
+            CHECK(ep.max_packet_size() == 512);
+            CHECK(ep.interval() == 1);
+            auto expected = desc;
+            CHECK(desc_bytes(ep.descriptor()) == desc_bytes(expected));
+            // a bulk endpoint's stream packet size applies, its iso attributes don't
+            CHECK(desc_bytes(ep.descriptor(4)) == desc_bytes(expected));
+            expected.wMaxPacketSize = 256;
+            CHECK(desc_bytes(ep.descriptor(2)) == desc_bytes(expected));
+        }
+        // bulk IN, full speed
+        {
+            const auto desc = ep_desc::bulk(address(0x81), 64);
+            const config::endpoint ep{desc, stream};
+            CHECK(ep.is_stream());
+            CHECK(desc_bytes(ep.descriptor()) == desc_bytes(desc));
+            static plain_values_stream plain_values{};
+            const config::endpoint ep2{desc, plain_values};
+            CHECK(desc_bytes(ep2.descriptor(3)) == desc_bytes(desc));
+        }
+        // isochronous: the element holds the largest packet size and the interval; the stream
+        // supplies each setting's packet size and attributes, which the element ignores
+        {
+            auto desc = ep_desc::isochronous(address(0x83), 1024 | (2U << 11U),
+                                             usb::endpoint::isochronous::sync::ADAPTIVE,
+                                             usb::endpoint::isochronous::usage::DATA);
+            desc.bInterval = 4;
+            const config::endpoint ep{desc, stream};
+            CHECK(ep.is_stream());
+            CHECK((ep.type() == usb::endpoint::type::ISOCHRONOUS));
+            CHECK(ep.packet_size() == 1024);
+            CHECK(ep.additional_transactions() == 2);
+            CHECK(ep.interval() == 4);
+            CHECK(desc_bytes(ep.descriptor()) == desc_bytes(iso_ep(0x83, 1024 | (2U << 11U), 4)));
+
+            auto setting0 = iso_ep(0x83, 0, 4);
+            CHECK(desc_bytes(ep.descriptor(0)) == desc_bytes(setting0));
+            auto setting2 = ep_desc::isochronous(address(0x83), 512,
+                                                 usb::endpoint::isochronous::sync::ASYNCHRONOUS,
+                                                 usb::endpoint::isochronous::usage::DATA);
+            setting2.bInterval = 4;
+            CHECK(desc_bytes(ep.descriptor(2)) == desc_bytes(setting2));
+            auto setting4 = setting2;
+            setting4.wMaxPacketSize = 1024 | (1U << 11U);
+            CHECK(desc_bytes(ep.descriptor(4)) == desc_bytes(setting4));
+        }
+
+        {
+            const config::endpoint plain{ep_desc::bulk(address(0x05), 64)};
+            CHECK(!plain.is_stream());
+            CHECK(plain.stream() == nullptr);
+            CHECK(desc_bytes(plain.descriptor(3)) == desc_bytes(ep_desc::bulk(address(0x05), 64)));
+        }
+
+#ifndef NDEBUG
+        // interrupt endpoints can't be streamed
+        CHECK(aborts(
+            []
+            {
+                const config::endpoint ep{ep_desc::interrupt(address(0x81), 8, 1), stream};
+                std::ignore = ep;
+            }));
+        CHECK(!aborts(
+            []
+            {
+                const config::endpoint ep{ep_desc::bulk(address(0x81), 8), stream};
+                std::ignore = ep;
+            }));
+        // the NAK rate of a streamed bulk endpoint is 0 or 1
+        CHECK(aborts(
+            []
+            {
+                const config::endpoint ep{ep_desc::bulk(address(0x01), 512, 2), stream};
+                std::ignore = ep;
+            }));
+#endif
+    };
+
+    TEST_CASE("views of mixed plain and stream endpoints")
+    {
+        static dummy_function f0{};
+        static dummy_function f1{};
+        static dummy_stream s_out{};
+        static dummy_stream s_in{};
+        using usb::endpoint::address;
+
+        const auto if0 = interface(f0, 0, 2);
+        const auto if1 = interface(f1, 1);
+        const auto cfg = make_config(
+            header(power::bus(100)),
+            to_elements({element(if0), element(endpoint(ep_desc::bulk(address(0x01), 64), s_out)),
+                         element(endpoint(bulk_ep(0x81))),
+                         element(endpoint(iso_ep(0x82, 1023, 1), s_in)),
+                         element(endpoint(ep_desc::interrupt(address(0x83), 8, 1), true))}),
+            to_elements({element(if1), element(endpoint(bulk_ep(0x02), s_out)),
+                         element(endpoint(bulk_ep(0x84)))}));
+        const auto cfg_view = view(cfg);
+
+        CHECK(cfg_view.interfaces().count() == 2);
+        CHECK(cfg_view.endpoints().count() == 6);
+        CHECK(cfg_view.active_endpoints().count() == 5);
+        CHECK(cfg_view.endpoints().count([](const endpoint& ep) { return ep.is_stream(); }) == 3);
+        size_t reversed = 0;
+        for (const auto& ep : cfg_view.endpoints().reverse())
+        {
+            std::ignore = ep;
+            reversed++;
+        }
+        CHECK(reversed == 6);
+
+        const auto& iface0 = cfg_view.interfaces()[0];
+        const auto& iface1 = cfg_view.interfaces()[1];
+        CHECK(&iface0.function() == &f0);
+        CHECK(&iface1.function() == &f1);
+        CHECK(iface0.endpoints().count() == 4);
+        CHECK(iface1.endpoints().count() == 2);
+        CHECK(iface0.endpoints()[0].is_stream());
+        CHECK(iface0.endpoints()[0].stream() == &s_out);
+        CHECK(!iface0.endpoints()[1].is_stream());
+        CHECK(iface0.endpoints()[2].stream() == &s_in);
+        CHECK(iface0.endpoints()[3].unused());
+        CHECK(iface1.endpoints()[0].stream() == &s_out);
+
+        // the address lookup and the interface lookup find stream elements
+        for (const uint8_t addr : std::initializer_list<uint8_t>{0x01, 0x81, 0x82, 0x83})
+        {
+            const auto& ep = cfg_view.endpoints().at(address(addr));
+            CHECK(ep.valid());
+            CHECK(ep.address() == address(addr));
+            CHECK(&ep.interface() == &iface0);
+        }
+        for (const uint8_t addr : std::initializer_list<uint8_t>{0x02, 0x84})
+        {
+            const auto& ep = cfg_view.endpoints().at(address(addr));
+            CHECK(ep.valid());
+            CHECK(&ep.interface() == &iface1);
+        }
+        CHECK(cfg_view.endpoints().at(address(0x82)).is_stream());
+        CHECK(!cfg_view.endpoints().at(address(0x84)).is_stream());
+        CHECK(!cfg_view.endpoints().at(address(0x85)).valid());
+        const auto& ep02 = cfg_view.endpoints().at(address(0x02));
+        CHECK(cfg_view.endpoints()[cfg_view.endpoints().indexof(ep02)].is_stream());
+
+        // the active endpoints are the ones the MAC allocates
+        size_t active_streams = 0;
+        for (const auto& ep : cfg_view.active_endpoints())
+        {
+            CHECK(ep.address() != address(0x83));
+            if (ep.is_stream())
+            {
+                active_streams++;
+            }
+        }
+        CHECK(active_streams == 3);
     };
 };

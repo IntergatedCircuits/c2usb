@@ -43,6 +43,8 @@ if(CONFIG_C2USB_DF)
             usb/df/stream/bulk.cpp
             usb/df/stream/bulk_in.cpp
             usb/df/stream/bulk_out.cpp
+            usb/df/stream/iso.cpp
+            usb/df/vendor/iso_loopback.cpp
             usb/standard/descriptors.cpp
     )
 endif()

@@ -14,8 +14,12 @@ target_sources(${PROJECT_NAME}-test
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/function.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/mac.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/stream/bulk.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/stream/iso.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/stream/iso_feedback.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/df/vendor/iso_loopback.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/speeds.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/standard/descriptor_set.test.cpp
+        ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/standard/descriptors.test.cpp
         ${PROJECT_SOURCE_DIR}/${PROJECT_NAME}/usb/version.test.cpp
 )
 target_include_directories(${PROJECT_NAME}-test

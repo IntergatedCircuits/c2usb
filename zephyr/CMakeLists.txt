@@ -23,6 +23,9 @@ if(CONFIG_C2USB)
 
     zephyr_include_directories(${CMAKE_CURRENT_LIST_DIR})
 
+    # the toolchain's guard isn't thread-safe anyway, and links exception handling at -O2
+    zephyr_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>)
+
     include(${CMAKE_CURRENT_LIST_DIR}/../cmake/clang_tidy.cmake)
     c2usb_clang_tidy(c2usb)
 

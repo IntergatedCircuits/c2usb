@@ -19,6 +19,7 @@ static const uint8_t caps_led = 0;
 
 auto& input_msgq()
 {
+    // TODO: the first call can race between the input thread and main
     static message_queue_instance<input_event, 2> msgq;
     return msgq;
 }

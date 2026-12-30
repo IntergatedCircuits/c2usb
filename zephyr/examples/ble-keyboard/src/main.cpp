@@ -61,6 +61,7 @@ static auto advertise(void)
 
 auto& pairing_msgq()
 {
+    // TODO: the first call can race between the Bluetooth and shell threads
     static zephyr::message_queue_instance<::bt_conn*, CONFIG_BT_MAX_CONN> msgq;
     return msgq;
 }
@@ -243,6 +244,7 @@ static auto& hog_service()
 
 auto& input_msgq()
 {
+    // TODO: the first call can race between the input thread and main
     static zephyr::message_queue_instance<input_event, 2> msgq;
     return msgq;
 }

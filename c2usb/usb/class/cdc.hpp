@@ -5,6 +5,10 @@
 #include "usb/version.hpp"
 #include <bitfilled.hpp>
 
+// vendor headers (e.g. STM32 CMSIS) may define this as a peripheral instance macro
+#pragma push_macro("USB")
+#undef USB
+
 namespace usb::cdc
 {
 constexpr version SPEC_VERSION{"1.10"};
@@ -596,3 +600,5 @@ struct network_control : public descriptor<network_control>
 };
 } // namespace descriptor
 } // namespace usb::cdc
+
+#pragma pop_macro("USB")

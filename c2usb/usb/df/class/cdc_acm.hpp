@@ -2,6 +2,10 @@
 #pragma once
 #include "usb/df/class/cdc.hpp"
 
+// vendor headers (e.g. STM32 CMSIS) may define this as a peripheral instance macro
+#pragma push_macro("USB")
+#undef USB
+
 namespace usb::df::cdc::acm
 {
 constexpr usb::class_info class_info()
@@ -98,3 +102,5 @@ class function : public cdc::function
 };
 
 } // namespace usb::df::cdc::acm
+
+#pragma pop_macro("USB")

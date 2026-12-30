@@ -5,6 +5,10 @@
 #include "usb/class/cdc_ncm_ntb.hpp"
 #include "usb/df/class/cdc.hpp"
 
+// vendor headers (e.g. STM32 CMSIS) may define this as a peripheral instance macro
+#pragma push_macro("USB")
+#undef USB
+
 namespace usb::df::cdc::ncm
 {
 class function;
@@ -235,3 +239,5 @@ constexpr usb::class_info data_class_info()
 }
 
 } // namespace usb::df::cdc::ncm
+
+#pragma pop_macro("USB")

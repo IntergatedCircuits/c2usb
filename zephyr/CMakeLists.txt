@@ -20,6 +20,7 @@ if(CONFIG_C2USB)
     add_subdirectory(../c2usb/i2c/vendor/stm32 c2usb/i2c/vendor/stm32)
     add_subdirectory(drivers/usb/udc_vbus)
     add_subdirectory(drivers/hal_nxp)
+    zephyr_sources_ifdef(CONFIG_ATOMIC_OPERATIONS_C drivers/atomics.c)
 
     zephyr_include_directories(${CMAKE_CURRENT_LIST_DIR})
 

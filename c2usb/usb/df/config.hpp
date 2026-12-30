@@ -555,11 +555,12 @@ class endpoint_view_base : public view_base<endpoint, VALID_TEST, true>
 
     [[nodiscard]] reference at(usb::endpoint::address addr) const
     {
-        for (auto& ep : *this)
+        auto* ep = safe_ptr(1);
+        for (size_t count = size(); count > 0; --count, ++ep)
         {
-            if (ep.address() == addr)
+            if ((ep->address() == addr) and VALID_TEST(*ep))
             {
-                return ep;
+                return *ep;
             }
         }
         return *reinterpret_cast<pointer>(&footer());

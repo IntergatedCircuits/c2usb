@@ -959,17 +959,10 @@ ZTEST(c2usb_usb_endpoint_virtual, test_stream_completions_reach_stream)
     expect_no_stream_event("after the echoes");
 }
 
-ZTEST(c2usb_usb_endpoint_virtual, test_stream_rejects_direct_transfers)
+ZTEST(c2usb_usb_endpoint_virtual, test_stream_and_direct_transfers)
 {
     stream_before();
-    const int16_t not_permitted =
-        int16_t(usb::result(usb::result::operation_not_permitted).to_int());
-    // the OUT stream's receive is pending, the IN stream is idle: refused either way
-    zassert_equal(stream_function().receive(0), not_permitted, "Direct receive on a stream");
-    zassert_equal(stream_function().send(1, "direct"), not_permitted, "Direct send on a stream");
-    expect_no_stream_event("after the refused transfers");
-
-    // the refusals left no claim behind: the stream sends, and so does the plain endpoint
+    // the stream sends on its endpoint, and the function on its plain one
     zassert_equal(in_stream().send("streamed"), 0, "Stream send failed");
     zassert_equal(stream_function().send(2, "plain"), 0, "Plain send failed");
     host_read_expect("plain", PLAIN_IN);

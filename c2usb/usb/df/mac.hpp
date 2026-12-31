@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include "usb/df/config.hpp"
 #include "usb/df/ep_flags.hpp"
@@ -36,11 +37,11 @@ class transfer;
 ///           the port disables it.
 ///         - ep_send() and ep_receive() may be called from any thread. They claim the endpoint's
 ///           busy flag first: one transfer per endpoint. Then, in the atomic section, they check
-///           that the endpoint is open, that the handle is current, and that the endpoint isn't
-///           streamed, and enqueue. A failure after the claim releases it. As the claim comes
-///           before the open check, and the close clears the open flag before it disables the
-///           endpoint, a sender that passed the check has its enqueue fail on the disabled
-///           endpoint, or its transfer is cancelled by the close.
+///           that the endpoint is open and that the handle is current (and assert that the
+///           endpoint isn't streamed), and enqueue. A failure after the claim releases it. As the
+///           claim comes before the open check, and the close clears the open flag before it
+///           disables the endpoint, a sender that passed the check has its enqueue fail on the
+///           disabled endpoint, or its transfer is cancelled by the close.
 ///         - ep_cancel() and ep_change_stall() may be called from any thread. They check the
 ///           handle's generation and call the port in the atomic section.
 ///         - The port reports a completion with ep_transfer_complete(), which releases the claim
@@ -105,14 +106,14 @@ class mac : public message_target
 
     /// @brief  Opens a data endpoint, in the USB dispatch context.
     /// @param  desc: the endpoint's descriptor in the alternate setting that it's opened in
+    ///         An isochronous endpoint must be streamed, an interrupt endpoint must not be.
     /// @return The endpoint's handle, invalid if the port couldn't enable it.
     [[nodiscard]] ep_handle ep_open(const standard::descriptor::endpoint& desc);
 
     /// @brief  Starts sending a transfer on an IN endpoint, from any thread.
     /// @return ok if the transfer is started, device_or_resource_busy if the endpoint has one
     ///         in flight, connection_reset if the endpoint is closed or the handle stale,
-    ///         operation_not_permitted if the endpoint is streamed (its stream is its only user),
-    ///         or the port's error.
+    ///         or the port's error. The endpoint must not be streamed: its stream is its only user.
     result ep_send(const transfer& xfer) { return ep_transfer(xfer, direction::IN); }
 
     /// @brief  Starts receiving a transfer on an OUT endpoint, from any thread.
@@ -130,7 +131,7 @@ class mac : public message_target
     result ep_close(ep_handle& eph);
 
     [[nodiscard]] virtual bool ep_is_stalled([[maybe_unused]] ep_handle eph) const { return false; }
-    /// @brief  Sets or clears the endpoint's halt, from any thread.
+    /// @brief  Sets or clears the endpoint's halt, from any thread. Not for isochronous endpoints.
     /// @return connection_reset if the handle is stale, otherwise the port's result.
     result ep_change_stall(ep_handle eph, bool stall);
 
@@ -195,6 +196,9 @@ class mac : public message_target
         return false;
     }
 
+    /// @brief  Tells whether the endpoint is open, see @ref ep_open() and @ref ep_close().
+    [[nodiscard]] bool ep_is_open(endpoint::address addr) const { return open_flags_.test(addr); }
+
   protected:
     [[nodiscard]] control::request& request() { return ctrl_msg_.request_; }
     [[nodiscard]] const control::request& request() const { return ctrl_msg_.request_; }
@@ -255,9 +259,6 @@ class mac : public message_target
     /// @param  t: the transfer, with its data pointer and the handle it was submitted with
     void ep_transfer_dropped(endpoint::address addr, const transfer& t);
 
-    /// @brief  Tells whether the endpoint is open, see @ref ep_open() and @ref ep_close().
-    [[nodiscard]] bool ep_is_open(endpoint::address addr) const { return open_flags_.test(addr); }
-
     /// @brief  Tells whether the endpoint is claimed: a transfer is in flight, or a sender is
     ///         about to enqueue one (and may still fail to). For a streamed endpoint the stream
     ///         tells it (@ref stream::base::in_flight()), as it doesn't use the busy flag.
@@ -311,7 +312,10 @@ class mac : public message_target
 
     void bus_reset();
 
-    void sof_trigger() const;
+    /// @brief  Calls the functions that requested it, in the USB dispatch context. A port may
+    ///         merge several SOFs into one call.
+    /// @param  ticks: the port's count of all SOFs, taken in its ISR
+    void sof_trigger(uint32_t ticks = 0) const;
 
     void set_power_state(power::state new_state);
 
@@ -411,17 +415,33 @@ class mac : public message_target
 
     // the streams submit through stream::base::submit(), which calls ep_submit()
     friend class stream::base;
-    /// @brief  Checks that the endpoint is open, the handle current, and the endpoint streamed
-    ///         or not as @p streamed tells, and enqueues the transfer with the port, in the atomic
-    ///         section. The caller has claimed the endpoint already (with the busy flag for a
-    ///         direct transfer, with its own in-flight count for a stream), and releases its claim
-    ///         if this fails.
-    ///         Whether the endpoint is streamed is told by its element in the active configuration.
+    /// @brief  Checks that the endpoint is open and the handle current, asserts that the endpoint
+    ///         is streamed or not as @p streamed tells (by its element in the active
+    ///         configuration), and enqueues the transfer with the port, in the atomic section.
+    ///         The caller has claimed the endpoint already (with the busy flag for a direct
+    ///         transfer, with its own in-flight count for a stream), and releases its claim if this
+    ///         fails.
     /// @return connection_reset if the endpoint is closed or closing (e.g. called from its
     ///         cancellation callback), or the handle belongs to a previous configuration;
-    ///         operation_not_permitted if the endpoint is streamed and the transfer is direct,
-    ///         or the other way round; otherwise the port's result.
+    ///         otherwise the port's result.
     result ep_submit(const transfer& xfer, bool streamed);
+    /// @brief  The same as @ref ep_submit(), without the atomic section: only for the USB dispatch
+    ///         context, which the section keeps out, or inside a section.
+    /// @note   Defined here to be inlined, as the next transfer of a stream is submitted with it:
+    ///         an OUT endpoint refuses the host's packets until then.
+    result ep_submit_dispatched(const transfer& xfer, [[maybe_unused]] bool streamed)
+    {
+        const auto addr = ep_handle_to_address(xfer.endpoint());
+        if (not open_flags_.test(addr) or not ep_handle_current(xfer.endpoint())) [[unlikely]]
+        {
+            // the endpoint is closed or closing (e.g. called from its cancellation callback),
+            // or the handle belongs to a previous configuration
+            return result::connection_reset;
+        }
+        assert((ep_address_to_config(addr).is_stream() == streamed) and
+               "a streamed endpoint's stream is its only user, a plain one can't have any");
+        return ep_enqueue(xfer);
+    }
 };
 
 } // namespace usb::df

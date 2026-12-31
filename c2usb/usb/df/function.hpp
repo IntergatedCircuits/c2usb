@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <atomic>
+#include <cstdint>
 #include "usb/df/config.hpp"
 #include "usb/df/message.hpp"
 #include "usb/df/transfer.hpp"
@@ -48,7 +49,14 @@ class function : public message_target
     {}
 
     virtual void ep_callback([[maybe_unused]] const transfer& xfer) {}
-    virtual void sof_callback([[maybe_unused]] const config::interface& iface) {}
+    /// @brief  Called on SOF in the USB dispatch context, while configured, if the interface has
+    ///         sof_notify() set. A port may merge several SOFs into one call.
+    /// @param  iface: the interface that requested the notification
+    /// @param  ticks: wrapping count of all SOFs, the difference tells the number of merged ones.
+    ///         It is never reset, so only differences mean anything.
+    virtual void sof_callback([[maybe_unused]] const config::interface& iface,
+                              [[maybe_unused]] uint32_t ticks)
+    {}
 
     /// @brief  Get the MS OS 2.0 subset descriptor for this function.
     /// @param  iface: the function's primary interface as stored in the config.
@@ -121,6 +129,8 @@ class function : public message_target
             close_stream(eph);
         }
     }
+    /// @brief  Forwards a @ref sof_callback() to the interface's streams whose endpoint is open.
+    void forward_sof(const config::interface& iface, uint32_t ticks) const;
     result send_ep(ep_handle eph, const std::span<const uint8_t>& data);
     result receive_ep(ep_handle eph, const std::span<uint8_t>& data);
     /// @brief  Changes the endpoint's HALT state. Stalling cancels the pending transfer, which
@@ -157,6 +167,7 @@ class function : public message_target
         CLEARED,
     };
     /// @brief  Handles the standard endpoint requests, and rejects any other, so it always replies.
+    ///         The halt requests of isochronous endpoints are rejected.
     ///         The MAC must reset the endpoint's data toggle when the halt is cleared.
     /// @return the HALT change that was applied, e.g. to resume a stream once the halt is cleared
     halt_change handle_std_ep_request(message& msg, ep_handle eph);

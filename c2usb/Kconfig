@@ -4,3 +4,10 @@ rsource "i2c/Kconfig"
 
 config C2USB_DF
     bool "C2USB Device Framework"
+
+config C2USB_SOF
+    bool "Start-of-frame notifications"
+    depends on C2USB_DF
+    help
+      Deliver SOF notifications to the functions that request them.
+      Interrupts at 1 ms intervals, 125 us at high speed.

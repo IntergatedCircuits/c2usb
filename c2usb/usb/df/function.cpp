@@ -10,6 +10,7 @@
 #include "usb/df/message.hpp"
 #include "usb/df/stream/base.hpp"
 #include "usb/df/transfer.hpp"
+#include "usb/endpoint.hpp"
 #include "usb/standard/requests.hpp"
 
 namespace usb::df
@@ -105,7 +106,10 @@ function::halt_change function::handle_std_ep_request(message& msg, ep_handle ep
     case CLEAR_FEATURE:
     {
         const bool halt = msg.request() == SET_FEATURE;
-        if ((msg.request().wValue == feature::HALT) and (stall_ep(eph, halt) == result::ok))
+        const auto& ep = mac_.load()->ep_address_to_config(mac::ep_handle_to_address(eph));
+        // isochronous endpoints have no handshake, so no halt either
+        if ((msg.request().wValue == feature::HALT) and
+            (ep.type() != endpoint::type::ISOCHRONOUS) and (stall_ep(eph, halt) == result::ok))
         {
             msg.confirm();
             return halt ? halt_change::SET : halt_change::CLEARED;
@@ -244,6 +248,23 @@ bool function::suspended() const
         return mac_ptr->power_state() == power::state::L2_SUSPEND;
     }
     return true;
+}
+
+void function::forward_sof(const config::interface& iface, uint32_t ticks) const
+{
+    const auto* const mac_ptr = mac_.load();
+    if (mac_ptr == nullptr)
+    {
+        return;
+    }
+    for (const auto& ep : iface.endpoints())
+    {
+        if (auto* const stream = ep.stream();
+            (stream != nullptr) and mac_ptr->ep_is_open(ep.address()))
+        {
+            stream->sof_callback(ticks);
+        }
+    }
 }
 
 uint8_t function::describe_endpoints(const config::interface& iface, df::buffer& buffer,

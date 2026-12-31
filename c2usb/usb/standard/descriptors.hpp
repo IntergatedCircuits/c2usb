@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <cassert>
 #include "usb/control.hpp"
 #include "usb/endpoint.hpp"
 #include "usb/version.hpp"
@@ -178,6 +179,19 @@ struct endpoint_attributes_impl<std::endian::big>
     usb::endpoint::type type : 2 = {};
 };
 
+/// @brief  Sets the fields by name, as the member order depends on the endianness.
+template <std::endian E = std::endian::native>
+[[nodiscard]] constexpr endpoint_attributes_impl<E>
+make_endpoint_attributes(usb::endpoint::type type, usb::endpoint::isochronous::sync sync,
+                         usb::endpoint::isochronous::usage usage)
+{
+    endpoint_attributes_impl<E> attributes{};
+    attributes.type = type;
+    attributes.iso_sync = sync;
+    attributes.iso_usage = usage;
+    return attributes;
+}
+
 struct endpoint : public usb::descriptor<endpoint>
 {
     constexpr static auto TYPE_CODE = standard::descriptor::type::ENDPOINT;
@@ -193,16 +207,16 @@ struct endpoint : public usb::descriptor<endpoint>
     /// Maximum Packet Size this endpoint is capable of sending or receiving
     le_uint16_t wMaxPacketSize;
 
-    /// Interval for polling endpoint data transfers. Value in frame counts.
-    /// Ignored for Bulk & Control Endpoints. Isochronous must equal 1
-    /// and field may range from 1 to 255 for interrupt endpoints.
+    /// Interval for polling endpoint data transfers.
+    /// Isochronous, and HS interrupt: 2^(bInterval-1) (micro)frames, 1 to 16.
+    /// LS / FS interrupt: frame count, 1 to 255. HS bulk OUT: maximum NAK rate.
     uint8_t bInterval{};
 
     [[nodiscard]] constexpr usb::endpoint::address address() const { return bEndpointAddress; }
 
-    [[nodiscard]] auto type() const { return bmAttributes.type; }
-    [[nodiscard]] auto synchronization() const { return bmAttributes.iso_sync; }
-    [[nodiscard]] auto usage() const { return bmAttributes.iso_usage; }
+    [[nodiscard]] constexpr auto type() const { return bmAttributes.type; }
+    [[nodiscard]] constexpr auto synchronization() const { return bmAttributes.iso_sync; }
+    [[nodiscard]] constexpr auto usage() const { return bmAttributes.iso_usage; }
     [[nodiscard]] constexpr uint16_t max_packet_size() const { return wMaxPacketSize; }
     [[nodiscard]] constexpr uint8_t interval() const { return bInterval; }
 
@@ -231,11 +245,28 @@ struct endpoint : public usb::descriptor<endpoint>
                 usb::endpoint::type::INTERRUPT, interval};
     }
 
+    /// @param  interval: the service interval is 2^(interval-1) frames (FS) or microframes (HS),
+    ///         1 to 16, see @ref usb::endpoint::interval::from_microframes
+    /// @param  additional_transactions: 0 to 2 more packets per microframe, only for HS.
+    ///         The packet size must be 513 to 1024 with 1, 683 to 1024 with 2 (USB 2.0 table 9-14).
     [[nodiscard]] constexpr static endpoint isochronous(usb::endpoint::address addr, uint16_t mps,
                                                         usb::endpoint::isochronous::sync sync,
-                                                        usb::endpoint::isochronous::usage usage)
+                                                        usb::endpoint::isochronous::usage usage,
+                                                        uint8_t interval = 1,
+                                                        uint8_t additional_transactions = 0)
     {
-        return {addr, mps, usb::endpoint::type::ISOCHRONOUS, 1, sync, usage};
+        assert((1 <= interval) and (interval <= 16));
+        assert(additional_transactions <= 2);
+        // this also rejects an mps that already has mult bits
+        assert((additional_transactions == 0) or
+               ((mps >= (additional_transactions == 1 ? 513 : 683)) and (mps <= 1024)));
+        return {
+            addr,
+            static_cast<uint16_t>(mps | (static_cast<unsigned>(additional_transactions) << 11U)),
+            usb::endpoint::type::ISOCHRONOUS,
+            interval,
+            sync,
+            usage};
     }
 
     /// @brief  Any type of data endpoint, from the raw values of the fields.
@@ -244,11 +275,7 @@ struct endpoint : public usb::descriptor<endpoint>
         usb::endpoint::isochronous::sync sync = usb::endpoint::isochronous::sync::NONE,
         usb::endpoint::isochronous::usage usage = usb::endpoint::isochronous::usage::DATA)
         : bEndpointAddress(addr),
-          bmAttributes{
-              .type = t,
-              .iso_sync = sync,
-              .iso_usage = usage,
-          },
+          bmAttributes(make_endpoint_attributes(t, sync, usage)),
           wMaxPacketSize(mps),
           bInterval(interval)
     {}

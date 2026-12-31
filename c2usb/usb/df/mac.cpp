@@ -212,6 +212,10 @@ bool mac::control_ep_data(direction ep_dir, const transfer& t)
 
 ep_handle mac::ep_open(const standard::descriptor::endpoint& desc)
 {
+    assert((desc.type() != (ep_address_to_config(desc.address()).is_stream()
+                                ? endpoint::type::INTERRUPT
+                                : endpoint::type::ISOCHRONOUS)) and
+           "isochronous endpoints must be streamed, interrupt endpoints can't be");
     if (not ep_enable(desc))
     {
         return {};
@@ -260,24 +264,7 @@ result mac::ep_submit(const transfer& xfer, bool streamed)
 {
     // The checks and the enqueue must not interleave with an endpoint close or a configuration
     // change, where those run in an ISR.
-    auto addr = ep_handle_to_address(xfer.endpoint());
-    return in_atomic_section(
-        [&]() -> result
-        {
-            if (not open_flags_.test(addr) or not ep_handle_current(xfer.endpoint()))
-            {
-                // the endpoint is closed or closing (e.g. called from its cancellation callback),
-                // or the handle belongs to a previous configuration
-                return result::connection_reset;
-            }
-            if (ep_address_to_config(addr).is_stream() != streamed) [[unlikely]]
-            {
-                // a direct transfer on a streamed endpoint (its stream is its only user),
-                // or a stream's on an endpoint that isn't streamed
-                return result::operation_not_permitted;
-            }
-            return ep_enqueue(xfer);
-        });
+    return in_atomic_section([&]() -> result { return ep_submit_dispatched(xfer, streamed); });
 }
 
 result mac::ep_cancel(ep_handle eph)
@@ -307,7 +294,10 @@ result mac::ep_change_stall(ep_handle eph, bool stall)
                 // the handle belongs to a previous configuration, its endpoint may be reopened
                 return result::connection_reset;
             }
-            return ep_halt(ep_handle_to_address(eph), stall);
+            const auto addr = ep_handle_to_address(eph);
+            assert((ep_address_to_config(addr).type() != endpoint::type::ISOCHRONOUS) and
+                   "isochronous endpoints can't be halted");
+            return ep_halt(addr, stall);
         });
 }
 
@@ -361,7 +351,7 @@ bool mac::ep_is_claimed(endpoint::address addr) const
     return busy_flags_.test(addr);
 }
 
-void mac::sof_trigger() const
+void mac::sof_trigger(uint32_t ticks) const
 {
     // it is only correct to deliver SOF notifications if the device is configured and the function
     // has requested them, however this call is no-op if not configured
@@ -371,7 +361,7 @@ void mac::sof_trigger() const
     {
         if (iface.sof_notify())
         {
-            iface.function().sof_callback(iface);
+            iface.function().sof_callback(iface, ticks);
         }
     }
 }

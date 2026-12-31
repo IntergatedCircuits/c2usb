@@ -700,6 +700,21 @@ SUITE(usb_df_config)
             CHECK(desc_bytes(ep.descriptor(4)) == desc_bytes(setting4));
         }
 
+        // the interval and the additional transactions of the descriptor helper
+        for (uint8_t additional = 0; additional <= 2; additional++)
+        {
+            static plain_values_stream plain_values{};
+            const auto desc = config::endpoint::isochronous(
+                address(0x83), 1024, usb::endpoint::isochronous::sync::NONE,
+                usb::endpoint::isochronous::usage::DATA, 4, additional);
+            const config::endpoint ep{desc, plain_values};
+            CHECK(ep.packet_size() == 1024);
+            CHECK(ep.additional_transactions() == additional);
+            CHECK(ep.interval() == 4);
+            CHECK(desc_bytes(ep.descriptor()) == desc_bytes(desc));
+            CHECK(desc_bytes(ep.descriptor(1)) == desc_bytes(desc));
+        }
+
         {
             const config::endpoint plain{ep_desc::bulk(address(0x05), 64)};
             CHECK(!plain.is_stream());

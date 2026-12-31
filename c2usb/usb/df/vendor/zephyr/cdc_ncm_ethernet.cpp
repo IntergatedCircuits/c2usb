@@ -141,6 +141,7 @@ void cdc_ncm_ethernet::state_change([[maybe_unused]] cdc::ncm::function& functio
     // magic_enum names are null-terminated
     // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     LOG_DBG("USB interface %s", magic_enum::enum_name(new_state).data());
+    ::atomic_set(&tx_stalled_, 0);
     events_handle().set(NEW_STATE_FLAG);
     if (new_state == cdc::ncm::state::DISABLED)
     {
@@ -193,7 +194,7 @@ void cdc_ncm_ethernet::perform_work()
     // indicate connection state to network stack
     auto state = function->get_state();
     bool connected = state == cdc::ncm::state::CONNECTED;
-    if (connected)
+    if (connected and (::atomic_get(&tx_stalled_) == 0))
     {
         ::net_if_carrier_on(netif_);
     }
@@ -257,6 +258,15 @@ void cdc_ncm_ethernet::data_received([[maybe_unused]] cdc::ncm::function& functi
     work_handle().reschedule(*work_queue_, 0ms);
 }
 
+void cdc_ncm_ethernet::clear_tx_stall()
+{
+    if ((::atomic_get(&tx_stalled_) != 0) and (::atomic_set(&tx_stalled_, 0) != 0))
+    {
+        LOG_INF("Host is reading again");
+        work_handle().reschedule(*work_queue_, 0ms);
+    }
+}
+
 int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
 {
     auto& self = by_device(dev);
@@ -266,6 +276,11 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
         return -ENETDOWN;
     }
     auto& function = *self.function_;
+    static constexpr auto tx_timeout =
+        CONFIG_C2USB_CDC_NCM_ETHERNET_TX_TIMEOUT_MS > 0
+            ? ::zephyr::tick_timer::duration(::zephyr::to_ticks(
+                  std::chrono::milliseconds(CONFIG_C2USB_CDC_NCM_ETHERNET_TX_TIMEOUT_MS)))
+            : ::zephyr::forever;
 
     const auto length = ::net_pkt_get_len(packet);
     std::span<uint8_t> datagram;
@@ -273,6 +288,11 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
     c2usb::result result = function.allocate_datagram(length, datagram);
     while (result == std::errc::resource_unavailable_try_again)
     {
+        if (::atomic_get(&self.tx_stalled_) != 0)
+        {
+            // queued before the carrier turned off
+            return -ENETDOWN;
+        }
         // announced and cleared before trying again, so what happens after that isn't missed
         ::atomic_set(&self.sender_waiting_, 1);
         self.events_handle().clear(TX_DONE_FLAG | NEW_STATE_FLAG);
@@ -282,7 +302,23 @@ int cdc_ncm_ethernet::driver_send(const ::device* dev, ::net_pkt* packet)
             break;
         }
         // block until TX completes, or host disables the function
-        self.events_handle().wait_any(TX_DONE_FLAG | NEW_STATE_FLAG);
+        if (self.events_handle().wait_any_for(TX_DONE_FLAG | NEW_STATE_FLAG, tx_timeout) != 0)
+        {
+            continue;
+        }
+        // set before the last try, so a completion either gives it space, or clears this
+        ::atomic_set(&self.tx_stalled_, 1);
+        result = function.allocate_datagram(length, datagram);
+        if (result != std::errc::resource_unavailable_try_again)
+        {
+            self.clear_tx_stall();
+            break;
+        }
+        ::atomic_set(&self.sender_waiting_, 0);
+        LOG_WRN("Host isn't reading, turning the carrier off");
+        // the completion of the pending transfer turns it on again
+        self.work_handle().reschedule(*self.work_queue_, 0ms);
+        return -ENETDOWN;
     }
     if (::atomic_get(&self.sender_waiting_) != 0)
     {
@@ -326,6 +362,7 @@ void cdc_ncm_ethernet::tx_buffer_available([[maybe_unused]] cdc::ncm::function& 
     {
         events_handle().set(TX_DONE_FLAG);
     }
+    clear_tx_stall();
 }
 
 void cdc_ncm_ethernet::transfer_retry_needed([[maybe_unused]] cdc::ncm::function& function)

@@ -1258,6 +1258,89 @@ ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_carrier_follows_link_state)
     zassert_true(wait_for_carrier(false), "Disabling the interface didn't turn the carrier off");
 }
 
+/// Fills both IN NTBs, then sends one more datagram, while the host doesn't read.
+void stall_tx(std::span<const uint8_t> frame_a, std::span<const uint8_t> frame_b)
+{
+    constexpr auto TX_TIMEOUT =
+        std::chrono::milliseconds(CONFIG_C2USB_CDC_NCM_ETHERNET_TX_TIMEOUT_MS);
+
+    zassert_equal(driver_send_frame(frame_a), 0, "Failed to queue datagram A");
+    zassert_equal(driver_send_frame(frame_b), 0, "Failed to queue datagram B");
+    zassert_true(net_if_is_carrier_ok(ncm_netif), "The carrier is off before the time limit");
+
+    auto start = tick_timer::now();
+    zassert_equal(driver_send_frame(frame_a), -ENETDOWN, "The send didn't time out");
+    zassert_true(tick_timer::now() - start >= TX_TIMEOUT, "The send gave up too early");
+    zassert_true(wait_for_carrier(false), "The stalled host didn't turn the carrier off");
+    zassert_equal(ncm_function->get_state(), usb::df::cdc::ncm::state::CONNECTED,
+                  "The stalled host disconnected the USB side");
+
+    start = tick_timer::now();
+    zassert_equal(driver_send_frame(frame_a), -ENETDOWN, "A send was accepted while stalled");
+    zassert_true(tick_timer::now() - start < TX_TIMEOUT / 2, "A send waited while stalled");
+}
+
+/// When the host stops reading, the carrier is off until it reads again.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_stalled_host_turns_carrier_off)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    zassert_true(wait_for_carrier(true), "The connection didn't turn the carrier on");
+    int socket_fd = bind_udp_socket(SECONDARY_LOCAL_IP);
+
+    // only one fits an NTB
+    auto frame_a = make_device_udp_frame<250>(0xa1);
+    auto frame_b = make_device_udp_frame<250>(0xb2);
+    auto frame_c = make_device_udp_frame<250>(0xc3);
+    stall_tx(frame_a, frame_b);
+
+    // the host sending doesn't mean that it's reading
+    std::array<uint8_t, 12> payload{};
+    zassert_true(peer.queue_datagram(
+                     make_udp_frame(payload, HOST_IP, SECONDARY_LOCAL_IP, 7500, TEST_UDP_PORT)),
+                 "Failed to queue the OUT datagram");
+    zassert_equal(peer.transmit(), 0, "Failed to transmit the OUT datagram");
+    std::array<uint8_t, 16> received_payload{};
+    zassert_equal(receive_udp(socket_fd, received_payload, 2s), payload.size(),
+                  "The OUT datagram was lost while stalled");
+    zassert_false(wait_for_carrier(true, 50ms), "A received datagram turned the carrier on");
+
+    std::array<std::span<const uint8_t>, 4> datagrams{};
+    size_t datagram_count{};
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive datagram A");
+    zassert_true(std::ranges::equal(datagrams[0], frame_a), "Datagram A was corrupted");
+    zassert_true(wait_for_carrier(true), "The host reading didn't turn the carrier on");
+
+    zassert_equal(driver_send_frame(frame_c), 0, "Failed to queue datagram C");
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive datagram B");
+    zassert_true(std::ranges::equal(datagrams[0], frame_b), "Datagram B was corrupted");
+    zassert_equal(peer.receive(datagrams, datagram_count, 2s), 0, "Failed to receive datagram C");
+    zassert_true(std::ranges::equal(datagrams[0], frame_c), "Datagram C was corrupted");
+}
+
+/// The stall ends with the connection that it happened in.
+ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_reconnect_after_stall_turns_carrier_on)
+{
+    ncm_host_peer peer{host_device};
+    activate_data_interface(512);
+    connect_network(peer);
+    zassert_true(wait_for_carrier(true), "The connection didn't turn the carrier on");
+    auto frame = make_device_udp_frame<250>(0xa1);
+    stall_tx(frame, frame);
+
+    set_alt_setting(DATA_INTERFACE, 0);
+    set_alt_setting(DATA_INTERFACE, 1);
+    std::array<uint8_t, sizeof(usb::cdc::notification::speed_change) +
+                            sizeof(usb::cdc::notification::header)>
+        notification{};
+    size_t transferred{};
+    zassert_equal(peer.receive_notification(notification, transferred), 0,
+                  "Failed to receive NCM reconnect notification");
+    zassert_true(wait_for_carrier(true), "The reconnection didn't turn the carrier on");
+    zassert_equal(driver_send_frame(frame), 0, "Failed to send after the reconnection");
+}
+
 /// Datagrams pending in either direction are kept through a suspend.
 ZTEST(c2usb_usb_cdc_ncm_virtual, test_ncm_suspend_resume_keeps_pending_data)
 {

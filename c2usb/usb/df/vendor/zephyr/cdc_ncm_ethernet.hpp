@@ -111,6 +111,7 @@ class cdc_ncm_ethernet final : private cdc::ncm::network_interface, private ::c2
         self.perform_work();
     }
     void perform_work();
+    void clear_tx_stall();
 #if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
     static void flush(c2usb_cdc_ncm_ethernet_driver_data* data);
 #endif

@@ -29,6 +29,19 @@ config C2USB_CDC_NCM_ETHERNET_TX_HOLD_STACK_SIZE
     depends on C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
     default 1024
 
+config C2USB_CDC_NCM_ETHERNET_TX_TIMEOUT_MS
+    int "Longest time to wait for the host to read, before the carrier is turned off [ms]"
+    default 1000
+    range 0 60000
+    help
+        A send waits while all buffers are full. If the host doesn't read any of them for
+        this long, the packet is dropped and the interface's carrier is turned off, so
+        the network stack drops the next ones at once. The carrier is turned on again when
+        the host reads. The USB side stays connected, and the full buffers are kept.
+        The network stack closes the interface's TCP connections when the carrier turns off,
+        so this shall be longer than the pauses that the host may make.
+        0 waits without a limit.
+
 module = C2USB_CDC_NCM_ETHERNET
 module-str = c2usb CDC NCM Ethernet adapter
 source "subsys/logging/Kconfig.template.log_config"

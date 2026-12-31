@@ -30,6 +30,7 @@ struct c2usb_cdc_ncm_ethernet
     struct k_work_q* work_queue_;
     struct k_event events_;
     atomic_t sender_waiting_;
+    atomic_t tx_stalled_;
 #if CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS > 0
     struct k_work idle_flush_;
     struct k_work_delayable timed_flush_;

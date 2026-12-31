@@ -72,8 +72,12 @@ c2usb::result ncm_netif::allocate_datagram(cdc::ncm::function& function, size_t 
     {
         // wait for the TX buffer to become available, or for a state change
         // (the signal may be an earlier one, that this thread didn't need to wait for)
-        signaled = this_thread::wait_signal_for(
-            timeout > 0ms ? tick_timer::duration(duration_until(deadline)) : freertos::forever);
+        tick_timer::duration wait_time{freertos::forever};
+        if (timeout > 0ms)
+        {
+            wait_time = duration_until(deadline);
+        }
+        signaled = this_thread::wait_signal_for(wait_time);
         if (not signaled)
         {
             // set before the last try, so a completion either gives it space, or clears this
@@ -163,7 +167,7 @@ void ncm_netif::worker()
         const auto wait_time =
             retry_time ? std::min(timeout, tick_timer::duration(duration_until(*retry_time)))
                        : timeout;
-        if (this_thread::wait_notification_for(wait_time, &received_flags, 0, ~0))
+        if (this_thread::wait_notification_for(wait_time, &received_flags, 0, ~0U))
         {
             event_flags |= received_flags;
         }

@@ -31,6 +31,12 @@ target_link_libraries(${PROJECT_NAME}-test
 )
 add_test(NAME ${PROJECT_NAME}-test COMMAND ${PROJECT_NAME}-test)
 
+# FreeRTOS's POSIX port
+option(C2USB_LWIP_TEST "c2usb: test the lwIP adapter, fetches FreeRTOS and lwIP" ${UNIX})
+if(C2USB_LWIP_TEST)
+    add_subdirectory(lwip)
+endif()
+
 # https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html
 # https://embeddedartistry.com/blog/2023/09/20/leveraging-your-toolchain-to-improve-security/
 target_link_options(${PROJECT_NAME}

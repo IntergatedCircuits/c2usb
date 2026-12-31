@@ -83,7 +83,9 @@ void app_thread(void*)
 
     static lwip::ncm_netif ncm_netif{netif_mac, freertos::thread::get_current()};
 
-    static cdc::ncm::ntb_buffer<2048> ncm_buffers;
+    constexpr size_t in_ntb_size = supported_speeds.includes(usb::speed::HIGH) ? 8192 : 2048;
+    constexpr size_t out_ntb_size = 2048;
+    static cdc::ncm::ntb_buffer<in_ntb_size, out_ntb_size> ncm_buffers;
     static cdc::ncm::function ncm_function{ncm_mac, ncm_netif, ncm_buffers};
 
     ip4_addr_t address;

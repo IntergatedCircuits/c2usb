@@ -50,7 +50,18 @@ int main()
 {
     hwinfo_get_device_id(serial_number.data(), serial_number.size());
 
-    static usb::df::cdc::ncm::ntb_buffer<2048> ncm_buffers;
+    // Sized for throughput. A larger IN NTB carries more datagrams per transfer: on the nRF54LM20
+    // at high speed, 8 KB instead of 2 KB gives 27-30 % more TCP and large UDP throughput to
+    // the host. The tradeoffs:
+    // - RAM: there are two NTBs per direction, so this costs 12 KB more
+    // - latency: 1 KB TCP round trips are about 4 % longer
+    // Use 2048 if these matter more. Full speed only devices do so, as the gain is only
+    // measured at high speed.
+    constexpr size_t in_ntb_size =
+        usb::df::zephyr::udc_mac::supported_speeds().includes(usb::speed::HIGH) ? 8192 : 2048;
+    // the host fills the OUT NTBs, a larger size hasn't been measured
+    constexpr size_t out_ntb_size = 2048;
+    static usb::df::cdc::ncm::ntb_buffer<in_ntb_size, out_ntb_size> ncm_buffers;
 
     auto* ncm_function =
         usb::df::zephyr::cdc_ncm_ethernet::construct<DT_NODE_FULL_NAME(DT_NODELABEL(cdc_ncm_eth0))>(

@@ -15,13 +15,13 @@ manifest:
 
     - name: zephyrrtos-mcpp
       url: https://github.com/IntergatedCircuits/zephyrrtos-mcpp
-      revision: 3a791ae80bd032e2a543729dd6f421bd8e3c4c10
+      revision: e747f6a69cbc5552cf4e9d1243071912cb3db1e9
       groups: [zephyr]
       path: modules/lib/zephyrrtos-mcpp
 
     - name: freertos-mcpp
       url: https://github.com/IntergatedCircuits/freertos-mcpp
-      revision: v0.1.0
+      revision: v0.2.0
       clone-depth: 1
       groups: [freertos]
       path: modules/lib/freertos-mcpp

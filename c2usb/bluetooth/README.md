@@ -28,6 +28,18 @@ allows any number of services to be used with different report maps and feature 
 Each BLE connection that interacts with the service will get a separate HID application session
 created for it - allowing parallel operation with multiple hosts.
 
+The service is configured with these [Kconfig](Kconfig) options:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `CONFIG_C2USB_HOGP` | `n` | Enable the HID over GATT service, needs `CONFIG_BT` |
+| `CONFIG_C2USB_HID_BOOT_PROTOCOL` | `n` | Boot Keyboard and Mouse support, shared with the USB HID class |
+| `CONFIG_C2USB_HOGP_SCI` | `n` | Shorter Connection Intervals support, needs `CONFIG_BT_SHORTER_CONNECTION_INTERVALS` |
+| `CONFIG_C2USB_HOGP_MAX_CONN_INTERVAL_GROUPS` | 1 | Maximum number of connection interval groups (0 to 41), with SCI enabled |
+| `CONFIG_C2USB_HOGP_LOG_LEVEL_*` | | Log level |
+
+The other services below are header-only, and have no c2usb options.
+
 ## Device Information Service
 
 The Device Information Service (DIS) support is implemented,

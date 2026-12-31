@@ -28,6 +28,71 @@ are specified in the configuration. Functions access this information
 to generate their configuration descriptor set, and to open the endpoints.
 Opened endpoints are manipulated through their opaque handles instead of their address.
 
+## Endpoint communication
+
+A function exchanges data with the host in three ways. *Message* and *stream* are named after
+the two pipe types of the USB specification: messages have a structure defined by USB,
+while the data of streams has none. In USB terms raw transfers use stream pipes as well,
+but here the function manages each transfer by itself.
+
+| Mode | Endpoints | Unit of data | Buffers | Used by |
+|------|-----------|--------------|---------|---------|
+| Message | control (endpoint 0) | request with optional data, and its reply | the `mac`'s control buffer | all functions, `device`, vendor extensions |
+| Raw transfer | interrupt, bulk | one transfer | provided with each transfer | HID reports, CDC notifications |
+| Stream | bulk, isochronous | bytes or frames, queued | owned by the stream | CDC-ACM and CDC-NCM data |
+
+Interrupt endpoints can only use raw transfers, and isochronous ones can only be streamed.
+Currently there are only stream implementations for bulk endpoints.
+
+### Messages: control transfers
+
+The `device` passes the class and vendor requests addressed to an interface to its function's
+`control_request()`, and all requests addressed to an endpoint to `handle_control_request()`.
+The function has to reply to the `message` before returning:
+- `send_buffer()`, `send_value()` or `send_data()` replies to an IN request with data.
+- `confirm()` accepts, `reject()` stalls the request. A request without a reply is rejected.
+
+The data of an OUT request is already received when the function is called, see `message::data()`.
+To act only after the transfer has ended (e.g. to reboot), register with `notify_completion()`,
+and override `control_complete()`.
+
+### Raw endpoint transfers
+
+The function opens the endpoint with `open_ep()`, and starts each transfer with `send_ep()` or
+`receive_ep()`, from any thread. The result arrives in `ep_callback()`, whether the transfer
+has succeeded or was cancelled, and the next transfer can be started from there.
+
+- Each endpoint has one transfer at a time, starting another one fails with `device_or_resource_busy`.
+- The buffer belongs to the transfer until the callback, even after `cancel_ep()`.
+- Zero length packets aren't added automatically.
+
+This suits data that comes in self-contained units, with no need for queueing.
+
+### Streams
+
+A stream (`usb::df::stream::base`) is the only user of its endpoint. It owns the buffers,
+and submits the next transfer directly from the completion of the previous one,
+so the endpoint is kept busy without involving the function. Bulk streams divide their memory
+into 1 to 4 slots, so one can be filled or read while another one is transferred:
+
+- `stream::bulk_in` sends. The producer writes in place with `begin_write()` and `end_write()`,
+  or copies with `write()`. Data is collected in a slot while the previous one is being sent,
+  and zero length packets are added when needed. The subclass defines the layout of the slots:
+  `stream::byte_in` is a plain byte stream, while CDC-NCM builds a transfer block in each.
+- `stream::bulk_out` receives into its free slots. The consumer reads in place with `front()` and
+  `consume()`, or copies with `read()`. When all slots are full, the host has to wait.
+
+One producer or consumer may use a stream, from any thread. The `on_space()` and `on_data()` hooks
+tell when to continue. To use a stream:
+
+1. Bind it to its endpoint in the configuration: `config::endpoint(descriptor, stream)`.
+2. Open the endpoint with `open_stream()`, then call the stream's `start()`.
+3. Close it with `close_stream()`.
+
+Raw transfers are refused on a streamed endpoint, and `ep_callback()` isn't called for it.
+Streams don't retry after a failure by themselves: `on_retry_needed()` tells the owner to call
+`resume()` a little later.
+
 ## Configurations
 
 The `usb::df::config` namespace contains the functionality necessary for creating
@@ -94,8 +159,8 @@ a reference list of configurations, and use `device`'s `set_configs_for_speed()`
 
 Due to the highly flexible arrangement of device functionality, string descriptor indexing
 gets complicated. String owning components (`function`s, `vendor::extension`s) must indicate the number
-of owned strings, and the `device` assigns string indeces when a configuration is provided
-by allowing each to reserve their own indeces in this order: `function`, `vendor::extension`, configuration,
+of owned strings, and the `device` assigns string indices when a configuration is provided
+by allowing each to reserve their own indices in this order: `function`, `vendor::extension`, configuration,
 `device` level strings.
 
 ## Vendor extensions

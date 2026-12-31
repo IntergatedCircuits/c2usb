@@ -23,7 +23,7 @@ namespace usb::df::stream
 ///         @ref start() and @ref stop() run in the USB dispatch context.
 ///         One transfer is in flight at most: whoever takes the token in the word submits.
 ///         A transfer that isn't reported by the endpoint's close keeps the token and its buffer
-///         until it's reported, or until the next configuration. See docs/bulk-stream.md.
+///         until it's reported, or until the next configuration.
 class bulk : public base
 {
   public:

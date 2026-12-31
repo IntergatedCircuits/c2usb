@@ -25,6 +25,72 @@ which selects the SDK version and the modules to fetch:
 Pick the nRF Connect SDK (ncs) for Bluetooth LE applications on Nordic chips,
 and upstream Zephyr for everything else. The examples below show which SDKs they work with.
 
+## Features
+
+`CONFIG_C2USB=y` enables the library, and sets C++20 as the default language standard.
+The rest is opt-in, by enabling the options of the features that the application uses.
+The tables list the main options, see the linked Kconfig files for all of them.
+Most components also have their own `CONFIG_<component>_LOG_LEVEL_*` options.
+
+### USB device
+
+The USB device framework (`CONFIG_C2USB_DF`) is selected by either MAC driver below. It includes
+the HID, CDC-ACM, CDC-NCM and DFU classes, and the Microsoft OS, XInput and WebUSB extensions,
+which have no options of their own: the application uses them from code.
+
+| Option | Feature |
+|--------|---------|
+| [`CONFIG_C2USB_UDC_MAC`][kconfig-zephyr] | Run on Zephyr's UDC drivers: the default choice for USB applications |
+| [`CONFIG_C2USB_MCUX_MAC`](drivers/hal_nxp/README.md) | Run on NXP's MCUX controller driver instead, without a Zephyr UDC driver (K2x, K6x, MCXN236) |
+| [`CONFIG_C2USB_UDC_VBUS`](drivers/usb/udc_vbus/README.md) | Detect VBUS with a GPIO, if the UDC driver can't. Enabled by default when the `zephyr_udc0` node has `vbus-gpios` |
+| [`CONFIG_C2USB_SOF`][kconfig-common] | Deliver start-of-frame notifications to the functions that request them |
+
+With `CONFIG_C2USB_UDC_MAC`:
+
+| Option | Default | Setting |
+|--------|---------|---------|
+| `CONFIG_C2USB_UDC_MAC_INITIAL_POWER_OFF` | `y` on Nordic | Only connect to the bus once the UDC driver reports VBUS |
+| `CONFIG_C2USB_UDC_MAC_THREAD_STACK_SIZE` | 1024 | Stack size of the USB device thread |
+
+### Shell and MCUmgr over USB serial port
+
+| Option | Feature |
+|--------|---------|
+| [`CONFIG_C2USB_SHELL_BACKEND`][kconfig-shell] | Zephyr shell on a CDC-ACM function |
+| [`CONFIG_C2USB_SHELL_MCUMGR_TRANSPORT`][kconfig-shell] | MCUmgr SMP commands on the same port as the shell |
+| [`CONFIG_C2USB_MCUMGR_SMP_CONSOLE`][kconfig-smp] | MCUmgr SMP on a dedicated CDC-ACM function |
+
+The buffer sizes, the SMP MTUs, the function names and the shell prompt are configurable.
+The buffers are larger by default when the UDC driver supports high speed.
+
+### Networking over USB
+
+[`CONFIG_C2USB_CDC_NCM_ETHERNET`][kconfig-ncm] provides a CDC-NCM function as a Zephyr Ethernet interface,
+for a [`c2usb,cdc-ncm-ethernet`](dts/bindings/ethernet/c2usb,cdc-ncm-ethernet.yaml) devicetree node.
+
+| Option | Default | Setting |
+|--------|---------|---------|
+| `CONFIG_C2USB_CDC_NCM_ETHERNET_TX_HOLD_MS` | 2 | Longest time to hold back packets, to send several in one transfer when the CPU is busy. 0 sends each at once, and saves a thread |
+| `CONFIG_C2USB_CDC_NCM_ETHERNET_TX_TIMEOUT_MS` | 1000 | Turn the carrier off if the host doesn't read for this long. 0 waits without a limit |
+| `CONFIG_C2USB_CDC_NCM_ETHERNET_PROMISC_MODE` | `n` | Promiscuous mode support |
+
+### HID over other transports
+
+The same [HID application](../c2usb/hid/README.md) can be used over USB, I2C and Bluetooth LE.
+See [Bluetooth support](../c2usb/bluetooth/README.md) for the latter.
+
+| Option | Feature |
+|--------|---------|
+| [`CONFIG_C2USB_HID_BOOT_PROTOCOL`](../c2usb/hid/Kconfig) | Boot protocol support for keyboards and mice, over USB and Bluetooth LE |
+| [`CONFIG_C2USB_I2C_HID`](../c2usb/i2c/Kconfig) | HID over I2C device |
+| [`CONFIG_C2USB_I2C_STM32`](../c2usb/i2c/vendor/stm32/README.md) | STM32 I2C target driver with DMA. Enabled by default when the devicetree has a node for it |
+
+[kconfig-common]: ../c2usb/Kconfig
+[kconfig-zephyr]: ../c2usb/usb/df/vendor/zephyr/Kconfig
+[kconfig-shell]: ../c2usb/usb/df/vendor/zephyr/Kconfig.shell
+[kconfig-smp]: ../c2usb/usb/df/vendor/zephyr/Kconfig.smp_console
+[kconfig-ncm]: ../c2usb/usb/df/vendor/zephyr/Kconfig.cdc_ncm
+
 ## Examples
 
 ### usb-keyboard
@@ -75,8 +141,8 @@ This clones c2usb, then fetches Zephyr and all required modules next to it:
 ```shell
 west init -m https://github.com/IntergatedCircuits/c2usb c2usb-workspace -mf west4zephyr.yml
 cd c2usb-workspace
-# fetch all dependencies, then apply c2usb's patches to them (always run these together)
-west update && west patch
+# fetch all dependencies
+west update
 ```
 
 ### 2. Build an example
@@ -122,7 +188,7 @@ The same workspace can be switched to the other SDK by changing its manifest fil
 
 ```shell
 west config manifest.file west4nrfsdk.yml
-west update && west patch
+west update
 ```
 
 Both SDKs check out Zephyr and its modules at the same paths, so `west update` replaces them,

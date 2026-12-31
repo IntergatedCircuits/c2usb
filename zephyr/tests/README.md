@@ -6,6 +6,7 @@ west twister -c -T usb/device_virtual -p native_sim/native/64 -v
 west twister -c -T usb/cdc_ncm_virtual -p native_sim/native/64 -v
 west twister -c -T usb/endpoint_virtual -p native_sim/native/64 -v
 west twister -c -T usb/power_virtual -p native_sim/native/64 -v
+west twister -c -T usb/udc_vbus -p native_sim/native/64 -v
 west twister -c -T bluetooth/battery_service -p native_sim/native/64 -v
 ```
 
@@ -18,10 +19,10 @@ west twister -c -T usb/cdc_ncm_virtual -p native_sim/native/64 \
 	-O build/coverage_ncm --coverage --coverage-basedir ../../../c2usb \
 	--gcov-tool "$(gcc -print-prog-name=gcov)"
 # run a HTTP server to view the output HTML
-python3 -m http.server 8000 --directory ./build/coverage-ncm/coverage/
+python3 -m http.server 8000 --directory ./build/coverage_ncm/coverage/
 ```
 
-Twister writes the HTML report to `build/coverage_ncm/coverage/index.html` and raw coverage data to `build/coverage_ncm/coverage.json`. Use a `gcov` binary matching the host GCC version; this workspace uses GCC 14 and `/usr/bin/gcov-14`. Explicit `--gcov-tool` also avoids a Twister exception in this checkout when `ZEPHYR_TOOLCHAIN_VARIANT` is unset.
+Twister writes the HTML report to `build/coverage_ncm/coverage/index.html` and raw coverage data to `build/coverage_ncm/coverage.json`. The `gcov` binary must match the host GCC version, which the `--gcov-tool` argument above ensures. It also avoids a Twister exception when `ZEPHYR_TOOLCHAIN_VARIANT` is unset.
 
 ## Hardware tests
 

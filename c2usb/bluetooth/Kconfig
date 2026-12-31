@@ -16,7 +16,7 @@ if C2USB_HOGP_SCI
 
 config C2USB_HOGP_MAX_CONN_INTERVAL_GROUPS
     int "Maximum number of connection interval groups"
-    default 4
+    default 1
     range 0 41
 
 endif # C2USB_HOGP_SCI

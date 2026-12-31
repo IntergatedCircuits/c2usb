@@ -51,6 +51,66 @@ err_t ncm_netif::init(::netif* netif)
     return ERR_OK;
 }
 
+c2usb::result ncm_netif::allocate_datagram(cdc::ncm::function& function, size_t size,
+                                           std::span<uint8_t>& datagram)
+{
+    auto result = function.allocate_datagram(size, datagram);
+    if (result != std::errc::resource_unavailable_try_again)
+    {
+        return result;
+    }
+    if (tx_stalled_.load())
+    {
+        // sent before the worker set the link down
+        return std::errc::network_down;
+    }
+
+    constexpr std::chrono::milliseconds timeout{CONFIG_C2USB_LWIP_NCM_NETIF_TX_TIMEOUT_MS};
+    const auto deadline = tick_timer::now() + freertos::detail::to_tick_duration(timeout);
+    bool signaled{};
+    do
+    {
+        // wait for the TX buffer to become available, or for a state change
+        // (the signal may be an earlier one, that this thread didn't need to wait for)
+        signaled = this_thread::wait_signal_for(
+            timeout > 0ms ? tick_timer::duration(duration_until(deadline)) : freertos::forever);
+        if (not signaled)
+        {
+            // set before the last try, so a completion either gives it space, or clears this
+            tx_stalled_.store(true);
+        }
+        result = function.allocate_datagram(size, datagram);
+    } while (signaled and (result == std::errc::resource_unavailable_try_again));
+
+    if (result != std::errc::resource_unavailable_try_again)
+    {
+        clear_tx_stall();
+    }
+    else
+    {
+        LWIP_DEBUGF(NETIF_DEBUG, ("ncm_netif: Host isn't reading, setting the link down\n"));
+        // the completion of the pending transfer sets it up again
+        notify_worker(STATE_CHANGE_FLAG);
+        result = std::errc::network_down;
+    }
+    if (thread::get_current() == notifier_.get_thread())
+    {
+        // lwIP also sends from the worker, when the link is set up:
+        // the wait took the notification of the worker's flags, but left the flags
+        notifier_.signal();
+    }
+    return result;
+}
+
+void ncm_netif::clear_tx_stall()
+{
+    if (tx_stalled_.load() and tx_stalled_.exchange(false))
+    {
+        LWIP_DEBUGF(NETIF_DEBUG, ("ncm_netif: Host is reading again\n"));
+        notify_worker(STATE_CHANGE_FLAG);
+    }
+}
+
 err_t ncm_netif::link_output(::netif* netif, ::pbuf* packet)
 {
     auto& self = *static_cast<ncm_netif*>(netif->state);
@@ -65,14 +125,7 @@ err_t ncm_netif::link_output(::netif* netif, ::pbuf* packet)
     assert(other == nullptr);
 
     std::span<uint8_t> datagram;
-    auto result = function->allocate_datagram(packet->tot_len, datagram);
-    while (result == std::errc::resource_unavailable_try_again)
-    {
-        // wait for the TX buffer to become available, or for a state change
-        // (the signal may be an earlier one, that this thread didn't need to wait for)
-        this_thread::wait_signal();
-        result = function->allocate_datagram(packet->tot_len, datagram);
-    }
+    const auto result = self.allocate_datagram(*function, packet->tot_len, datagram);
     self.tx_thread_.store(nullptr);
 
     if (result == std::errc::not_connected)
@@ -147,7 +200,14 @@ void ncm_netif::worker()
             switch (function.get_state())
             {
             case cdc::ncm::state::CONNECTED:
-                netifapi_netif_set_link_up(&netif_);
+                if (tx_stalled_.load())
+                {
+                    netifapi_netif_set_link_down(&netif_);
+                }
+                else
+                {
+                    netifapi_netif_set_link_up(&netif_);
+                }
                 if (netif_is_up(&netif_))
                 {
                     break;
@@ -240,6 +300,7 @@ void ncm_netif::tx_buffer_available([[maybe_unused]] cdc::ncm::function& functio
         thread::notifier notifier{*tx_thread};
         notifier.signal();
     }
+    clear_tx_stall();
 }
 
 } // namespace usb::df::lwip

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <atomic>
+#include <span>
 #include "usb/df/class/cdc_ncm.hpp"
 #include <freertos/thread.hpp>
 #include <lwip/netif.h>
@@ -35,6 +37,10 @@ class ncm_netif : public cdc::ncm::network_interface
 
     void notify_worker(freertos::thread::notify_value value) { notifier_.set_flags(value); }
 
+    c2usb::result allocate_datagram(cdc::ncm::function& function, size_t size,
+                                    std::span<uint8_t>& datagram);
+    void clear_tx_stall();
+
     static err_t link_output(::netif* netif, ::pbuf* packet);
 
     void state_change(cdc::ncm::function& function, cdc::ncm::state old_state,
@@ -46,6 +52,7 @@ class ncm_netif : public cdc::ncm::network_interface
     ::netif netif_{};
     std::atomic<cdc::ncm::function*> function_{};
     std::atomic<freertos::thread*> tx_thread_{};
+    std::atomic<bool> tx_stalled_{};
     freertos::thread::notifier notifier_;
 };
 

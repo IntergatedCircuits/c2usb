@@ -3,3 +3,15 @@ config C2USB_LWIP_NCM_NETIF
     select FREERTOS_MCPP_SHIM
     # TODO: allow using the component outside of mcuxsdk
     depends on MCUX_COMPONENT_middleware.lwip
+
+config C2USB_LWIP_NCM_NETIF_TX_TIMEOUT_MS
+    int "Longest time to wait for the host to read, before the link is set down [ms]"
+    depends on C2USB_LWIP_NCM_NETIF
+    default 1000
+    range 0 60000
+    help
+        A send waits while all buffers are full, holding the lwIP core lock. If the host
+        doesn't read any of them for this long, the packet is dropped and the netif's link
+        is set down, so lwIP doesn't send the next ones. The link is set up again when
+        the host reads. The USB side stays connected, and the full buffers are kept.
+        0 waits without a limit.

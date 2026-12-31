@@ -277,7 +277,7 @@ class mac : public message_target
     virtual void deinit() {}
 
     virtual bool set_attached(bool attached) { return attached; }
-    /// @brief  The subclass calls this in the USB dispatch context after stop() detached the
+    /// @brief  The subclass calls this in the USB dispatch context when stop() detaches the
     ///         controller: the host forgets the device, so it's deconfigured.
     void detached();
 

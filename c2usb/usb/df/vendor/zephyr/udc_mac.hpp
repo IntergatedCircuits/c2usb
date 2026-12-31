@@ -157,6 +157,7 @@ class udc_mac : public df::mac
     void update_attachment();
     void enable();
     void disable();
+    void keep_ctrl_bufs();
     void process_resets(uint8_t resets);
 
     // control endpoint: the stages of a control transfer

@@ -223,7 +223,7 @@ udc_mac::udc_mac(const ::device* dev, size_t ctrl_ep_buf_size, usb::power::state
 
 udc_mac::~udc_mac()
 {
-    // the kept buffers might have extra references (see deinit()), and the data stage
+    // the kept buffers might have extra references (see keep_ctrl_bufs()), and the data stage
     // pointed ctrl_buf_ elsewhere
     if constexpr (not UDC_MANAGED_CTRL)
     {
@@ -297,11 +297,7 @@ void udc_mac::deinit()
 
     if constexpr (not UDC_MANAGED_CTRL)
     {
-        // the purge unreferences the queued buffers, the extra reference keeps the ones
-        // of c2usb allocated
-        ctrl_buf_->ref = 2;
-        setup_buf_->ref = 2;
-        status_buf_->ref = 2;
+        keep_ctrl_bufs();
         ret = udc_purge_queues(dev_);
         assert(ret == 0 and "Failed to purge endpoint queues");
     }
@@ -586,8 +582,8 @@ void udc_mac::process_events(uint32_t events)
     if (not active() and not udc_is_enabled(dev_))
     {
         // Reported at the end of the pass, so the callbacks the detach caused have all run.
-        // A disabled controller is also deconfigured: apply_bus_levels() deconfigures after
-        // disabling, and the power loss deconfigures with L3_OFF.
+        // A disabled controller is also deconfigured: update_attachment() deconfigures before
+        // disabling, and the power loss does with L3_OFF.
         // Only stop() clears active(), and open() can't be called while it waits, so this
         // can't be a pass that predates the stop() and leaves the device attached.
         post_bus_levels(evt::DETACHED, evt::DETACHED, false);
@@ -671,11 +667,6 @@ void udc_mac::apply_bus_levels()
         set_power_state(power::state::L2_SUSPEND);
     }
     update_attachment();
-    if (not udc_is_enabled(dev_))
-    {
-        // the device is deconfigured before it's suspended, in case it was detached by stop()
-        detached();
-    }
     if (power_state() == power::state::L3_OFF)
     {
         return;
@@ -699,6 +690,9 @@ void udc_mac::update_attachment()
         enable();
         return;
     }
+    // Deconfigure first: a disabled controller might be powered off, so a driver can't access the
+    // registers to abort the transfers. It also precedes the suspend.
+    detached();
     disable();
     // Without the pull-up the host sees a disconnect, and the controller is off, so no
     // bus event reports it. A detached device is suspended, the caller applies it.
@@ -721,8 +715,22 @@ void udc_mac::enable()
     }
 }
 
+/// @brief  Only when c2usb runs the control stages: purging the queues, and disabling some
+///         controllers (e.g. DWC2), unreferences the queued buffers. The extra reference keeps the
+///         ones of c2usb allocated.
+void udc_mac::keep_ctrl_bufs()
+{
+    ctrl_buf_->ref = 2;
+    setup_buf_->ref = 2;
+    status_buf_->ref = 2;
+}
+
 void udc_mac::disable()
 {
+    if constexpr (not UDC_MANAGED_CTRL)
+    {
+        keep_ctrl_bufs();
+    }
     [[maybe_unused]] auto ret = udc_disable(dev_);
     assert(ret == 0 and "Failed to disable UDC");
 }
@@ -731,14 +739,15 @@ inline void udc_mac::process_resets(uint8_t resets)
 {
     if ((resets & reset_kind::POWER_LOSS) != 0)
     {
-        // supersedes the bus reset, the device returns to its default state when powered off
+        // supersedes the bus reset, the device returns to its default state when powered off,
+        // deconfigured before the controller is disabled (see update_attachment())
+        set_power_state(power::state::L3_OFF);
         if (udc_is_enabled(dev_))
         {
             // not update_attachment(), as there is no suspend before power off;
             // it runs in apply_bus_levels() after the FIFO, and reports the detach
             disable();
         }
-        set_power_state(power::state::L3_OFF);
     }
     else if ((power_state() != power::state::L3_OFF) and udc_is_enabled(dev_))
     {

@@ -1,6 +1,7 @@
 menuconfig C2USB_UDC_MAC
     bool "c2usb UDC MAC driver"
     select UDC_DRIVER
+    select UDC_ENABLE_SOF if C2USB_SOF
     select EVENTS
     select C2USB_DF
 

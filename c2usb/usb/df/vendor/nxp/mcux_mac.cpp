@@ -625,7 +625,7 @@ inline void mcux_mac::process_bus_state([[maybe_unused]] uint8_t code)
 #endif
 #if (defined(USB_DEVICE_CONFIG_SOF_NOTIFICATIONS) && (USB_DEVICE_CONFIG_SOF_NOTIFICATIONS > 0U))
     case kUSB_DeviceNotifySOF:
-        sof_trigger();
+        sof_trigger(++sof_ticks_);
         break;
 #endif
     default:

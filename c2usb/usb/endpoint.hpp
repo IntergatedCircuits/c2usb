@@ -52,6 +52,16 @@ C2USB_STATIC_CONSTEXPR inline uint16_t packet_size_limit(type t, speed s)
                 [static_cast<uint8_t>(s) - static_cast<uint8_t>(speed::LOW)];
 }
 
+/// @return the total payload limit (TPL) of an endpoint in a (micro)frame. It's above
+///         @ref packet_size_limit for the HS periodic endpoints, with 2 additional transactions.
+///         Not meaningful for bulk and control endpoints, which only get their packet size limit.
+C2USB_STATIC_CONSTEXPR inline uint16_t total_payload_limit(type t, speed s)
+{
+    const bool periodic = (t == type::ISOCHRONOUS) or (t == type::INTERRUPT);
+    const unsigned transactions = (periodic and (s == speed::HIGH)) ? 3 : 1;
+    return static_cast<uint16_t>(packet_size_limit(t, s) * transactions);
+}
+
 class address
 {
   public:

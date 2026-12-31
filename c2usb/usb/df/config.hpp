@@ -171,7 +171,8 @@ class alignas(std::uintptr_t) endpoint
 
     /// @brief  Construct a plain endpoint config element.
     /// @param  desc: the endpoint descriptor to use for this bulk or interrupt endpoint.
-    ///         A bulk endpoint can't have mult bits.
+    ///         A bulk endpoint can't have mult bits. An isochronous endpoint must be streamed,
+    ///         a plain one mustn't be opened.
     /// @param  unused: set to true if this endpoint doesn't transfer data,
     ///         but is required to be present in the configuration descriptor.
     // NOLINTNEXTLINE(*-explicit-constructor)
@@ -217,9 +218,11 @@ class alignas(std::uintptr_t) endpoint
     }
     [[nodiscard]] constexpr static descriptor_type
     isochronous(usb::endpoint::address addr, uint16_t mps, usb::endpoint::isochronous::sync sync,
-                usb::endpoint::isochronous::usage usage)
+                usb::endpoint::isochronous::usage usage, uint8_t interval = 1,
+                uint8_t additional_transactions = 0)
     {
-        return descriptor_type::isochronous(addr, mps, sync, usage);
+        return descriptor_type::isochronous(addr, mps, sync, usage, interval,
+                                            additional_transactions);
     }
 
     /// @brief  The per-alternate-setting attributes of an isochronous endpoint
@@ -358,8 +361,9 @@ class alignas(std::uintptr_t) endpoint
 };
 static_assert(sizeof(header) == sizeof(endpoint));
 
-/// @brief  Common storage type for configuration elements.
-class alignas(std::uintptr_t) element
+/// @brief  Common storage type for configuration elements. Its memory is accessed as the other
+///         element types too, which strict aliasing would forbid without the attribute.
+class [[gnu::may_alias]] alignas(std::uintptr_t) element
 {
   public:
     constexpr element()
@@ -407,7 +411,7 @@ class alignas(std::uintptr_t) element
     template <class T>
     // NOLINTNEXTLINE(*-explicit-constructor)
     element(const T* in) // NOLINTNEXTLINE(*-type-reinterpret-cast)
-        : raw_(*reinterpret_cast<const decltype(raw_)*>(in))
+        : element(*reinterpret_cast<const element*>(in))
     {
         static_assert(sizeof(T) == sizeof(raw_));
     }

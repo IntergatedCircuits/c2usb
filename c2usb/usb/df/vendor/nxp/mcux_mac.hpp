@@ -87,6 +87,9 @@ class mcux_mac : public df::mac
     int index_; // usb_controller_index_t
     // whether the controller is running (attached), the USB ISR changes it to follow active()
     bool running_{};
+#if (defined(USB_DEVICE_CONFIG_SOF_NOTIFICATIONS) && (USB_DEVICE_CONFIG_SOF_NOTIFICATIONS > 0U))
+    uint32_t sof_ticks_{}; // only used in the ISR
+#endif
 
     [[nodiscard]] void* handle() const { return handle_; }
 

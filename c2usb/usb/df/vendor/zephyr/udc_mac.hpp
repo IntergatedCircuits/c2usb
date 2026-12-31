@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <atomic>
 #include "usb/df/ep_flags.hpp"
 #include "usb/df/mac.hpp"
 #include "usb/df/transfer.hpp"
@@ -117,6 +118,10 @@ class udc_mac : public df::mac
     ::zephyr::slist::node reset_marker_{};
     uint8_t pending_resets_{}; // the reset kinds at the marker, guarded by fifo_lock_
     uint8_t slot_{};           // the index of this MAC's bit group in the event group
+#if CONFIG_UDC_ENABLE_SOF
+    // only written in the ISR, as Cortex-M0+ has no atomic read-modify-write
+    std::atomic<uint32_t> sof_ticks_;
+#endif
 
     // construction and teardown
     void register_slot(usb::power::state power_state);

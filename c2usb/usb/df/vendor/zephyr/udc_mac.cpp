@@ -394,7 +394,12 @@ int udc_mac::post_event(const ::udc_event& event)
         post_bus_levels(0, evt::SUSPENDED);
         return 0;
     case UDC_EVT_SOF:
+#if CONFIG_UDC_ENABLE_SOF
+        // counted here, as the event bit merges the SOFs
+        sof_ticks_.store(sof_ticks_.load(std::memory_order_relaxed) + 1U,
+                         std::memory_order_relaxed);
         std::ignore = events().set(evt::SOF << slot_shift());
+#endif
         return 0;
     case UDC_EVT_ERROR:
     default:
@@ -571,11 +576,13 @@ void udc_mac::process_events(uint32_t events)
         apply_bus_levels();
     }
     // The SOF has no order with the levels, it might predate a suspend that is applied already.
-    if (IS_ENABLED(CONFIG_UDC_ENABLE_SOF) and ((events & evt::SOF) != 0) and
-        (power_state() == power::state::L0_ON) and udc_is_enabled(dev_))
+#if CONFIG_UDC_ENABLE_SOF
+    if (((events & evt::SOF) != 0) and (power_state() == power::state::L0_ON) and
+        udc_is_enabled(dev_))
     {
-        sof_trigger();
+        sof_trigger(sof_ticks_.load(std::memory_order_relaxed));
     }
+#endif
     // the FIFO is checked anyway, as the last pass might have left entries
     if (process_ordered_events())
     {
@@ -1147,7 +1154,7 @@ void udc_mac::allocate_endpoints([[maybe_unused]] config::active_endpoint_view c
 {
     // the UDC driver reports SOF only when it's enabled at build time
     assert((IS_ENABLED(CONFIG_UDC_ENABLE_SOF) or not notify_sof) and
-           "SOF notification is requested, but CONFIG_UDC_ENABLE_SOF is not enabled");
+           "SOF notification is requested, but CONFIG_C2USB_SOF is not enabled");
     // A data endpoint takes one buffer at a time (see ep_enqueue()). The control endpoint keeps
     // its SETUP, status and data stage buffers when c2usb runs the stages; when the driver does,
     // it keeps the control buffer, and a request holds the driver's SETUP, data and status ones.
